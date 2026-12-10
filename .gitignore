@@ -1,0 +1,10 @@
+node_modules/
+web/dist/
+dist/
+data/
+*.sqlite
+*.sqlite-*
+.env
+.env.*
+fly.toml
+.DS_Store

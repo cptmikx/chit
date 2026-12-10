@@ -1,0 +1,251 @@
+{
+ "about": "A database made by the code before said_by and multi-group links, with its old schema, and what that code computed for it. Test keys only; made-up people.",
+ "made_at": "2026-12-01T10:00:00.016Z",
+ "schema": [
+  "CREATE TABLE groups (\n        id TEXT PRIMARY KEY,\n        view_key TEXT NOT NULL,\n        created_at TEXT NOT NULL\n      )",
+  "CREATE TABLE events (\n        group_id TEXT NOT NULL REFERENCES groups(id),\n        seq INTEGER NOT NULL,\n        hash TEXT NOT NULL,\n        json TEXT NOT NULL,\n        PRIMARY KEY (group_id, seq)\n      )",
+  "CREATE TABLE sessions (\n        key TEXT PRIMARY KEY,\n        group_id TEXT NOT NULL\n      )",
+  "CREATE TABLE create_codes (\n        code_hash TEXT PRIMARY KEY,\n        label TEXT,\n        created_at INTEGER,\n        used_at INTEGER,\n        used_group TEXT\n      )"
+ ],
+ "tables": {
+  "groups": [
+   {
+    "id": "9A3M3spljEA1bGaSgbyCaQ",
+    "view_key": "4jAfbRBxprq7bfAIC0QpGw",
+    "created_at": "2026-12-01T10:00:00.000Z"
+   },
+   {
+    "id": "xhGB3qT1Pjnd660WOq4o6Q",
+    "view_key": "z_CAGj2qXvAIxR53Ted7sw",
+    "created_at": "2026-12-01T11:00:00.000Z"
+   }
+  ],
+  "events": [
+   {
+    "group_id": "9A3M3spljEA1bGaSgbyCaQ",
+    "seq": 1,
+    "hash": "NkgvaGVOt_cL31O1pMHSGX-Ez5gv2M0txKT3xGSB3yw",
+    "json": "{\"actor\":\"m1\",\"body\":{\"admin_name\":\"Ana\",\"name\":\"Test trip\",\"origin\":\"http://localhost:5173\",\"passkey\":{\"cred\":\"mpThInBr_Kr-WAQD4TR_nQ\",\"spki\":\"MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEVGK2j2CSVE_OUIkmFeGv-qxZx62FUVj5A0m52vcW6X7bVRrmtLV9XhPfdBkRb7RZ-XExOfhm_GXJkyxikPdzaA\"},\"rp_id\":\"localhost\",\"session\":{\"expires\":\"2026-12-31T10:00:00.000Z\",\"key\":\"LHURTQmNlPldpu8vyEaWWntsi_8XkvBE-EAtvLSd_z0\",\"label\":\"Claude connector\"},\"view_hash\":\"d8zzuilyEEL_BUzzwNUZgY3fKc9lQiazN_Lmu7fQ8fI\"},\"group\":\"9A3M3spljEA1bGaSgbyCaQ\",\"prev\":\"\",\"seq\":1,\"sig\":{\"alg\":\"webauthn\",\"auth_data\":\"SZYN5YgOjGh0NBcPZHZgW4_krrmihjLHmVzzuoMdl2MFAAAAAQ\",\"client_data\":\"eyJ0eXBlIjoid2ViYXV0aG4uZ2V0IiwiY2hhbGxlbmdlIjoiWmwtZ29odUl2ZWhycmVFRURHcUZoMWNyVEczcTZ2SGZxM0c1emRTMWs1MCIsIm9yaWdpbiI6Imh0dHA6Ly9sb2NhbGhvc3Q6NTE3MyIsImNyb3NzT3JpZ2luIjpmYWxzZX0\",\"cred\":\"mpThInBr_Kr-WAQD4TR_nQ\",\"sig\":\"MEQCIAwsjFtepej0WZRmh7NzVNT6uWX8WMH7mHBb_DoO8HN0AiBH9Q9Zz2NYuWsEk_XT1tK5Q4z_d7kVJqoDel9DEharMg\"},\"ts\":\"2026-12-01T10:00:00.000Z\",\"type\":\"genesis\",\"v\":1}"
+   },
+   {
+    "group_id": "9A3M3spljEA1bGaSgbyCaQ",
+    "seq": 2,
+    "hash": "AWzgTs7-ONfmiF-QOXY2tfUekHzwEEKkrk4YB09Ah_c",
+    "json": "{\"actor\":\"m1\",\"body\":{\"invite_key\":\"pPpRDP0kd3ivwhoJoh8S9zzMD-OANK3eg6pkaJDDjQo\",\"member\":\"m2\",\"name\":\"Ben\"},\"group\":\"9A3M3spljEA1bGaSgbyCaQ\",\"prev\":\"NkgvaGVOt_cL31O1pMHSGX-Ez5gv2M0txKT3xGSB3yw\",\"seq\":2,\"sig\":{\"alg\":\"webauthn\",\"auth_data\":\"SZYN5YgOjGh0NBcPZHZgW4_krrmihjLHmVzzuoMdl2MFAAAAAQ\",\"client_data\":\"eyJ0eXBlIjoid2ViYXV0aG4uZ2V0IiwiY2hhbGxlbmdlIjoiZklsZkl3TW1BZ1otMzV2V1VDR01xTlMzcDNsU3NrODVPRDdHM1Y2SzJSTSIsIm9yaWdpbiI6Imh0dHA6Ly9sb2NhbGhvc3Q6NTE3MyIsImNyb3NzT3JpZ2luIjpmYWxzZX0\",\"cred\":\"mpThInBr_Kr-WAQD4TR_nQ\",\"sig\":\"MEUCIQDMzemsAoUjEDUu61XxLLBiU8JGrZBkBF5UI8-K9ptZoQIgB2LliLNj8G2uTisHQD-hOPPOYK9aCVuMwJUBF-tJ8VA\"},\"ts\":\"2026-12-01T10:00:00.001Z\",\"type\":\"invite\",\"v\":1}"
+   },
+   {
+    "group_id": "9A3M3spljEA1bGaSgbyCaQ",
+    "seq": 3,
+    "hash": "iyM5rvuNTSkLW4pNX1DFvTf4ccGQ1AXGQtBWcQIOisg",
+    "json": "{\"actor\":\"m2\",\"body\":{\"invite_sig\":\"8AkuqcJJ23CxCtmLO1NWnb8nftrVtTXv7kZGLIia6RJ6-LagvWIUWxxSdpVlLid9FbACzJzqbg6kdEGBX1QsCg\",\"member\":\"m2\",\"passkey\":{\"cred\":\"-OBfapiSz72MMVy9Yd7K0g\",\"spki\":\"MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEdfhmxpcb2585ws4_oAuj7mpcf6VaKO3bEBR5mNddK8oI7GWjUqOn4BEBUkD-WaeZqHpOO_IqQolztaEgIELYGw\"},\"session\":{\"expires\":\"2026-12-31T10:00:00.002Z\",\"key\":\"H40J3P3I3HgNhnNZ2eA0SDoGZxuwSCU34tA0ZEmqKIc\",\"label\":\"Claude connector\"}},\"group\":\"9A3M3spljEA1bGaSgbyCaQ\",\"prev\":\"AWzgTs7-ONfmiF-QOXY2tfUekHzwEEKkrk4YB09Ah_c\",\"seq\":3,\"sig\":{\"alg\":\"webauthn\",\"auth_data\":\"SZYN5YgOjGh0NBcPZHZgW4_krrmihjLHmVzzuoMdl2MFAAAAAQ\",\"client_data\":\"eyJ0eXBlIjoid2ViYXV0aG4uZ2V0IiwiY2hhbGxlbmdlIjoiQ0FqWEg0WHVGQ1h3WFVmLUJKWHdOZUtMS29qTXBqWmNJcm14dlBfUkRjcyIsIm9yaWdpbiI6Imh0dHA6Ly9sb2NhbGhvc3Q6NTE3MyIsImNyb3NzT3JpZ2luIjpmYWxzZX0\",\"cred\":\"-OBfapiSz72MMVy9Yd7K0g\",\"sig\":\"MEQCIHtZbewukzqQKHL5DfUZ6-ni0yWDc3TG5Ijs8KqGh9GIAiATkqFXJPeTjGZMGGrBo6QfKAWfZT4v3_7SyC9nF0YUVw\"},\"ts\":\"2026-12-01T10:00:00.002Z\",\"type\":\"join\",\"v\":1}"
+   },
+   {
+    "group_id": "9A3M3spljEA1bGaSgbyCaQ",
+    "seq": 4,
+    "hash": "Tb3QBvVeDHcd1rSovysp_P4abPmPYdougF30go_wplY",
+    "json": "{\"actor\":\"m1\",\"body\":{\"invite_key\":\"auOBQoh8Tf8ZSytJ3RXIvpbf9Ja24OJWVn8x5ohL9nE\",\"member\":\"m3\",\"name\":\"Cy\"},\"group\":\"9A3M3spljEA1bGaSgbyCaQ\",\"prev\":\"iyM5rvuNTSkLW4pNX1DFvTf4ccGQ1AXGQtBWcQIOisg\",\"seq\":4,\"sig\":{\"alg\":\"webauthn\",\"auth_data\":\"SZYN5YgOjGh0NBcPZHZgW4_krrmihjLHmVzzuoMdl2MFAAAAAQ\",\"client_data\":\"eyJ0eXBlIjoid2ViYXV0aG4uZ2V0IiwiY2hhbGxlbmdlIjoiWkpOQlNDVTFWTmcwa0NCbzFDN0hvVDJ2czN5NkNGN0xqU1hSa2R3LS0tVSIsIm9yaWdpbiI6Imh0dHA6Ly9sb2NhbGhvc3Q6NTE3MyIsImNyb3NzT3JpZ2luIjpmYWxzZX0\",\"cred\":\"mpThInBr_Kr-WAQD4TR_nQ\",\"sig\":\"MEUCIQDmXs-sc9bk66AIdzH1GPWNDh7ExpUVO93nb4gAuVDFVwIgastBVtMmp_s-9q77vWTULhHnhgqgje-k9xgyNF4GimQ\"},\"ts\":\"2026-12-01T10:00:00.003Z\",\"type\":\"invite\",\"v\":1}"
+   },
+   {
+    "group_id": "9A3M3spljEA1bGaSgbyCaQ",
+    "seq": 5,
+    "hash": "gHCE-KcKceSeAiB4cPMVwcaE6xb53P0v8xXmXB1hot4",
+    "json": "{\"actor\":\"m3\",\"body\":{\"invite_sig\":\"XSguzxNMyw3Olt8kBUdOTf1pa6U1CMtr9ePsjAhVKV2yvXXC93qjkltiA8Ex0nAgqYkt3gDD_n51p4r_AequDA\",\"member\":\"m3\",\"passkey\":{\"cred\":\"OzyF7WmFjTqGn23PTI42qA\",\"spki\":\"MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEaERQwpTMiDye4HriZjhfIZ4TXz31rHCxM9hXSFh5geqtkD23DQ9kpOo33eUTeXhGIbaaHI_tTt_QEamUQzEBOA\"},\"session\":{\"expires\":\"2026-12-31T10:00:00.004Z\",\"key\":\"PNDz2Acf4OkOJsfZkCyY7re-CIs_lUZewh7dyv_POxg\",\"label\":\"Claude connector\"}},\"group\":\"9A3M3spljEA1bGaSgbyCaQ\",\"prev\":\"Tb3QBvVeDHcd1rSovysp_P4abPmPYdougF30go_wplY\",\"seq\":5,\"sig\":{\"alg\":\"webauthn\",\"auth_data\":\"SZYN5YgOjGh0NBcPZHZgW4_krrmihjLHmVzzuoMdl2MFAAAAAQ\",\"client_data\":\"eyJ0eXBlIjoid2ViYXV0aG4uZ2V0IiwiY2hhbGxlbmdlIjoieHJTWW91ejJVM0lVYWhOZk1SMXlMQW9TbU5qMHV3WGJnQnZFMWVuSVBhRSIsIm9yaWdpbiI6Imh0dHA6Ly9sb2NhbGhvc3Q6NTE3MyIsImNyb3NzT3JpZ2luIjpmYWxzZX0\",\"cred\":\"OzyF7WmFjTqGn23PTI42qA\",\"sig\":\"MEUCIQC0I0lH-AsDF9RD52AR6pOJ0NgH2bZwmBmnGxu2AbjkyQIgANDd-UsPfeeS1cOo0zDeQKUjrQ4pIrhEutXv5_KF-Is\"},\"ts\":\"2026-12-01T10:00:00.004Z\",\"type\":\"join\",\"v\":1}"
+   },
+   {
+    "group_id": "9A3M3spljEA1bGaSgbyCaQ",
+    "seq": 6,
+    "hash": "hDZtLB0vhemLBLgBQTv8PSsqIHUChhQL9-HGynPPAtA",
+    "json": "{\"actor\":\"m1\",\"body\":{\"expires\":\"2027-01-30T10:00:00.005Z\",\"key\":\"BhGg5AoUux8V5W2Z0A851UJxH9mhIts_8nI5Y-PUhwk\",\"label\":\"Claude on my laptop\"},\"group\":\"9A3M3spljEA1bGaSgbyCaQ\",\"prev\":\"gHCE-KcKceSeAiB4cPMVwcaE6xb53P0v8xXmXB1hot4\",\"seq\":6,\"sig\":{\"alg\":\"webauthn\",\"auth_data\":\"SZYN5YgOjGh0NBcPZHZgW4_krrmihjLHmVzzuoMdl2MFAAAAAQ\",\"client_data\":\"eyJ0eXBlIjoid2ViYXV0aG4uZ2V0IiwiY2hhbGxlbmdlIjoiUTVrUDFDNE16a2NZdUdsS3Y1c0RfMjFkT3ZoS1ZvV2trOWtuOTFNbFdnQSIsIm9yaWdpbiI6Imh0dHA6Ly9sb2NhbGhvc3Q6NTE3MyIsImNyb3NzT3JpZ2luIjpmYWxzZX0\",\"cred\":\"mpThInBr_Kr-WAQD4TR_nQ\",\"sig\":\"MEQCIAY3yzZOJJhB5yjNJYsWnAsVJ56oqVysNtcr86Zu5mH6AiB2ZgP21Pjew4G-YS4l2xg9VZ_7j_qy4RJqQS8AVnYH5A\"},\"ts\":\"2026-12-01T10:00:00.005Z\",\"type\":\"delegate\",\"v\":1}"
+   },
+   {
+    "group_id": "9A3M3spljEA1bGaSgbyCaQ",
+    "seq": 7,
+    "hash": "IeqKqromQEhJv_3oR8p3S-ZhiNh4aBugXCQwhpcwozE",
+    "json": "{\"actor\":\"m1\",\"body\":{\"amount\":100000000,\"cost\":40000,\"cost_currency\":\"EUR\",\"currency\":\"ARS\",\"date\":\"2026-12-01\",\"member\":\"m1\",\"source\":\"ATM Banco Nacion, fee included\"},\"group\":\"9A3M3spljEA1bGaSgbyCaQ\",\"prev\":\"hDZtLB0vhemLBLgBQTv8PSsqIHUChhQL9-HGynPPAtA\",\"seq\":7,\"sig\":{\"alg\":\"ed25519\",\"key\":\"LHURTQmNlPldpu8vyEaWWntsi_8XkvBE-EAtvLSd_z0\",\"sig\":\"BbcDEPSerox7-H2IbA25k4Sf6WdFRFwd9J-BFhZNVG38ykFBZq79vjJgn1igo4VCq0JonlxUXZ5UWoWLuDElAA\"},\"ts\":\"2026-12-01T10:00:00.006Z\",\"type\":\"cash\",\"v\":1}"
+   },
+   {
+    "group_id": "9A3M3spljEA1bGaSgbyCaQ",
+    "seq": 8,
+    "hash": "1ZsH-uJ6fAUUTVfD06AASn-xhsb-5PYcZeKPlUDvdJ0",
+    "json": "{\"actor\":\"m1\",\"body\":{\"currency\":\"ARS\",\"date\":\"2026-12-01\",\"desc\":\"Dinner\",\"fx\":[{\"charged\":1200,\"lots\":[{\"amt\":3000000,\"seq\":7}],\"rate\":\"0.0004\",\"source\":\"cash: ATM Banco Nacion, fee included #7\",\"to\":\"EUR\"}],\"kind\":\"food\",\"owed\":[{\"amt\":1000000,\"m\":\"m1\"},{\"amt\":1000000,\"m\":\"m2\"},{\"amt\":1000000,\"m\":\"m3\"}],\"paid\":[{\"amt\":3000000,\"m\":\"m1\"}],\"total\":3000000},\"group\":\"9A3M3spljEA1bGaSgbyCaQ\",\"prev\":\"IeqKqromQEhJv_3oR8p3S-ZhiNh4aBugXCQwhpcwozE\",\"seq\":8,\"sig\":{\"alg\":\"ed25519\",\"key\":\"LHURTQmNlPldpu8vyEaWWntsi_8XkvBE-EAtvLSd_z0\",\"sig\":\"G6fezHBSVu0eMyTcYldT4AUR3rWRQeupQXiYiri-7ZHYrNlWK1UEiF0U0l96xMTJl7S4nzh0-NaRBfZZbMcgDw\"},\"ts\":\"2026-12-01T10:00:00.007Z\",\"type\":\"expense\",\"v\":1}"
+   },
+   {
+    "group_id": "9A3M3spljEA1bGaSgbyCaQ",
+    "seq": 9,
+    "hash": "a168ApctzIZyzwRGhzHBSI2gGJhnq2L04QjOxj0sFig",
+    "json": "{\"actor\":\"m2\",\"body\":{\"currency\":\"ARS\",\"date\":\"2026-12-01\",\"desc\":\"Taxi\",\"owed\":[{\"amt\":400001,\"m\":\"m1\"},{\"amt\":400000,\"m\":\"m2\"},{\"amt\":400000,\"m\":\"m3\"}],\"paid\":[{\"amt\":1200001,\"m\":\"m2\"}],\"time\":\"21:30\",\"total\":1200001},\"group\":\"9A3M3spljEA1bGaSgbyCaQ\",\"prev\":\"1ZsH-uJ6fAUUTVfD06AASn-xhsb-5PYcZeKPlUDvdJ0\",\"seq\":9,\"sig\":{\"alg\":\"ed25519\",\"key\":\"H40J3P3I3HgNhnNZ2eA0SDoGZxuwSCU34tA0ZEmqKIc\",\"sig\":\"abmRHYjTttnsXB2fubHe8496d9nZcMVeX-Q4Ux29FL3hmxJkwSlgmk2JSFw_Dn8qeEXv76aeTw-A5xAw3yD_Ag\"},\"ts\":\"2026-12-01T10:00:00.008Z\",\"type\":\"expense\",\"v\":1}"
+   },
+   {
+    "group_id": "9A3M3spljEA1bGaSgbyCaQ",
+    "seq": 10,
+    "hash": "y199k1ehB15JoIhRzBMkphndHEOMC_-RYExk3Cco6UY",
+    "json": "{\"actor\":\"m3\",\"body\":{\"currency\":\"EUR\",\"date\":\"2026-12-02\",\"desc\":\"Hotel\",\"end_date\":\"2026-12-03\",\"items\":[{\"amt\":20000,\"for\":[\"m1\",\"m2\",\"m3\"],\"label\":\"Room\"},{\"amt\":1000,\"for\":[\"m2\"],\"label\":\"Minibar\"}],\"kind\":\"stay\",\"owed\":[{\"amt\":6743,\"m\":\"m1\"},{\"amt\":7755,\"m\":\"m2\"},{\"amt\":6742,\"m\":\"m3\"}],\"paid\":[{\"amt\":21240,\"m\":\"m3\"}],\"place\":\"Salta\",\"total\":21240},\"group\":\"9A3M3spljEA1bGaSgbyCaQ\",\"prev\":\"a168ApctzIZyzwRGhzHBSI2gGJhnq2L04QjOxj0sFig\",\"seq\":10,\"sig\":{\"alg\":\"ed25519\",\"key\":\"PNDz2Acf4OkOJsfZkCyY7re-CIs_lUZewh7dyv_POxg\",\"sig\":\"ed-hOV34SF7AZZ1j_7PLQSQvkdoSy_WA_LxL7c9J9-2j6s-qCPV1-OoF_dZVPHXjAT4c7YPzke0JJoJctTbRDg\"},\"ts\":\"2026-12-01T10:00:00.009Z\",\"type\":\"expense\",\"v\":1}"
+   },
+   {
+    "group_id": "9A3M3spljEA1bGaSgbyCaQ",
+    "seq": 11,
+    "hash": "kHYl6fS6Hu2pOA39sycpfK3NfKtLggX3dFOUquRTVYo",
+    "json": "{\"actor\":\"m2\",\"body\":{\"amount\":500000,\"currency\":\"ARS\",\"date\":\"2026-12-02\",\"from\":\"m2\",\"to\":\"m1\"},\"group\":\"9A3M3spljEA1bGaSgbyCaQ\",\"prev\":\"y199k1ehB15JoIhRzBMkphndHEOMC_-RYExk3Cco6UY\",\"seq\":11,\"sig\":{\"alg\":\"ed25519\",\"key\":\"H40J3P3I3HgNhnNZ2eA0SDoGZxuwSCU34tA0ZEmqKIc\",\"sig\":\"8HHnAp4Q2ufNrClA__zfTTooGK59vDn1caDaQpWHjzeKAMft4joWxZMV6RjUiJ4B3rKUA65dtQLizdJHQNWXAw\"},\"ts\":\"2026-12-01T10:00:00.010Z\",\"type\":\"payment\",\"v\":1}"
+   },
+   {
+    "group_id": "9A3M3spljEA1bGaSgbyCaQ",
+    "seq": 12,
+    "hash": "s2j_XnZzBBbYKU5KKJDCJOv8PzXV8pKCUw92rx2Qbv4",
+    "json": "{\"actor\":\"m1\",\"body\":{\"text\":\"Ben and Cy settle as one\",\"together\":[[\"m2\",\"m3\"]]},\"group\":\"9A3M3spljEA1bGaSgbyCaQ\",\"prev\":\"kHYl6fS6Hu2pOA39sycpfK3NfKtLggX3dFOUquRTVYo\",\"seq\":12,\"sig\":{\"alg\":\"ed25519\",\"key\":\"BhGg5AoUux8V5W2Z0A851UJxH9mhIts_8nI5Y-PUhwk\",\"sig\":\"DDB_ROzLE7EmU1elwdXLuE3bY6mi65XW_hZKBBYy0rhVbclqKkJXwQjp9ZWbmnn_3jYsCXNJSZIBbF7YaoBDDg\"},\"ts\":\"2026-12-01T10:00:00.011Z\",\"type\":\"assumption\",\"v\":1}"
+   },
+   {
+    "group_id": "9A3M3spljEA1bGaSgbyCaQ",
+    "seq": 13,
+    "hash": "7PpHSkrEXVShqUBiJziGQtuEmI8vrrXZ-JCEiRxlOwo",
+    "json": "{\"actor\":\"m1\",\"body\":{\"currency\":\"ARS\",\"date\":\"2026-12-01\",\"desc\":\"Taxi\",\"owed\":[{\"amt\":500000,\"m\":\"m1\"},{\"amt\":500000,\"m\":\"m2\"},{\"amt\":500000,\"m\":\"m3\"}],\"paid\":[{\"amt\":1500000,\"m\":\"m2\"}],\"replaces\":9,\"time\":\"21:30\",\"total\":1500000},\"group\":\"9A3M3spljEA1bGaSgbyCaQ\",\"prev\":\"s2j_XnZzBBbYKU5KKJDCJOv8PzXV8pKCUw92rx2Qbv4\",\"seq\":13,\"sig\":{\"alg\":\"ed25519\",\"key\":\"BhGg5AoUux8V5W2Z0A851UJxH9mhIts_8nI5Y-PUhwk\",\"sig\":\"4j7VRZEnEy1jurpONq1DTiBWnzWtCk6roaGEFIp6eCH-BA6tOiV-2AIc8kh6ExMYBRhEV-elSN0y0H-CsU5bBA\"},\"ts\":\"2026-12-01T10:00:00.012Z\",\"type\":\"expense\",\"v\":1}"
+   },
+   {
+    "group_id": "9A3M3spljEA1bGaSgbyCaQ",
+    "seq": 14,
+    "hash": "Gkq8yDPTaq2m2OofdPn_TkJddha9OXU_0EmV4EYWuGQ",
+    "json": "{\"actor\":\"m1\",\"body\":{\"currency\":\"EUR\",\"date\":\"2026-12-02\",\"desc\":\"Oops\",\"owed\":[{\"amt\":100,\"m\":\"m2\"}],\"paid\":[{\"amt\":100,\"m\":\"m1\"}],\"total\":100},\"group\":\"9A3M3spljEA1bGaSgbyCaQ\",\"prev\":\"7PpHSkrEXVShqUBiJziGQtuEmI8vrrXZ-JCEiRxlOwo\",\"seq\":14,\"sig\":{\"alg\":\"ed25519\",\"key\":\"BhGg5AoUux8V5W2Z0A851UJxH9mhIts_8nI5Y-PUhwk\",\"sig\":\"mj8BaR0B10lL1c9UdXU8Lya3ZorJdRzjUh1Q5eRwXdxftlcyqZrXQj8c7_sIm90GQo3dVfVtzH0TmGnR2lFkAw\"},\"ts\":\"2026-12-01T10:00:00.013Z\",\"type\":\"expense\",\"v\":1}"
+   },
+   {
+    "group_id": "9A3M3spljEA1bGaSgbyCaQ",
+    "seq": 15,
+    "hash": "p6BOU2yWGtPd0DSJ1C80Qgte3F4fj0bfP6MZsTrv1kc",
+    "json": "{\"actor\":\"m1\",\"body\":{\"reason\":\"logged twice\",\"seq\":14},\"group\":\"9A3M3spljEA1bGaSgbyCaQ\",\"prev\":\"Gkq8yDPTaq2m2OofdPn_TkJddha9OXU_0EmV4EYWuGQ\",\"seq\":15,\"sig\":{\"alg\":\"ed25519\",\"key\":\"BhGg5AoUux8V5W2Z0A851UJxH9mhIts_8nI5Y-PUhwk\",\"sig\":\"rufKJfEkp19UwRW3vl4JrC2aXS0_8yuv7f8ubKOXZkX1IVmI5h8uWrFBtkoKrT6q2ovbo3nZRNFbsgzWWxx9AQ\"},\"ts\":\"2026-12-01T10:00:00.014Z\",\"type\":\"void\",\"v\":1}"
+   },
+   {
+    "group_id": "9A3M3spljEA1bGaSgbyCaQ",
+    "seq": 16,
+    "hash": "SH5u-13o-qvpT6iA5rpcf9N0v9v-R3IS0Yj47v1cQxI",
+    "json": "{\"actor\":\"m1\",\"body\":{\"key\":\"LHURTQmNlPldpu8vyEaWWntsi_8XkvBE-EAtvLSd_z0\"},\"group\":\"9A3M3spljEA1bGaSgbyCaQ\",\"prev\":\"p6BOU2yWGtPd0DSJ1C80Qgte3F4fj0bfP6MZsTrv1kc\",\"seq\":16,\"sig\":{\"alg\":\"ed25519\",\"key\":\"BhGg5AoUux8V5W2Z0A851UJxH9mhIts_8nI5Y-PUhwk\",\"sig\":\"qV515qjuZ1YGPet88vvq1EncNX3DuzEcxJXajG8AdH9EsyacK-87f5Wcw5C7UQYvgx0HUlcHh8UaBWVmYo9XAQ\"},\"ts\":\"2026-12-01T10:00:00.015Z\",\"type\":\"revoke\",\"v\":1}"
+   },
+   {
+    "group_id": "9A3M3spljEA1bGaSgbyCaQ",
+    "seq": 17,
+    "hash": "3h3zqD9vYWjaBMQYfwXv2W9L7WshROfEAB41CykryIc",
+    "json": "{\"actor\":\"m2\",\"body\":{},\"group\":\"9A3M3spljEA1bGaSgbyCaQ\",\"prev\":\"SH5u-13o-qvpT6iA5rpcf9N0v9v-R3IS0Yj47v1cQxI\",\"seq\":17,\"sig\":{\"alg\":\"webauthn\",\"auth_data\":\"SZYN5YgOjGh0NBcPZHZgW4_krrmihjLHmVzzuoMdl2MFAAAAAQ\",\"client_data\":\"eyJ0eXBlIjoid2ViYXV0aG4uZ2V0IiwiY2hhbGxlbmdlIjoiYktKdzBDMDlRdTZwd205R1c1LWpsTVhPdVF1Wnd0MTA0S2FtMjYyMTV1cyIsIm9yaWdpbiI6Imh0dHA6Ly9sb2NhbGhvc3Q6NTE3MyIsImNyb3NzT3JpZ2luIjpmYWxzZX0\",\"cred\":\"-OBfapiSz72MMVy9Yd7K0g\",\"sig\":\"MEUCIQCOcC16xjz7UBZe2uvWVPRasbBJEG4gfabrl-ZQKahZIQIgVGiIAiv2mJZmY7CcDsHenTVAe4BLYCV0wrJOyBGHc-I\"},\"ts\":\"2026-12-01T10:00:00.016Z\",\"type\":\"confirm\",\"v\":1}"
+   },
+   {
+    "group_id": "xhGB3qT1Pjnd660WOq4o6Q",
+    "seq": 1,
+    "hash": "1x2EDE5DWgWbV9tiPvg3L2pFeZPZcWAEsH1FHj4qPHw",
+    "json": "{\"actor\":\"m1\",\"body\":{\"admin_name\":\"Dana\",\"name\":\"Dana's flat\",\"origin\":\"http://localhost:5173\",\"passkey\":{\"cred\":\"mMU7P0_LDr3Xv8wMLpQYbg\",\"spki\":\"MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEn9KX0s0Y8stnqY7QaBdDshS0WUwr2OHs3CcjX7RBPXcsZ6sQUsrIVeBrnW-Ye0KbB454J0MGirWMlyPbwg-zoA\"},\"rp_id\":\"localhost\",\"session\":{\"expires\":\"2026-12-31T11:00:00.000Z\",\"key\":\"HcBXNloBKlQ01LHuGO0Ke0fmvlJdQsy-d5h9O_f1aVk\",\"label\":\"Claude connector\"},\"view_hash\":\"FlXdyxZjAu95Ow7hqSHmwXUX2Apiof69BzVyrhtj7Zs\"},\"group\":\"xhGB3qT1Pjnd660WOq4o6Q\",\"prev\":\"\",\"seq\":1,\"sig\":{\"alg\":\"webauthn\",\"auth_data\":\"SZYN5YgOjGh0NBcPZHZgW4_krrmihjLHmVzzuoMdl2MFAAAAAQ\",\"client_data\":\"eyJ0eXBlIjoid2ViYXV0aG4uZ2V0IiwiY2hhbGxlbmdlIjoiV3YzdWRXTFJNN2ZZNUxLSHdYNUxUcThPYkdSUlVLRVJELVZoVlo1aGNhTSIsIm9yaWdpbiI6Imh0dHA6Ly9sb2NhbGhvc3Q6NTE3MyIsImNyb3NzT3JpZ2luIjpmYWxzZX0\",\"cred\":\"mMU7P0_LDr3Xv8wMLpQYbg\",\"sig\":\"MEQCIF4_5tT7p2mPbnXB0Vy94yl1dYwlIxq98lIu-BcpkoQyAiB_W1CpWey4oIesnU45h-3i9SsP8lfQPIQlvox2NHcCQw\"},\"ts\":\"2026-12-01T11:00:00.000Z\",\"type\":\"genesis\",\"v\":1}"
+   },
+   {
+    "group_id": "xhGB3qT1Pjnd660WOq4o6Q",
+    "seq": 2,
+    "hash": "nbVCl1ggVgD9zB789O6ZAB6mQbvHHfAPHMxQxCxssu8",
+    "json": "{\"actor\":\"m1\",\"body\":{\"currency\":\"CZK\",\"date\":\"2026-12-01\",\"desc\":\"Groceries\",\"owed\":[{\"amt\":45000,\"m\":\"m1\"}],\"paid\":[{\"amt\":45000,\"m\":\"m1\"}],\"total\":45000},\"group\":\"xhGB3qT1Pjnd660WOq4o6Q\",\"prev\":\"1x2EDE5DWgWbV9tiPvg3L2pFeZPZcWAEsH1FHj4qPHw\",\"seq\":2,\"sig\":{\"alg\":\"ed25519\",\"key\":\"HcBXNloBKlQ01LHuGO0Ke0fmvlJdQsy-d5h9O_f1aVk\",\"sig\":\"QnBoo0C7EgvefS1GOzsTHMbc6fGxrxnglxpFYclYdra_0pOCAAXTOXmpWhIrfQ2qF3vpJZknxljTVdMperucDw\"},\"ts\":\"2026-12-01T11:00:00.001Z\",\"type\":\"expense\",\"v\":1}"
+   }
+  ],
+  "sessions": [
+   {
+    "key": "LHURTQmNlPldpu8vyEaWWntsi_8XkvBE-EAtvLSd_z0",
+    "group_id": "9A3M3spljEA1bGaSgbyCaQ"
+   },
+   {
+    "key": "H40J3P3I3HgNhnNZ2eA0SDoGZxuwSCU34tA0ZEmqKIc",
+    "group_id": "9A3M3spljEA1bGaSgbyCaQ"
+   },
+   {
+    "key": "PNDz2Acf4OkOJsfZkCyY7re-CIs_lUZewh7dyv_POxg",
+    "group_id": "9A3M3spljEA1bGaSgbyCaQ"
+   },
+   {
+    "key": "BhGg5AoUux8V5W2Z0A851UJxH9mhIts_8nI5Y-PUhwk",
+    "group_id": "9A3M3spljEA1bGaSgbyCaQ"
+   },
+   {
+    "key": "HcBXNloBKlQ01LHuGO0Ke0fmvlJdQsy-d5h9O_f1aVk",
+    "group_id": "xhGB3qT1Pjnd660WOq4o6Q"
+   }
+  ],
+  "create_codes": []
+ },
+ "expected": {
+  "groups": [
+   {
+    "id": "9A3M3spljEA1bGaSgbyCaQ",
+    "name": "Test trip",
+    "view_key": "4jAfbRBxprq7bfAIC0QpGw",
+    "head": {
+     "seq": 17,
+     "hash": "3h3zqD9vYWjaBMQYfwXv2W9L7WshROfEAB41CykryIc"
+    },
+    "ledger_fp": "#17 · 3H3Z-QD9V",
+    "group_fp": "G·JOQ6-ALSE",
+    "balances": {
+     "ARS": {
+      "m1": 1000000,
+      "m2": 500000,
+      "m3": -1500000
+     },
+     "EUR": {
+      "m1": -6743,
+      "m2": -7755,
+      "m3": 14498
+     }
+    },
+    "together": [
+     [
+      "m2",
+      "m3"
+     ]
+    ]
+   },
+   {
+    "id": "xhGB3qT1Pjnd660WOq4o6Q",
+    "name": "Dana's flat",
+    "view_key": "z_CAGj2qXvAIxR53Ted7sw",
+    "head": {
+     "seq": 2,
+     "hash": "nbVCl1ggVgD9zB789O6ZAB6mQbvHHfAPHMxQxCxssu8"
+    },
+    "ledger_fp": "#2 · NBVC-L1GG",
+    "group_fp": "G·ABPU-SSX0",
+    "balances": {},
+    "together": []
+   }
+  ],
+  "links": [
+   {
+    "who": "Ana, first link (revoked)",
+    "seed": "cmuW8w4iO7HwInVJLfMHg10gaFMDV8NuUhj5wLCJ7WQ",
+    "group": "9A3M3spljEA1bGaSgbyCaQ",
+    "member": "m1",
+    "name": "Ana",
+    "active": false
+   },
+   {
+    "who": "Ana, laptop link",
+    "seed": "B0S0lBOikLzxFekNv66YquPtVwlDApH95HD3-pWh8Pc",
+    "group": "9A3M3spljEA1bGaSgbyCaQ",
+    "member": "m1",
+    "name": "Ana",
+    "active": true
+   },
+   {
+    "who": "Ben",
+    "seed": "5vnodJWH0wkp92Wxiv5kHwBMgkb0Veef6oGFPia7_bg",
+    "group": "9A3M3spljEA1bGaSgbyCaQ",
+    "member": "m2",
+    "name": "Ben",
+    "active": true
+   },
+   {
+    "who": "Cy",
+    "seed": "YqjzioBWX4ePgXih-dm9HcQPnVp-q86dYfqFPJ_C0Pw",
+    "group": "9A3M3spljEA1bGaSgbyCaQ",
+    "member": "m3",
+    "name": "Cy",
+    "active": true
+   },
+   {
+    "who": "Dana",
+    "seed": "vTmVOp840a0RgoRR6uLp5rvI_OjDrO7udAmHpIFWTtM",
+    "group": "xhGB3qT1Pjnd660WOq4o6Q",
+    "member": "m1",
+    "name": "Dana",
+    "active": true
+   }
+  ]
+ }
+}

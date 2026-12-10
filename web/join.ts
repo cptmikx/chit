@@ -1,0 +1,217 @@
+// /join/<group>#<view key>.<member>.<invite seed>: the invite (group, who invited, what happens) -> Join -> passkey ->
+// sign join (with a session grant) -> the dashboard, its welcome on top (add a first expense; the connector link).
+import type { PasskeyRef, SignedEvent, State, UnsignedEvent } from "../src/core/types.ts";
+import { applyEvent } from "../src/core/chain.ts";
+import { b64, unb64 } from "../src/core/codec.ts";
+import { ed25519PublicKey, ed25519Sign, joinMessage, pkhOf } from "../src/core/crypto.ts";
+import { StaleError, postEvent } from "./api.ts";
+import { brandBar, button, h, icon, replaceKids, runBusy, setLabel, stamp, statusLine } from "./dom.ts";
+import { GroupData, describeError } from "./groupdata.ts";
+import { addDays, dashboardUrl, laterIso } from "./links.ts";
+import { createPasskey, ED25519_MISSING, ed25519Supported, newEd25519Key, passkeyErrorMessage, passkeyProblem, rememberLink, signWithPasskey } from "./passkey.ts";
+import { mountDashboard } from "./dashboard.ts";
+import { welcomePanel } from "./welcome.ts";
+import { loadGroup, saveGroup } from "./store.ts";
+import { messageView } from "./home.ts";
+
+const SESSION_DAYS = 90;
+
+export async function renderJoin(root: HTMLElement, r: { group: string; viewKey: string; member: string; inviteSeed: string }): Promise<void> {
+  replaceKids(root, h("p", "loading", h("span", "spinner", ""), "Loading the invite…"));
+
+  if (!(await ed25519Supported())) {
+    messageView(root, "This browser can't check the group", ED25519_MISSING);
+    return;
+  }
+
+  let seed: Uint8Array;
+  try {
+    seed = unb64(r.inviteSeed);
+    if (seed.length !== 32) throw new Error("bad length");
+  } catch {
+    messageView(root, "This join link is damaged", "Ask for the link again and open all of it.");
+    return;
+  }
+
+  const data = new GroupData(r.group, r.viewKey);
+  try {
+    await data.loadAll();
+  } catch (err) {
+    messageView(root, "Couldn't open the invite", describeError(err), true);
+    return;
+  }
+  const st0 = data.state;
+  if (!st0 || data.failure) {
+    messageView(root, "This group's record doesn't check out", data.failure ?? "The record is empty.");
+    return;
+  }
+
+  const member = st0.members.find((m) => m.id === r.member);
+  const dash = dashboardUrl(location.origin, r.group, r.viewKey);
+  const stored = loadGroup(r.group)?.me;
+  if (!member) {
+    messageView(root, "This invite isn't in the group's record", "Ask the person who invited you for a new link.");
+    return;
+  }
+  if (member.joined_seq !== null) {
+    if (stored?.member === member.id) {
+      history.replaceState(null, "", dash.slice(location.origin.length));
+      await mountDashboard(root, { data, preloaded: true });
+      return;
+    }
+    messageView(root, `${member.name} has already joined`, `This invite was used. If that wasn't you, tell the admin of ${st0.name}.`, false, dash);
+    return;
+  }
+  if (member.removed_seq !== null) {
+    messageView(root, "This invite was cancelled", "Ask the person who invited you for a new link.");
+    return;
+  }
+  const invite = st0.invites.find((i) => i.member === member.id && i.used_seq === null);
+  const pub = b64(await ed25519PublicKey(seed));
+  if (!invite || invite.invite_key !== pub) {
+    // the admin made a new join link for this person (the lost-link case): this one stopped working then
+    const replaced = st0.invites.some((i) => i.member === member.id && i.invite_key === pub && i.used_seq !== null);
+    messageView(
+      root,
+      replaced ? "This join link was replaced by a newer one" : "This join link doesn't match the invite",
+      replaced ? `Ask the admin of ${st0.name} for the latest link for ${member.name}.` : "It may be an older link. Ask for the latest one.",
+    );
+    return;
+  }
+
+  const problem = passkeyProblem();
+  const status = statusLine();
+  const label = "Join";
+  const btn = button(label, "btn primary big", "key");
+  if (problem) btn.disabled = true;
+
+  // kept across retries: never a second passkey for one join
+  let pk: PasskeyRef | null = null;
+  let inviteSig: string | null = null;
+  let session: { seed: Uint8Array; pub: string } | null = null;
+
+  btn.addEventListener("click", () => {
+    void runBusy(
+      btn,
+      status,
+      async (step) => {
+        if (!pk) {
+          step("Making your passkey…");
+          try {
+            pk = await createPasskey(member.name, st0.name);
+          } catch (err) {
+            throw new Error(passkeyErrorMessage(err, "making your passkey"));
+          }
+          setLabel(btn, "Sign your join with your passkey");
+        }
+        if (!inviteSig) {
+          const pkh = await pkhOf(pk.spki);
+          inviteSig = b64(await ed25519Sign(seed, joinMessage(r.group, member.id, pkh)));
+        }
+        session ??= await newEd25519Key();
+
+        if (Date.now() - data.lastPull > 10_000) {
+          step("Getting the latest entries…");
+          await data.pull();
+          if (data.pullError) throw new Error(data.pullError);
+        }
+        if (!data.ok) throw new Error(data.failure ?? data.fork ?? "The group's record doesn't check out.");
+        const st: State = data.state!;
+        const ts = laterIso(new Date().toISOString(), st.head.ts);
+        const ev = {
+          v: 1,
+          group: r.group,
+          seq: st.head.seq + 1,
+          prev: st.head.hash,
+          ts,
+          actor: member.id,
+          type: "join",
+          body: {
+            member: member.id,
+            passkey: pk,
+            invite_sig: inviteSig,
+            session: { key: session.pub, label: "Claude connector", expires: addDays(ts, SESSION_DAYS) },
+          },
+        } as UnsignedEvent;
+
+        step("Confirm with your passkey…");
+        let signed: SignedEvent;
+        try {
+          signed = await signWithPasskey(ev, pk.cred);
+        } catch (err) {
+          throw new Error(passkeyErrorMessage(err, "signing your join"));
+        }
+        step("Checking it on this phone…");
+        let next: State;
+        try {
+          next = await applyEvent(st, signed);
+        } catch (err) {
+          throw new Error(`This join can't be recorded: ${describeError(err)}`);
+        }
+        step("Joining…");
+        try {
+          await postEvent(r.group, r.viewKey, signed);
+        } catch (err) {
+          if (err instanceof StaleError) {
+            data.lastPull = 0;
+            setLabel(btn, "Sign again");
+          }
+          throw err;
+        }
+        data.adoptOwn(signed, next);
+        saveGroup(r.group, { view_key: r.viewKey, name: st.name, me: { member: member.id, cred: pk.cred } });
+        // which link this phone made here (nothing secret), for the revoke question in other groups
+        rememberLink(session.pub, next, r.group, member.id);
+        history.replaceState(null, "", dash.slice(location.origin.length));
+        const welcome = welcomePanel({ name: member.name, group: st.name, seed: session.seed, dashboard: dash, admin: false });
+        session = null;
+        await mountDashboard(root, { data, welcome, preloaded: true });
+        window.scrollTo(0, 0);
+      },
+      (err) => describeError(err),
+    );
+  });
+
+  // "Already in" lists only people who joined; invited-not-joined people are not in yet
+  const others = st0.members.filter((m) => m.id !== member.id && m.removed_seq === null && m.joined_seq !== null);
+  // who invited: the invite's signer, from the record (always there; "the admin" only if the record is odd)
+  const inviterId = data.events[invite.seq - 1]?.actor;
+  const inviter = st0.members.find((m) => m.id === inviterId)?.name;
+  // the invite on the cobalt band, then the chit itself: who you join as, what happens, one button
+  const band = brandBar(
+    undefined,
+    h("p", "invite-from", inviter ? `${inviter} invited you to` : "You're invited to"),
+    h("h1", "invite-name", st0.name),
+  );
+  band.classList.add("invite-top");
+  const steps: string[] = [
+    "Tap once to make a passkey on this phone.",
+    "You see what everyone paid and owes.",
+    "Add expenses here, or by talking to your assistant.",
+  ];
+  replaceKids(
+    root,
+    band,
+    h(
+      "div",
+      "slip-wrap",
+      h(
+        "section",
+        { class: "card form slip", attrs: { "aria-label": `Join ${st0.name}` } },
+        h("p", "join-as", "You join as ", h("b", null, member.name), "."),
+        others.length ? h("p", "muted", `Already in: ${others.map((m) => m.name).join(", ")}`) : null,
+        h("ol", "join-steps", ...steps.map((s, i) => h("li", null, h("span", "num", String(i + 1)), h("span", null, s)))),
+        problem ? h("div", "banner bad", icon("warn"), h("p", null, problem)) : null,
+        btn,
+        h("p", "hint join-quiet", "No account, no email. Your phone asks twice (Face ID or screen lock): once to make the passkey, once to sign."),
+        status,
+      ),
+    ),
+    h(
+      "div",
+      "badge ok join-badge",
+      stamp("signed", "calm"),
+      h("div", null, h("p", "badge-main", "Invite checked on this phone"), h("p", "badge-sub", `Signed by ${inviter ?? "the admin"}`)),
+    ),
+  );
+}

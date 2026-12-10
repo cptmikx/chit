@@ -1,0 +1,690 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Chit</title>
+<meta name="claude:search" content="Chit is an agent-first expense splitter: you tell your own Claude what happened and it keeps the group's books. This page explains it in pictures: chat lines turning into receipt slips, a form compared with one sentence, and three steps to join. It looks like paper receipts on a cobalt blue ground. Also known as a bill splitting app or shared expense ledger.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:opsz,wght@12..96,500;12..96,800&family=DM+Mono:wght@400;500&display=swap" rel="stylesheet">
+<style>
+/* One world, one theme by choice: paper chits on cobalt. Layout: a single phone column; every idea is a chat line
+   that turns into a paper slip. The slip is the only loud object; everything else stays quiet. */
+:root{
+  --ground:#1b34d8; --ground2:#152aae; --paper:#fbfaf4; --ink:#12142a; --ink2:#5b5f7a; --rule:#d9d6c8;
+  --stamp:#e8336d; --you:#ffe14a; --on:#ffffff; --on2:#c9d1ff;
+  --display:"Bricolage Grotesque","Arial Narrow",system-ui,sans-serif; --mono:"DM Mono",ui-monospace,Menlo,monospace;
+  color-scheme:light;
+}
+*{box-sizing:border-box}
+html{background:var(--ground)}
+body{margin:0;background:var(--ground);color:var(--on);font-family:var(--display);font-weight:500;font-size:17px;line-height:1.4;-webkit-font-smoothing:antialiased}
+.col{max-width:520px;margin:0 auto;padding:28px 18px 64px;display:grid;gap:72px;grid-template-columns:minmax(0,1fr)}
+section{display:grid;gap:18px;min-width:0}
+h1{font-size:clamp(88px,30vw,150px);line-height:.8;margin:0;font-weight:800;letter-spacing:-.05em}
+h2{font-size:clamp(34px,10vw,46px);line-height:.98;margin:0;font-weight:800;letter-spacing:-.03em;text-wrap:balance}
+.lede{font-size:22px;line-height:1.2;margin:0;text-wrap:balance}
+.lede b{background:var(--you);color:var(--ink);padding:0 6px;border-radius:4px;font-weight:800}
+.k{font:500 12px var(--mono);letter-spacing:.14em;text-transform:uppercase;color:var(--on2);margin:0}
+.sub{margin:0;color:var(--on2);font-size:16px}
+
+/* chat line */
+.say{justify-self:end;max-width:88%;background:var(--you);color:var(--ink);border-radius:20px 20px 4px 20px;padding:11px 15px;font-size:17px;line-height:1.3;font-weight:500}
+.say .ph{display:inline-flex;align-items:center;gap:6px;font:500 12px var(--mono);background:var(--ink);color:var(--you);border-radius:6px;padding:3px 7px;margin-right:6px;vertical-align:2px}
+.say .ph svg{width:13px;height:13px}
+.rcpt{justify-self:end;width:min(78%,290px);background:#f1efe6;color:#2a2c3d;font:400 12px/1.45 var(--mono);padding:14px 14px 18px;transform:rotate(-2deg);box-shadow:0 10px 24px rgba(8,14,70,.35);font-variant-numeric:tabular-nums;
+  -webkit-mask:linear-gradient(#000,#000) top/100% calc(100% - 7px) no-repeat,conic-gradient(from -45deg at bottom,#0000,#000 1deg 89deg,#0000 90deg) bottom/12px 7px repeat-x;mask:linear-gradient(#000,#000) top/100% calc(100% - 7px) no-repeat,conic-gradient(from -45deg at bottom,#0000,#000 1deg 89deg,#0000 90deg) bottom/12px 7px repeat-x}
+.rcpt b{display:block;text-align:center;font-weight:500;letter-spacing:.12em}
+.rcpt small{display:block;text-align:center;font-size:10.5px;color:#6b6e84;margin-bottom:8px}
+.rcpt div{display:flex;justify-content:space-between;gap:10px}
+.rcpt .ln{border-top:1px dashed #9a9cae;margin-top:6px;padding-top:6px;font-weight:500}
+.rcpt em{display:block;text-align:center;font-style:normal;font-size:10.5px;color:#6b6e84;margin-top:6px}
+.bot{justify-self:start;max-width:90%;background:#fff;color:var(--ink);border-radius:20px 20px 20px 4px;padding:12px 15px;font-size:15px;line-height:1.4}
+.bot i{display:block;font:500 11px var(--mono);font-style:normal;color:var(--ink2);margin-bottom:5px;letter-spacing:.04em}
+.bot ul{margin:6px 0;padding:0;list-style:none}
+.bot li{padding:2px 0 2px 16px;position:relative}
+.bot li::before{content:"";position:absolute;left:2px;top:.62em;width:7px;height:7px;border-radius:2px;background:var(--you)}
+.bot li b{font-weight:600}
+.bot p{margin:6px 0 0;font-weight:600}
+.thread,.side{display:contents}
+.arrow{justify-self:center;width:22px;height:30px;color:var(--on2)}
+
+/* the chit */
+.chit{background:var(--paper);color:var(--ink);font:400 14px/1.5 var(--mono);padding:20px 16px 26px;position:relative;font-variant-numeric:tabular-nums;
+  -webkit-mask:conic-gradient(from -45deg at bottom,#0000,#000 1deg 89deg,#0000 90deg) bottom/14px 100% repeat-x;
+  mask:conic-gradient(from -45deg at bottom,#0000,#000 1deg 89deg,#0000 90deg) bottom/14px 100% repeat-x}
+.chit.tilt{transform:rotate(-1.2deg)} .chit.tilt2{transform:rotate(1deg)}
+.chit h3{font:800 20px/1.1 var(--display);margin:0 0 2px;letter-spacing:-.01em}
+.chit .meta{color:var(--ink2);font-size:12px;margin:0 0 10px}
+.row{display:flex;justify-content:space-between;gap:28px;border-top:1px dashed var(--rule);padding:6px 0}
+.row span:last-child{text-align:right;white-space:nowrap}
+.chit:has(.story-h) .row:not(.tot) span:last-child{color:var(--ink2);font-size:12px;align-self:center;letter-spacing:.04em;text-transform:uppercase}
+.row.tot{border-top:2px solid var(--ink);font-weight:500}
+.fine{color:var(--ink2);font-size:12px;margin:8px 0 0}
+.stamp{position:relative;float:right;margin:-4px -4px 8px 12px;font:800 13px var(--display);letter-spacing:.08em;color:var(--stamp);border:2.5px solid var(--stamp);border-radius:6px;padding:2px 8px;transform:rotate(8deg);text-transform:uppercase}
+@media (prefers-reduced-motion:no-preference){
+  .print{animation:print 1.1s cubic-bezier(.2,.7,.2,1) .25s both}
+  @keyframes print{from{clip-path:inset(0 0 100% 0);transform:translateY(-14px) rotate(-1.2deg)}to{clip-path:inset(0 0 0 0);transform:translateY(0) rotate(-1.2deg)}}
+}
+
+/* old vs new */
+.vs{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:10px;align-items:stretch}
+.old,.new{border-radius:14px;padding:12px;min-width:0;display:grid;gap:7px;align-content:start}
+.old{background:var(--ground2);color:var(--on2)}
+.new{background:var(--paper);color:var(--ink);align-content:stretch;grid-template-rows:auto auto 1fr auto} .new .count{align-self:end}
+.vs .cap{font:500 11px var(--mono);letter-spacing:.12em;text-transform:uppercase}
+.fld{height:26px;border-radius:6px;border:1.5px solid #4d63e6;font:400 11px/23px var(--mono);padding:0 7px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.new p{margin:0;font-size:19px;line-height:1.2;font-weight:800}
+.new small{font:400 12px var(--mono);color:var(--ink2)}
+.count{font:800 34px/1 var(--display)}
+
+/* phones diagram */
+.fig{background:var(--ground2);border-radius:18px;padding:14px}
+.fig svg{display:block;width:100%;height:auto}
+.fig text{font-family:var(--mono);fill:var(--on)}
+.three{display:grid;gap:10px;margin:0;padding:0;list-style:none;counter-reset:n}
+.three li{counter-increment:n;background:var(--ground2);border-radius:14px;padding:14px 14px 14px 62px;position:relative;font-size:18px;line-height:1.25}
+.three li::before{content:counter(n);position:absolute;left:14px;top:50%;transform:translateY(-50%);font:800 40px/1 var(--display);color:var(--you)}
+.three small{display:block;color:var(--on2);font:400 12.5px var(--mono);margin-top:3px}
+.facts{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}
+.fact{background:var(--paper);color:var(--ink);border-radius:12px;padding:12px;min-width:0}
+.fact b{display:block;font:800 19px/1.05 var(--display)}
+.fact span{font:400 12px/1.4 var(--mono);color:var(--ink2);display:block;margin-top:5px}
+.prompt{background:var(--paper);color:var(--ink);border-radius:14px;padding:14px;display:grid;gap:10px;min-width:0}
+.prompt .cap{font:500 11px var(--mono);letter-spacing:.12em;text-transform:uppercase;color:var(--ink2)}
+.prompt p{margin:0;font:400 14px/1.45 var(--mono);overflow-wrap:anywhere}
+.prompt b{font:800 19px/1.1 var(--display)}
+.prompt button{justify-self:start;font:800 15px var(--display);background:var(--ground);color:var(--on);border:0;border-radius:999px;padding:9px 18px;cursor:pointer}
+.prompt button:focus-visible{outline:3px solid var(--stamp);outline-offset:2px}
+.phone{background:var(--paper);color:var(--ink);border:8px solid var(--ink);border-radius:38px;overflow:hidden;max-width:360px;width:100%;justify-self:center;box-shadow:0 24px 50px -20px #0a1466}
+.ph-top{background:var(--ground);color:var(--on);padding:16px 16px 12px;display:flex;align-items:baseline;justify-content:space-between;gap:10px}
+.ph-top .wm{font:800 26px/1 var(--display);letter-spacing:-.05em} .ph-top .grp{font:500 12px var(--mono);color:var(--on2)}
+.ph-body{padding:12px 14px 18px;display:grid;gap:9px;font:400 12.5px/1.4 var(--mono);font-variant-numeric:tabular-nums}
+.ok{display:flex;gap:7px;align-items:center;font-size:11px;color:var(--ink2)} .ok i{width:9px;height:9px;border-radius:50%;background:#1d9a5b;flex:none}
+.asm{background:var(--you);border-radius:9px;padding:7px 10px;font-weight:500} .asm span{display:block;font-weight:400;font-size:10.5px;color:var(--ink2)}
+.big{display:grid;gap:1px;padding:6px 0 2px} .big small{font-size:10.5px;color:var(--ink2)} .big b{font:800 17px/1.1 var(--display)} .big strong{font:800 40px/1 var(--display);letter-spacing:-.03em;color:var(--ground)}
+.pay{display:flex;justify-content:space-between;gap:8px;background:var(--ink);color:var(--paper);border-radius:9px;padding:8px 10px;font-weight:500} .pay span{color:var(--you)}
+.cur{display:grid;gap:0} .cur div{display:flex;justify-content:space-between;border-top:1px dashed var(--rule);padding:5px 0} .cur em{font-style:normal;font-weight:500} .pos{color:#16764a} .neg{color:#b4233f}
+.lab{font:500 10.5px var(--mono);letter-spacing:.12em;text-transform:uppercase;color:var(--ink2);margin-top:6px}
+.lot{display:grid;gap:4px} .lot>div:first-child{display:flex;justify-content:space-between;gap:8px;font-size:11px} .lot span:last-child{white-space:nowrap}
+.bar{height:7px;border-radius:99px;background:var(--rule);overflow:hidden} .bar i{display:block;height:100%;background:var(--ground);border-radius:99px}
+.ent{border:1px solid var(--rule);border-radius:9px;padding:8px 10px;position:relative;background:#fff} .ent>div{display:flex;justify-content:space-between;gap:8px} .ent b{font:800 15px var(--display)} .ent small{color:var(--ink2);font-size:10.5px}
+.ent.void b,.ent.void>div span{text-decoration:line-through;color:var(--ink2)} .ent em{position:absolute;right:10px;bottom:7px;font:800 10px var(--display);font-style:normal;letter-spacing:.08em;text-transform:uppercase;color:var(--stamp);border:2px solid var(--stamp);border-radius:5px;padding:0 5px;transform:rotate(-6deg)}
+/* dashboard picture, 2nd pass */
+.av{width:40px;height:40px;border-radius:50%;display:grid;place-items:center;font:800 16px var(--display);font-style:normal;color:var(--ink);flex:none}
+.a1{background:var(--you)} .a2{background:#ff9fc0} .a3{background:#9ff0c8}
+.ph-top{display:grid;gap:6px;padding:16px 16px 36px;align-items:start;justify-content:stretch}
+.ph-bar{display:flex;justify-content:space-between;align-items:center;margin-bottom:8px}
+.avs{display:flex} .avs .av{width:26px;height:26px;font-size:11px;margin-left:-7px;border:2px solid var(--ground)}
+.ph-top>small{font:500 12px var(--mono);color:var(--on2)}
+.ph-top>strong{font:800 48px/1 var(--display);letter-spacing:-.04em}
+.ph-top u{text-decoration:none;font-size:18px;letter-spacing:0;color:var(--you)}
+.okp{justify-self:start;display:inline-flex;gap:6px;align-items:center;font:500 10.5px var(--mono);background:#ffffff24;border-radius:99px;padding:4px 10px;margin-top:4px}
+.okp i{width:7px;height:7px;border-radius:50%;background:#5dffa7}
+.ph-body{border-radius:22px 22px 0 0;margin-top:-22px;background:var(--paper);position:relative;padding-top:16px}
+.pay{border-radius:99px;padding:10px 16px}
+.tiles{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:6px}
+.tile{border-radius:14px;padding:9px 10px;display:grid;gap:1px;min-width:0}
+.tile small{font-size:10px;letter-spacing:.1em;opacity:.8}
+.tile b{font:800 15px/1.15 var(--display);letter-spacing:-.02em;white-space:nowrap}
+.tile.pos{background:#dcf5e5;color:#0f5c38} .tile.neg{background:#fde2e6;color:#9a1b33}
+.lots{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:6px}
+.lots .lot{background:#fff;border-radius:14px;padding:10px;gap:6px}
+.lots .lot b{font:800 20px/1 var(--display);letter-spacing:-.02em} .lots .lot u{text-decoration:none;font-size:11px;color:var(--ink2);letter-spacing:0}
+.lots .lot small{font-size:9.5px;color:var(--ink2);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.ent{border:0;border-radius:14px;display:grid;grid-template-columns:36px minmax(0,1fr) auto;gap:10px;align-items:center;padding:9px 10px}
+.ent>div{display:grid;gap:0}
+.ent .ic{width:36px;height:36px;border-radius:11px;background:var(--you);display:grid;place-items:center;font-style:normal;font-size:18px}
+.ent>span{text-align:right;font-weight:500;white-space:nowrap;display:grid;justify-items:end}
+.ent>span small{display:block}
+.ent.void>span{text-decoration:line-through;color:var(--ink2)} .ent.void .ic{background:var(--rule);filter:grayscale(1)}
+.ent em{position:static;transform:rotate(-6deg);text-decoration:none;display:inline-block;margin-top:2px}
+.cta{display:inline-block;background:var(--you);color:var(--ink);font:800 17px var(--display);text-decoration:none;padding:12px 22px;border-radius:999px;margin:4px 0 14px}
+a:focus-visible,.tabs button:focus-visible{outline:3px solid var(--you);outline-offset:3px}
+.say,.new p,.prompt b,.chit .meta,.fine,.ent small,.mate p,.bot{text-wrap:pretty}
+.cp,.tabs button,.prompt button{min-height:44px}
+/* questions you can ask */
+.asks{display:flex;flex-wrap:wrap;gap:8px}
+.asks span{background:var(--you);color:var(--ink);border-radius:18px 18px 4px 18px;padding:8px 14px;font-size:15px;font-weight:500}
+/* three people, three Claudes, one record */
+.crew{display:grid;gap:12px;align-content:center}
+.mate{display:grid;grid-template-columns:40px minmax(0,1fr);gap:10px;align-items:end}
+.mate small{display:block;font:500 11px var(--mono);color:var(--on2);margin:0 0 4px 4px}
+.mate p{margin:0;display:inline-block;background:var(--you);color:var(--ink);border-radius:18px 18px 18px 18px;padding:10px 14px;font-size:16px;line-height:1.3;font-weight:500}
+.line{display:block;width:100%;height:auto;margin:8px 0 10px;font-family:var(--mono)}
+.share{display:flex;gap:3px;height:22px;margin:4px 0 10px} .share i{display:block;border-radius:5px;min-width:0}
+.sw{display:inline-block;width:10px;height:10px;border-radius:3px;margin-right:8px}
+.bars{display:grid;grid-template-columns:repeat(7,minmax(0,1fr));gap:8px;align-items:end;height:120px;margin:10px 0 4px;border-bottom:2px solid var(--ink)}
+.bars div{display:grid;grid-template-rows:1fr auto;height:100%;align-items:end;justify-items:center;position:relative}
+.bars i{display:block;width:100%;background:var(--ground);border-radius:5px 5px 0 0}
+.bars:not(.budget) div:nth-child(3) i{background:var(--stamp)}
+.bars span{position:absolute;bottom:-20px;font-size:10.5px;color:var(--ink2)}
+.bars+.fine{margin-top:26px}
+.bars.budget{margin-bottom:28px}
+.bars.budget i.over{background:var(--stamp)}
+.bars.budget u{position:absolute;left:0;right:0;bottom:60.9%;border-top:2px dashed var(--ink);z-index:1}
+.bars.budget u::after{content:"750 CZK";position:absolute;left:0;top:-17px;font-size:10.5px;color:var(--ink);background:var(--paper);padding:0 3px}
+.bars{position:relative}
+/* desktop: the same story in two columns. What was said sits left, the chit it became sits right. */
+@media (min-width:900px){
+  .col{max-width:1200px;padding:56px 48px 96px;gap:120px}
+  section{grid-template-columns:repeat(2,minmax(0,1fr));column-gap:56px;row-gap:26px;align-items:center}
+  section>*{grid-column:1/-1}
+  section>.say{grid-column:1;justify-self:end;max-width:100%;font-size:22px;padding:16px 22px;border-radius:26px 26px 6px 26px}
+  section>.chit{grid-column:2;font-size:15.5px;padding:26px 24px 34px}
+  section>.arrow{display:none}
+  section>.rcpt{grid-column:1;justify-self:end;width:380px;font-size:15px;padding:20px 20px 26px}
+  section>.rcpt small,section>.rcpt em{font-size:12.5px}
+  section>.rcpt+.say{grid-column:2;justify-self:start;border-radius:26px 26px 26px 6px}
+  /* below the first screen: the heading stays put on the left while its conversation scrolls in a chat panel on the right */
+  section>.side{grid-column:1;grid-row:1;display:grid;gap:18px;align-self:start;position:sticky;top:48px}
+  section>.side+.thread{grid-column:2;grid-row:1}
+  section>.thread{display:grid;gap:16px;align-content:start;background:var(--ground2);border-radius:34px;padding:28px 28px 36px;box-shadow:0 30px 60px -30px #0a1466}
+  .thread>.asks{justify-content:flex-end}
+  .thread>.k{text-align:right;margin-top:8px}
+  section>.bot.last{align-self:center}
+  section>.bot{grid-column:1;justify-self:end;max-width:100%;font-size:19px;padding:20px 24px;border-radius:26px 26px 6px 26px}
+  section>.bot i{font-size:12.5px}
+  section>.bot+.say{grid-column:2;justify-self:start;align-self:center;border-radius:26px 26px 26px 6px}
+  section>.prompt{grid-column:auto;align-self:stretch;align-content:start}
+  h1{font-size:200px}
+  h2{font-size:64px;max-width:22ch}
+  .lede{font-size:32px;max-width:34ch}
+  .sub{font-size:19px;max-width:70ch}
+  .vs{max-width:none;gap:20px}
+  .old,.new{padding:26px 28px;border-radius:20px}
+  .old{grid-template-columns:repeat(2,minmax(0,1fr));column-gap:10px;row-gap:10px}
+  .old .cap,.old .count{grid-column:1/-1}
+  .fld{height:38px;line-height:35px;font-size:14px;padding:0 12px;border-radius:9px}
+  .new{gap:14px}
+  .new p{font-size:34px}
+  .new small{font-size:15px}
+  .facts{grid-template-columns:repeat(4,minmax(0,1fr))}
+  .fig{max-width:620px}
+  .walk{grid-template-columns:repeat(2,minmax(0,1fr))}
+  .tabs{max-width:520px}
+  section>.phone{grid-column:2;grid-row:1/span 4;justify-self:center}
+  section:has(>.phone)>.k,section:has(>.phone)>h2,section:has(>.phone)>.sub{grid-column:1}
+  /* first screen: the pitch centred on the left, the conversation in a chat panel on the right (you right, Claude left) */
+  section:first-child{grid-template-rows:auto auto auto auto 1fr auto;row-gap:18px;align-items:start}
+  section:first-child>.k{grid-column:1;grid-row:1;margin-top:26px} section:first-child>h1{grid-column:1;grid-row:2} section:first-child>.lede{grid-column:1;grid-row:3}
+  section:first-child>.lede+.sub{grid-column:1;grid-row:4}
+  section:first-child>.thread{grid-column:2;grid-row:1/6}
+  section:first-child>.thread::before{content:"Claude · Patagonia trip";font:500 12.5px var(--mono);letter-spacing:.08em;color:var(--on2);text-align:center;padding-bottom:6px}
+  section:first-child>.thread~.sub{grid-column:2;grid-row:6;text-align:center;max-width:none}
+  .thread>.rcpt{justify-self:end;width:300px;font-size:13px}
+  .thread>.say{justify-self:end;max-width:86%;font-size:19px;padding:14px 20px;border-radius:24px 24px 6px 24px}
+  .thread>.bot{justify-self:start;max-width:86%;font-size:17px;padding:16px 20px;border-radius:24px 24px 24px 6px}
+  .thread>.arrow{display:none}
+  .thread>.chit{justify-self:start;width:min(100%,440px);font-size:14.5px}
+  section:has(>.chit):not(:has(>.say))>.k,section:has(>.chit):not(:has(>.say))>h2{grid-column:1}
+  section:has(>.chit):not(:has(>.say))>.chit{grid-column:2;grid-row:1/span 4;align-self:center}
+  section>.crew{grid-column:1;grid-row:2/span 3} .mate p{font-size:21px;padding:14px 20px} .mate small{font-size:13px} .mate{grid-template-columns:52px minmax(0,1fr)} .mate .av{width:52px;height:52px;font-size:20px}
+  section>.chit h3{font-size:26px} section>.chit .meta,section>.chit .fine{font-size:13.5px}
+  .stamp{font-size:15px} .walk b{font-size:20px} .walk small{font-size:14px} .prompt p{font-size:15.5px} .k{font-size:14px}
+  .walk{grid-auto-flow:column;grid-template-rows:repeat(3,auto)}
+  .cta{font-size:20px;padding:14px 26px}
+}
+.tabs{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:6px;background:var(--ground2);border-radius:999px;padding:5px}
+.tabs button{font:800 14px var(--display);border:0;border-radius:999px;padding:10px 8px;background:transparent;color:var(--on2);cursor:pointer}
+.tabs button[aria-selected="true"]{background:var(--you);color:var(--ink)}
+.tabs button:focus-visible,.tick:focus-visible,.cp:focus-visible{outline:3px solid var(--stamp);outline-offset:2px}
+.walk{list-style:none;margin:0;padding:0;display:grid;gap:8px}
+.walk[hidden]{display:none}
+.walk li{background:var(--paper);color:var(--ink);border-radius:14px;padding:12px;display:grid;grid-template-columns:44px minmax(0,1fr);gap:12px;align-items:start}
+.walk b{display:block;font:800 18px/1.15 var(--display)}
+.walk small{display:block;font:400 12.5px/1.45 var(--mono);color:var(--ink2);margin-top:4px}
+.walk .line{margin:8px 0 6px;font:500 14px/1.4 var(--mono);background:var(--you);border-radius:10px;padding:8px 10px;overflow-wrap:anywhere}
+.cp{font:800 13px var(--display);background:var(--ink);color:var(--paper);border:0;border-radius:999px;padding:6px 14px;cursor:pointer}
+.tick{width:44px;height:44px;border-radius:50%;border:2.5px solid var(--ink);background:transparent;cursor:pointer;position:relative}
+.tick[aria-pressed="true"]{background:var(--ground);border-color:var(--ground)}
+.tick[aria-pressed="true"]::after{content:"";position:absolute;left:15px;top:9px;width:9px;height:16px;border:solid var(--on);border-width:0 3.5px 3.5px 0;transform:rotate(42deg)}
+.walk li:has(.tick[aria-pressed="true"]) b{text-decoration:line-through;text-decoration-thickness:2px}
+.foot{font:400 12px var(--mono);color:var(--on2);border-top:1px solid #4d63e6;padding-top:14px}
+/* sleek chat: your words in a slim bubble, Claude's reply as plain text with a small marker (no box) */
+.col .say{font-size:16px;line-height:1.35;font-weight:500;padding:10px 16px;border-radius:20px 20px 6px 20px}
+.col .bot{background:none;color:var(--on);padding:0 2px;border-radius:0;box-shadow:none;font-size:16px;line-height:1.45}
+.col .bot i{display:flex;align-items:center;gap:7px;color:var(--on2);font-size:11px;letter-spacing:.1em;margin-bottom:3px}
+.col .bot i::before{content:"";width:8px;height:8px;border-radius:50%;background:var(--you)}
+.thread>.rcpt{border-radius:4px}
+@media (min-width:900px){
+  .col .say{font-size:18px;padding:12px 18px;border-radius:22px 22px 6px 22px}
+  .col .bot{font-size:18px}
+  .col .bot i{font-size:12px}
+  .col .thread{gap:16px;padding:24px 28px 34px}
+  .col .thread>.rcpt{width:250px;font-size:11.5px;padding:14px 14px 18px}
+  .col .thread>.rcpt small,.col .thread>.rcpt em{font-size:10px}
+  .col .thread>.chit{width:min(100%,420px)}
+}
+/* desktop: every conversation is a full-width chat window under its heading, the thread centred inside it */
+@media (min-width:900px){
+  .col section:first-child{grid-template-rows:none;row-gap:22px}
+  .col section:first-child>.k,.col section:first-child>h1,.col section:first-child>.lede,.col section:first-child>.lede+.sub{grid-column:1/-1;grid-row:auto;margin-top:0}
+  .col section>.side{grid-column:1/-1;grid-row:auto;position:static}
+  .col section>.thread,.col section:first-child>.thread,.col section>.side+.thread{grid-column:1/-1;grid-row:auto;padding:34px max(28px,calc((100% - 720px)/2)) 44px}
+  .col section:first-child>.thread~.sub{grid-column:1/-1;grid-row:auto}
+  .col .thread>.rcpt{width:290px;font-size:12.5px}
+  .col .thread>.chit{width:min(100%,460px)}
+}
+/* desktop first screen: the receipt photo sits beside the pitch as the picture; the chat below starts with what you said about it */
+@media (min-width:900px){
+  .col section:first-child{position:relative}
+  .col section:first-child>.k,.col section:first-child>h1,.col section:first-child>.lede,.col section:first-child>.lede+.sub{grid-column:1}
+  .col section:first-child .thread>.rcpt{position:absolute;right:max(24px,6%);top:150px;width:400px;font-size:15.5px;line-height:1.5;padding:24px 24px 30px;transform:rotate(3deg);box-shadow:0 30px 60px -20px rgba(8,14,70,.6);z-index:2}
+  .col section:first-child .thread>.rcpt small,.col section:first-child .thread>.rcpt em{font-size:12.5px}
+}
+</style>
+</head>
+<body>
+<div class="col">
+
+<section>
+  <p class="k">free · open source · works in Claude</p>
+  <h1>Chit</h1>
+  <p class="lede">Split bills by <b>talking</b>. No forms. Tell Claude what happened. Everyone sees who owes what.</p>
+  <p class="sub"><a href="#start" class="cta">Set it up ↓</a></p>
+  <div class="thread">
+  <div class="rcpt" role="img" aria-label="A restaurant receipt in Spanish: lamb for two, empanadas, steak, fries, a glass of Malbec, water, cover charge. Total 127,000 pesos, tip not included.">
+    <b>PARRILLA LA ESQUINA</b>
+    <small>mesa 7 · 3 cubiertos</small>
+    <div><span>Cordero patagónico</span><span>52.000</span></div>
+    <div><span>Empanadas guanaco x3</span><span>12.000</span></div>
+    <div><span>Bife de chorizo</span><span>32.000</span></div>
+    <div><span>Papas fritas</span><span>10.000</span></div>
+    <div><span>Malbec copa</span><span>10.000</span></div>
+    <div><span>Agua s/gas x2</span><span>5.000</span></div>
+    <div><span>Cubierto x3</span><span>6.000</span></div>
+    <div class="ln"><span>TOTAL $</span><span>127.000</span></div>
+    <em>propina no incluida · ¡gracias!</em>
+  </div>
+  <div class="say"><span class="ph"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><rect x="1.5" y="4" width="13" height="9.5" rx="2"/><circle cx="8" cy="8.8" r="2.6"/><path d="M5.5 4l1-1.8h3l1 1.8"/></svg>photo</span>I paid 140k with tip. I had half the lamb and the empanadas. Rest is Ben and Cy.</div>
+  <div class="bot"><i>CLAUDE</i>You don't drink, so I assume one water is yours and the wine is theirs. Right? And were the fries with your lamb?</div>
+  <div class="say">Right. And no, fries weren't mine.</div>
+  <div class="bot last"><i>CLAUDE</i>Here's the chit. OK?</div>
+  <svg class="arrow" viewBox="0 0 22 30" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M11 2v24M3 18l8 8 8-8"/></svg>
+  <div class="chit tilt print">
+    <span class="stamp">preview</span>
+    <h3>Dinner</h3>
+    <p class="meta">#12 · Parrilla La Esquina · tip spread by what each had</p>
+    <div class="row me"><span>You</span><span>46,850.40</span></div>
+    <div class="row"><span>Ben + Cy</span><span>93,149.60</span></div>
+    <div class="row tot"><span>Total ARS</span><span>140,000.00</span></div>
+    <p class="fine">You paid. Ben + Cy owe you 93,149.60 ARS.</p>
+  </div>
+  </div>
+  <p class="sub">A photo and a sentence. Any language on the receipt. It adds up to the cent.</p>
+</section>
+
+<section>
+  <h2>The old way makes you do the accounting.</h2>
+  <div class="vs">
+    <div class="old">
+      <span class="cap">Form apps</span>
+      <div class="fld">Description</div><div class="fld">Amount</div><div class="fld">Currency ▾</div><div class="fld">Paid by ▾</div><div class="fld">Split: exact ▾</div><div class="fld">You: ____</div><div class="fld">Ben: ____</div><div class="fld">Cy: ____</div>
+      <span class="count">8 fields</span>
+    </div>
+    <div class="new">
+      <span class="cap">Chit</span>
+      <p>"Taxi 12k, split it, Ben paid cash."</p>
+      <small>It knows Ben's cash came from Western Union and uses that rate, fee and all. Voice or a photo works too.</small>
+      <span class="count">1 line</span>
+    </div>
+  </div>
+</section>
+
+<section>
+  <div class="side">
+  <p class="k">messy real life, handled</p>
+  <h2>Say it like you'd text it.</h2>
+  </div>
+  <div class="thread">
+  <div class="say">Park tickets for the three of us, 135,000 Chilean pesos on my card.</div>
+  <div class="bot"><i>CLAUDE</i>Done, 45,000 each. I used Google's rate for today. Tell me if you'd rather use what your bank took.</div>
+  <div class="chit tilt">
+    <span class="stamp">rate stated</span>
+    <h3>Park tickets</h3>
+    <p class="meta">135,000 CLP · your card</p>
+    <div class="row"><span>Google rate, today</span><span>1 EUR = 1,000 CLP</span></div>
+    <div class="row"><span>Each</span><span>45.00 EUR</span></div>
+    <div class="row tot"><span>Total EUR</span><span>135.00</span></div>
+    <p class="fine">Never a rate from memory: looked up, named, and yours to overrule.</p>
+  </div>
+
+  <div class="say"><span class="ph"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><rect x="4" y="1.5" width="8" height="13" rx="2"/><path d="M7 12h2"/></svg>bank app screenshot</span>Took this out at the ATM.</div>
+  <div class="chit tilt2">
+    <span class="stamp">cash</span>
+    <h3>Cash source</h3>
+    <p class="meta">#14 · yours · read off your screenshot · nothing to split yet</p>
+    <div class="row"><span>Got</span><span>850,000.00 ARS</span></div>
+    <div class="row"><span>Cost, fee included</span><span>500.00 EUR</span></div>
+    <div class="row tot"><span>Your real rate</span><span>1 EUR = 1,700 ARS</span></div>
+  </div>
+
+  <div class="say">Paid that dinner in cash.</div>
+  <div class="chit tilt">
+    <h3>Dinner, in EUR</h3>
+    <p class="meta">priced at what your cash really cost</p>
+    <div class="row me"><span>You</span><span>27.56</span></div>
+    <div class="row"><span>Ben + Cy</span><span>54.79</span></div>
+    <div class="row tot"><span>Total EUR</span><span>82.35</span></div>
+    <p class="fine">The ATM fee is shared by who ate what. 710,000.00 ARS of your cash is left.</p>
+  </div>
+
+  <div class="say">Hotel went on my card, bank took 212.40 EUR. City tax was cash, 9,000 pesos.</div>
+  <div class="chit tilt2">
+    <h3>Hotel</h3>
+    <p class="meta">one stay, two ways of paying</p>
+    <div class="row"><span>Card · what the bank charged</span><span>212.40</span></div>
+    <div class="row"><span>City tax · 9,000 ARS cash</span><span>5.29</span></div>
+    <div class="row tot"><span>Total EUR</span><span>217.69</span></div>
+    <p class="fine">Each part keeps its own real rate. Chit never makes one up.</p>
+  </div>
+
+  <div class="say">Ben and Cy share their money. Treat them as one.</div>
+  <div class="chit tilt">
+    <span class="stamp">on record</span>
+    <h3>Who owes what</h3>
+    <p class="meta">1 payment settles it</p>
+    <div class="row tot"><span>Ben + Cy pay you</span><span>289.92 EUR</span></div>
+    <p class="fine">It's a signed note now, so nobody argues later.</p>
+  </div>
+  </div>
+</section>
+
+<section>
+  <div class="side">
+  <p class="k">plans change</p>
+  <h2>Try that in a form.</h2>
+  </div>
+  <div class="thread">
+  <div class="say">Dana joined late. Add her to all the stays, except the first night. She has her own flight. No food.</div>
+  <div class="chit tilt2">
+    <span class="stamp">1 preview</span>
+    <h3>2 entries re-split</h3>
+    <p class="meta">night one, the flights and 9 food entries left alone</p>
+    <div class="row"><span>Hotel, nights 2 and 3</span><span>70.80 → 53.10 each</span></div>
+    <div class="row"><span>Cabin, 2 nights</span><span>60.00 → 45.00 each</span></div>
+    <div class="row tot"><span>Dana now owes</span><span>98.10 EUR</span></div>
+    <p class="fine">One yes writes both. The old versions stay in the record, crossed out.</p>
+  </div>
+
+  <div class="say">Cy flew home today. Her bill is done, the rest is without her.</div>
+  <div class="chit tilt">
+    <span class="stamp">on record</span>
+    <h3>Note</h3>
+    <p class="meta">signed, not about money</p>
+    <div class="row tot"><span>Splits from now on</span><span>you, Ben, Dana</span></div>
+    <p class="fine">Everyone's Claude reads the notes first, then follows them.</p>
+  </div>
+
+  <div class="say">Move what's left over into the new trip's group.</div>
+  <div class="chit tilt2">
+    <h3>Carried over</h3>
+    <p class="meta">old trip closed, new trip opened</p>
+    <div class="row"><span>Old group</span><span>closed at 0.00</span></div>
+    <div class="row tot"><span>New group: Ben + Cy owe you</span><span>318.40 EUR</span></div>
+    <p class="fine">The new group cites the old one's check code, so anyone can trace it.</p>
+  </div>
+  </div>
+</section>
+
+<section>
+  <p class="k">the shared picture · example data</p>
+  <h2>One dashboard. Everyone sees the same numbers.</h2>
+  <div class="phone" role="img" aria-label="Example of the Chit dashboard on a phone: what is owed in one number, a checked badge, one suggested payment, balances per currency, cash left, and recent entries.">
+    <div class="ph-top">
+      <div class="ph-bar"><span class="wm">Chit</span><span class="avs"><i class="av a1">Y</i><i class="av a2">B</i><i class="av a3">C</i></span></div>
+      <small>Patagonia · Ben + Cy owe you</small>
+      <strong>318.40 <u>EUR</u></strong>
+      <span class="okp"><i></i>47 chits · checked on this phone</span>
+    </div>
+    <div class="ph-body">
+      <div class="pay">Settle up<span>Ben + Cy → you</span></div>
+      <div class="tiles">
+        <div class="tile pos"><small>ARS</small><b>+280,330</b></div>
+        <div class="tile neg"><small>USD</small><b>−60</b></div>
+        <div class="tile pos"><small>EUR</small><b>+212.40</b></div>
+      </div>
+      <div class="lab">Cash left</div>
+      <div class="lots">
+        <div class="lot"><b>701k <u>ARS</u></b><div class="bar"><i style="width:82%"></i></div><small>you · 1,700 per EUR</small></div>
+        <div class="lot"><b>320k <u>ARS</u></b><div class="bar"><i style="width:71%"></i></div><small>Ben · 1,800 per EUR</small></div>
+      </div>
+      <div class="lab">Latest</div>
+      <div class="ent"><i class="ic">🥩</i><div><b>Dinner</b><small>you · cash · by item</small></div><span>140,000 ARS<small>82.35 EUR</small></span></div>
+      <div class="ent"><i class="ic">🛏️</i><div><b>Hotel</b><small>your card · what the bank took</small></div><span>212.40 EUR</span></div>
+      <div class="ent void"><i class="ic">🚕</i><div><b>Taxi</b><small>voided by Cy: logged twice</small></div><span>12,000 ARS<em>void</em></span></div>
+    </div>
+  </div>
+</section>
+
+<section>
+  <div class="side">
+  <p class="k">your view · built in your chat</p>
+  <h2>Want it nicer? Just say so.</h2>
+  <p class="sub">Customizing is a sentence. Your Claude reads the same record and builds the view you asked for.</p>
+  </div>
+  <div class="thread">
+  <div class="say">Chart what we spent per day.</div>
+  <div class="chit tilt2">
+    <h3>Spent per day, in EUR</h3>
+    <p class="meta">built in your chat, from the shared record</p>
+    <div class="bars" aria-hidden="true">
+      <div><i style="height:38%"></i><span>Thu</span></div><div><i style="height:61%"></i><span>Fri</span></div><div><i style="height:100%"></i><span>Sat</span></div><div><i style="height:24%"></i><span>Sun</span></div><div><i style="height:47%"></i><span>Mon</span></div><div><i style="height:72%"></i><span>Tue</span></div><div><i style="height:55%"></i><span>Wed</span></div>
+    </div>
+    <p class="fine">Saturday: the hotel and that dinner, 300.04 EUR.</p>
+  </div>
+  <div class="say">I think in Czech crowns. Show me everything in CZK.</div>
+  <div class="chit tilt2">
+    <span class="stamp">your view</span>
+    <h3>Everything, in CZK</h3>
+    <p class="meta">balances and every entry · today's rate: 1 EUR = 25 CZK</p>
+    <div class="row"><span>Dinner · 140,000 ARS</span><span>2,059 CZK</span></div>
+    <div class="row"><span>Hotel · 212.40 EUR</span><span>5,310 CZK</span></div>
+    <div class="row tot"><span>Ben + Cy owe you</span><span>7,960 CZK</span></div>
+    <p class="fine">A view, not a rewrite. The record keeps the currency each thing was paid in, and Ben still sees his in dollars.</p>
+  </div>
+  <div class="say">My food budget is 750 a day. Show me where I blew it.</div>
+  <div class="chit tilt">
+    <span class="stamp">3 days over</span>
+    <h3>Your food, vs 750 CZK a day</h3>
+    <p class="meta">your share only · pesos, dollars and euros turned into CZK</p>
+    <svg class="line" viewBox="0 0 320 150" role="img" aria-label="Running total of your food spending for the week against a pace line of 750 CZK a day. You go over the pace on Friday, come back under, and end the week 216 CZK under.">
+      <line x1="10" y1="128" x2="310" y2="128" stroke="#12142a" stroke-width="2"/>
+      <polyline points="22,112.0 298,16.0" fill="none" stroke="#12142a" stroke-width="1.6" stroke-dasharray="5 5"/>
+      <polyline points="22,118.1 68,93.4 114,82.0 160,75.4 206,55.2 252,46.9 298,20.6" fill="none" stroke="#1b34d8" stroke-width="3" stroke-linejoin="round" stroke-linecap="round"/>
+      <circle cx="22" cy="118.1" r="3.5" fill="#1b34d8"/><circle cx="68" cy="93.4" r="5" fill="#e8336d"/><circle cx="114" cy="82.0" r="3.5" fill="#1b34d8"/><circle cx="160" cy="75.4" r="3.5" fill="#1b34d8"/><circle cx="206" cy="55.2" r="5" fill="#e8336d"/><circle cx="252" cy="46.9" r="3.5" fill="#1b34d8"/><circle cx="298" cy="20.6" r="5" fill="#e8336d"/>
+      <g font-size="9.5" fill="#5b5f7a" font-family="inherit"><text x="22" y="146" text-anchor="middle">Thu</text><text x="68" y="146" text-anchor="middle">Fri</text><text x="114" y="146" text-anchor="middle">Sat</text><text x="160" y="146" text-anchor="middle">Sun</text><text x="206" y="146" text-anchor="middle">Mon</text><text x="252" y="146" text-anchor="middle">Tue</text><text x="298" y="146" text-anchor="middle">Wed</text><text x="298" y="10.0" text-anchor="end" fill="#12142a">pace: 750 a day</text><text x="256" y="62.9" fill="#1b34d8">you</text></g>
+    </svg>
+    <div class="row"><span>Fri · steakhouse</span><span>+ 410 over</span></div>
+    <div class="row"><span>Mon · asado</span><span>+ 198 over</span></div>
+    <div class="row"><span>Wed · farewell dinner</span><span>+ 481 over</span></div>
+    <div class="row tot"><span>Week, vs 5,250 CZK</span><span>5,034 spent</span></div>
+    <p class="fine">Three loud nights, and still 216 CZK under for the week.</p>
+  </div>
+  </div>
+</section>
+
+<section>
+  <div class="side">
+  <p class="k">after the trip</p>
+  <h2>No premium tier. Just ask.</h2>
+  </div>
+  <div class="thread">
+  <div class="say">How did the trip go against my budget?</div>
+  <div class="chit tilt">
+    <h3>Your trip, 12 days</h3>
+    <p class="meta">your share only · in EUR · example</p>
+    <div class="share" role="img" aria-label="Sleeping 46 percent, food 35 percent, getting around 19 percent."><i style="flex:45.9;background:var(--ground)"></i><i style="flex:35.2;background:var(--stamp)"></i><i style="flex:18.9;background:var(--you)"></i></div>
+    <div class="row"><span><b class="sw" style="background:var(--ground)"></b>Sleeping · 46%</span><span>538.00</span></div>
+    <div class="row"><span><b class="sw" style="background:var(--stamp)"></b>Food · 35%</span><span>412.80</span></div>
+    <div class="row"><span><b class="sw" style="background:var(--you)"></b>Getting around · 19%</span><span>221.35</span></div>
+    <div class="row tot"><span>You spent</span><span>1,172.15</span></div>
+    <p class="fine">127.85 under the 1,300 you set yourself. Cash cost you 3.1% more than card, mostly ATM fees.</p>
+  </div>
+  <p class="k">or ask</p>
+  <div class="asks"><span>Who paid the most?</span><span>What did cash cost me vs card?</span><span>Food per day, as a chart.</span><span>Am I still on track to save 500 this month?</span></div>
+  </div>
+</section>
+
+<section>
+  <h2>Everyone brings their own Claude.</h2>
+  <div class="crew">
+    <div class="mate"><i class="av a1">Y</i><div><small>you · typed</small><p>Dinner 140k, by item.</p></div></div>
+    <div class="mate"><i class="av a2">B</i><div><small>Ben · voice, from the taxi</small><p>Taxi 12k, I paid cash.</p></div></div>
+    <div class="mate"><i class="av a3">C</i><div><small>Cy · a photo of the receipt</small><p>Groceries. Split it.</p></div></div>
+  </div>
+  <div class="chit tilt2">
+    <h3>Patagonia</h3>
+    <p class="meta">one record · three Claudes</p>
+    <div class="row"><span>#45 Dinner</span><span>you</span></div>
+    <div class="row"><span>#46 Taxi</span><span>Ben</span></div>
+    <div class="row"><span>#47 Groceries</span><span>Cy</span></div>
+    <p class="fine">Every chit signed by who logged it, in order.</p>
+  </div>
+  <p class="sub">Log from any chat. Start a new one tomorrow: it already knows the group.</p>
+</section>
+
+<section>
+  <h2>Android? GPT? Gemini? Still in.</h2>
+  <div class="facts">
+    <div class="fact"><b>Any phone</b><span>Your key is a passkey: Face ID, fingerprint or screen lock. Android, Windows and Mac all do it.</span></div>
+    <div class="fact"><b>Other assistants</b><span>Chit speaks MCP, the open connector standard. Built and tested with Claude. Other assistants that take custom connectors: not tested yet.</span></div>
+    <div class="fact"><b>No assistant</b><span>Friends can log your share for you. You watch the dashboard. No account needed.</span></div>
+    <div class="fact"><b>Own tracker</b><span>Already track your spending in your assistant? Say "also log my share there".</span></div>
+  </div>
+</section>
+
+<section id="start">
+  <p class="k">walk-through · tick as you go</p>
+  <h2>Set up in about five minutes.</h2>
+  <p class="sub">Even the friend who never installs the app. One link, two taps, then they just yap at their assistant.</p>
+  <div class="tabs" role="tablist" aria-label="Which are you?">
+    <button type="button" role="tab" id="tab-join" aria-controls="path-join" aria-selected="true">I got a join link</button>
+    <button type="button" role="tab" id="tab-new" aria-controls="path-new" aria-selected="false">I'm starting a group</button>
+  </div>
+
+  <ol class="walk" id="path-join" role="tabpanel" aria-labelledby="tab-join">
+    <li><button type="button" class="tick" data-step="j1" aria-pressed="false"></button><div><b>Open your join link</b><small>In Safari or Chrome. Not inside a chat app's own browser.</small></div></li>
+    <li><button type="button" class="tick" data-step="j2" aria-pressed="false"></button><div><b>Tap Join</b><small>Your phone asks twice (Face ID, fingerprint or screen lock): once to make your key, once to sign.</small></div></li>
+    <li><button type="button" class="tick" data-step="j3" aria-pressed="false"></button><div><b>Copy your connector link</b><small>It is your key: don't share it. Then add this page to your home screen. It's your dashboard.</small></div></li>
+    <li><button type="button" class="tick" data-step="j4" aria-pressed="false"></button><div><b>Add it to Claude</b><small>claude.ai › Customize › Connectors › Add custom connector. Name: Chit. Paste the link. Sign-in: none. No such button in the app? Use claude.ai in your browser once.</small></div></li>
+    <li><button type="button" class="tick" data-step="j5" aria-pressed="false"></button><div><b>Say hi to the group</b><small>New chat, then:</small><p class="line" id="l-hi">show the chit group</p><button type="button" class="cp" data-copy="l-hi">Copy</button></div></li>
+    <li><button type="button" class="tick" data-step="j6" aria-pressed="false"></button><div><b>Log something</b><small>Photo, voice or text. Claude shows the split, you say yes.</small><p class="line" id="l-first">Taxi 12,000 ARS, split between all of us, I paid.</p><button type="button" class="cp" data-copy="l-first">Copy</button></div></li>
+  </ol>
+
+  <ol class="walk" id="path-new" role="tabpanel" aria-labelledby="tab-new" hidden>
+    <li><button type="button" class="tick" data-step="n1" aria-pressed="false"></button><div><b>Open the create link</b><small>You get it from whoever runs the Chit server. Safari or Chrome.</small></div></li>
+    <li><button type="button" class="tick" data-step="n2" aria-pressed="false"></button><div><b>Name the group and yourself, tap Create group</b><small>Your phone asks twice (Face ID, fingerprint or screen lock).</small></div></li>
+    <li><button type="button" class="tick" data-step="n3" aria-pressed="false"></button><div><b>Copy your connector link, add it to Claude</b><small>claude.ai › Customize › Connectors › Add custom connector. Name: Chit. Paste the link. Sign-in: none.</small></div></li>
+    <li><button type="button" class="tick" data-step="n4" aria-pressed="false"></button><div><b>Invite your people</b><small>On the dashboard, under Invite someone: type a name, tap Invite, confirm with your passkey. Each person gets their own join link. Send it to that person only.</small></div></li>
+    <li><button type="button" class="tick" data-step="n5" aria-pressed="false"></button><div><b>Say how your group works</b><small>Optional. It is saved as a signed note, so every later chat knows it.</small><p class="line" id="l-def">Unless I say otherwise: I pay, and Ben and Cy share their money, so treat them as one.</p><button type="button" class="cp" data-copy="l-def">Copy</button></div></li>
+    <li><button type="button" class="tick" data-step="n6" aria-pressed="false"></button><div><b>Start logging</b><small>You can put shares on people before they join.</small></div></li>
+  </ol>
+  <p class="sub" id="walk-progress" aria-live="polite">0 of 6 done</p>
+  <p class="sub">Already track your own spending in Claude? After any entry say "also log my share there". Chit gives your exact share.</p>
+</section>
+
+<section>
+  <p class="k">switching is one message</p>
+  <h2>Bring your old group with you.</h2>
+  <div class="prompt">
+    <span class="cap">Quick: just the totals</span>
+    <b>Start from today's balances.</b>
+    <p id="p-totals">Start our chit group from where our old app stands: Ben owes me 230 EUR and Cy owes me 120 EUR. Mark it as imported, as of today.</p>
+    <button type="button" data-copy="p-totals">Copy prompt</button>
+  </div>
+  <div class="prompt">
+    <span class="cap">Full: every old entry</span>
+    <b>Let Claude walk the old app for you.</b>
+    <p id="p-full">Open my Splitwise group in Chrome, read every expense and payment, and import them all into Chit, source "Splitwise". Show me the balances the import gives next to Splitwise's before you write anything.</p>
+    <button type="button" data-copy="p-full">Copy prompt</button>
+  </div>
+  <p class="sub">The full way needs Claude's Chrome extension. An export file or pasted text works too. Imported entries are stamped, so everyone sees where they came from.</p>
+</section>
+
+<section>
+  <h2>Nobody can quietly rewrite the past.</h2>
+  <div class="facts">
+    <div class="fact"><b>Signed</b><span>Your phone makes your key, once. Every entry is signed and chained to the one before.</span></div>
+    <div class="fact"><b>Never deleted</b><span>A fix is a new entry. The old one stays, struck through.</span></div>
+    <div class="fact"><b>Checked twice</b><span>Your phone re-checks every signature. Your Claude compares the check codes on every answer.</span></div>
+    <div class="fact"><b>Exact</b><span>Whole cents, per currency. No rounding drift.</span></div>
+  </div>
+  <div class="chit tilt">
+    <span class="stamp">verified</span>
+    <h3>Two check codes</h3>
+    <p class="meta">on every answer Claude gives you</p>
+    <div class="row"><span>Record</span><span>#47 · K7Q2-M9XA</span></div>
+    <div class="row"><span>Group</span><span>G·A1B2-C3D4</span></div>
+    <p class="fine">Same record code on two phones: same history. The group code moves only when someone is added, joins or is removed, and only by passkey. If either jumps, Claude tells you first.</p>
+  </div>
+  <p class="sub">The server is just a shelf. It can't rewrite the past or swap anyone's key. Rather not trust it? Run your own.</p>
+</section>
+
+<section>
+  <p class="k">why this exists</p>
+  <h2>We used to love Splitwise.</h2>
+  <div class="chit tilt2">
+    <span class="stamp">then</span>
+    <h3 class="story-h">What wore us down</h3>
+    <p class="meta">three friends, one long trip</p>
+    <div class="row"><span>A 10-second ad wait by the 3rd expense of the day</span><span>every day</span></div>
+    <div class="row"><span>A few more and that's it for the day. No more expenses. At all.</span><span>wtf</span></div>
+    <div class="row"><span>No ads</span><span>premium</span></div>
+    <div class="row"><span>"How much is that in USD?"</span><span>premium</span></div>
+    <div class="row"><span>An API key, so our agents could log for us</span><span>premium</span></div>
+    <div class="row"><span>Alternatives</span><span>same forms, last century</span></div>
+    <div class="row tot"><span>So we built our own</span><span>one bus ride</span></div>
+    <p class="fine">Fun fact: the first version was done during a bus ride across Patagonia, on patchy Starlink wifi. It&#39;s a new century. We adapted.</p>
+  </div>
+</section>
+
+<section>
+  <div class="side">
+  <p class="k">open source · free, always</p>
+  <h2>Don't want your expenses on someone's server? Run your own.</h2>
+  </div>
+  <div class="thread">
+  <div class="say">Deploy my own Chit from the repo.</div>
+  <div class="chit tilt2">
+    <span class="stamp">yours</span>
+    <h3>Your own Chit</h3>
+    <p class="meta">your Claude does the setup · about 10 minutes</p>
+    <div class="row"><span>Code</span><span>open, free</span></div>
+    <div class="row"><span>Server</span><span>one tiny machine</span></div>
+    <div class="row"><span>Hosting</span><span>about 2 USD a month</span></div>
+    <div class="row tot"><span>Chit itself</span><span>0.00</span></div>
+    <p class="fine">No plans, no premium, no ads. The instructions in the repo are written for an assistant to follow.</p>
+  </div>
+  </div>
+</section>
+
+<p class="foot">Chit · an agent-first expense splitter · numbers on this page are worked examples</p>
+</div>
+<script>
+document.addEventListener("click",function(ev){var b=ev.target.closest("[data-copy]");if(!b)return;
+var el=document.getElementById(b.getAttribute("data-copy"));var t=el.textContent;
+var was=b.textContent;
+function sel(){var r=document.createRange();r.selectNodeContents(el);var g=getSelection();g.removeAllRanges();g.addRange(r);b.textContent="Selected, now copy"}
+try{navigator.clipboard.writeText(t).then(function(){b.textContent="Copied";setTimeout(function(){b.textContent=was},1600)},sel)}catch(x){sel()}});
+(function(){
+var KEY="chit-walk-v1",done={},path="join";
+try{var s=JSON.parse(localStorage.getItem(KEY)||"{}");done=s.done||{};path=s.path==="new"?"new":"join"}catch(x){}
+function save(){try{localStorage.setItem(KEY,JSON.stringify({done:done,path:path}))}catch(x){}}
+function show(){
+  ["join","new"].forEach(function(p){var on=p===path;document.getElementById("path-"+p).hidden=!on;document.getElementById("tab-"+p).setAttribute("aria-selected",on?"true":"false")});
+  var ticks=document.querySelectorAll("#path-"+path+" .tick"),n=0;
+  document.querySelectorAll(".tick").forEach(function(t){var on=!!done[t.getAttribute("data-step")];t.setAttribute("aria-pressed",on?"true":"false");t.setAttribute("aria-label",(on?"Done: ":"Mark done: ")+t.parentNode.querySelector("b").textContent)});
+  ticks.forEach(function(t){if(done[t.getAttribute("data-step")])n++});
+  document.getElementById("walk-progress").textContent=n===ticks.length?"All done. Just talk to Claude from here.":n+" of "+ticks.length+" done";
+}
+document.addEventListener("click",function(ev){
+  var t=ev.target.closest(".tick");if(t){var k=t.getAttribute("data-step");done[k]=!done[k];save();show();return}
+  var tab=ev.target.closest("[role=tab]");if(tab){path=tab.id==="tab-new"?"new":"join";save();show()}
+});
+show();
+})();
+</script>
+</body>
+</html>

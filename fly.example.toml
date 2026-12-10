@@ -1,0 +1,49 @@
+# Fly.io config for a Chit server. Copy it to fly.toml (git ignores that file) and replace "your-app-name" and the
+# region. See docs/SELF_HOST.md. Before the first deploy, once:
+#   fly volumes create chit_data -r iad -s 1 -a your-app-name
+#   printf 'CREATE_KEY=%s\n' "$KEY" | fly secrets import -a your-app-name --stage
+app = "your-app-name"
+primary_region = "iad"
+
+[build]
+  dockerfile = "Dockerfile"
+
+[env]
+  DB_PATH = "/data/chit.sqlite"
+  # The address people open. Never change it after the first group exists: passkeys are tied to it.
+  PUBLIC_ORIGIN = "https://your-app-name.fly.dev"
+  NODE_OPTIONS = "--max-old-space-size=160"
+  # Optional switches, off unless "on" (docs/SELF_HOST.md):
+  # SAID_BY_WRITES = "on"
+  # LINK_REUSE = "on"
+  # MAIN_CURRENCY_WRITES = "on"
+
+[http_service]
+  internal_port = 8080
+  force_https = true
+  # Sleep when idle, wake on the next request. Use "stop", not "suspend": resuming from suspend has left an app
+  # unreachable.
+  auto_stop_machines = "stop"
+  auto_start_machines = true
+  min_machines_running = 0
+
+  [http_service.concurrency]
+    type = "requests"
+    soft_limit = 20
+    hard_limit = 40
+
+  [[http_service.checks]]
+    grace_period = "10s"
+    interval = "60s"
+    method = "GET"
+    path = "/health"
+    timeout = "5s"
+
+# The ledger: SQLite on a 1 GB volume. Fly snapshots volumes daily. One machine only: never two against one file.
+[mounts]
+  source = "chit_data"
+  destination = "/data"
+
+[[vm]]
+  size = "shared-cpu-1x"
+  memory = "256mb"

@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" role="img" aria-label="Chit">
+  <rect width="512" height="512" rx="112" fill="#1b34d8"/>
+  <g transform="rotate(-6 256 256)">
+    <path fill="#fbfaf4" d="M152 108h208a48 48 0 0 1 48 48v248l-32-26-30 26-30-26-30 26-30-26-30 26-30-26-30 26-32-26V156a48 48 0 0 1 48-48z"/>
+    <rect x="152" y="176" width="120" height="30" rx="15" fill="#12142a"/>
+    <rect x="152" y="250" width="208" height="60" rx="30" fill="#ffe14a"/>
+  </g>
+</svg>

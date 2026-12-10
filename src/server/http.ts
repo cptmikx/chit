@@ -1,0 +1,590 @@
+/**
+ * The whole HTTP surface as one web-standard handler.
+ *
+ *   GET  /health                      {ok:true}
+ *   GET  /api/rates                   today's market rates (USD-based), for views only; 404 when the server has none
+ *   GET  /api/config                  the rollout switches: {said_by, link_reuse, main_currency}
+ *   POST /api/groups                  x-create-key, or x-create-code (an unused create code, used up by this);
+ *                                     {event: genesis, view_key} -> {group, head}   (GROUPS_PER_HOUR in all)
+ *   POST /api/create-codes            x-create-key; {label?} -> {code, link, label, created} (the code is shown only here)
+ *   GET  /api/create-codes            x-create-key -> {codes: [{label, created, used, group}]} (never a code)
+ *   GET  /api/g/:g/events?after=N     x-view-key -> {events (at most EVENTS_PAGE), head, more}
+ *   POST /api/g/:g/events             x-view-key; {event, link_proof?} (passkey-signed by the dashboard; never a session-key
+ *                                     event; link_proof only with a delegate that reuses the person's link from another group)
+ *                                     -> {head} | 409 stale | 400 {error, code} | 429 (REST_WRITES_PER_HOUR per group + actor)
+ *   POST /mcp/:seed, /mcp + Bearer     MCP streamable HTTP, stateless, as the session's member, in every group the link works in
+ *   GET  /, /new, /g/:g, /join/:g     web/index.html;  /app.js -> web/dist/app.js;  /app.css -> web/app.css;  /sw.js -> web/sw.js
+ *   GET  /icon.svg, /apple-touch-icon.png, /icon-512.png, /manifest.webmanifest (a day's cache); /favicon.ico -> 302 /icon.svg
+ *
+ * Logs: one line per request with method, a route NAME, status and ms. Never a path, header, key or body.
+ */
+import { readFile } from "node:fs/promises";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
+import { activeSession } from "../core/chain.ts";
+import { b64, sha256, textProblem, utf8 } from "../core/codec.ts";
+import { ed25519PublicKey } from "../core/crypto.ts";
+import { ChainError } from "../core/errors.ts";
+import type { SignedEvent, State } from "../core/types.ts";
+import {
+  AMENDS_PER_HOUR,
+  CLOCK_SKEW_MS,
+  CREATE_CODE_BYTES,
+  CREATE_CODE_LABEL_MAX,
+  EVENTS_PAGE,
+  GROUPS_PER_HOUR,
+  IMPORTS_PER_HOUR,
+  MAX_BODY_BYTES,
+  MCP_MAX_BODY_BYTES,
+  REST_WRITES_PER_HOUR,
+  WriteLimiter,
+} from "./limits.ts";
+import { parseSeed, secretEquals, seedFromAuthorization } from "./links.ts";
+import { createMcpServer, type LinkGroup, type UnverifiedGroup } from "./mcp.ts";
+import type { Handler } from "./node.ts";
+import { BrokenError, CreateCodeError, NotFoundError, StaleError, type Store } from "./store.ts";
+
+import type { RateTable } from "./rates.ts";
+export type LogLine = Record<string, string | number | boolean>;
+
+export interface AppOptions {
+  store: Store;
+  /** e.g. https://chit.example, no trailing slash */
+  publicOrigin: string;
+  /** CREATE_KEY; unset = group creation is refused */
+  createKey?: string;
+  /** folder holding index.html, app.css and dist/app.js */
+  webRoot?: string;
+  now?: () => number;
+  limiter?: WriteLimiter;
+  /** confirmed chit_import calls per session key per hour (default IMPORTS_PER_HOUR) */
+  importLimiter?: WriteLimiter;
+  /** confirmed chit_amend calls per session key per hour (default AMENDS_PER_HOUR) */
+  amendLimiter?: WriteLimiter;
+  /** accepted passkey-signed REST writes per group + actor per hour (default REST_WRITES_PER_HOUR) */
+  restLimiter?: WriteLimiter;
+  /** today's market rates for views (src/server/rates.ts); unset = GET /api/rates answers 404 */
+  rates?: () => Promise<RateTable | null>;
+  /** group creations per hour on the whole server (default GROUPS_PER_HOUR) */
+  groupLimiter?: WriteLimiter;
+  log?: (line: LogLine) => void;
+  /** SAID_BY_WRITES: the MCP tools take said_by (default off; reading it is always on) */
+  saidByWrites?: boolean;
+  /** LINK_REUSE: a connector link may be added to another of its owner's groups (default off) */
+  linkReuse?: boolean;
+  /** MAIN_CURRENCY_WRITES: a note may set the group's main currency (default off; reading it is always on) */
+  mainCurrencyWrites?: boolean;
+}
+
+const GROUP_ID = /^[A-Za-z0-9_-]{16,32}$/;
+const VIEW_KEY = /^[A-Za-z0-9_-]{16,128}$/;
+/** A link proof: a 64-byte ed25519 signature, base64url. */
+const LINK_PROOF = /^[A-Za-z0-9_-]{86}$/;
+/** A create code as it may arrive in x-create-code; anything else is simply a wrong code. */
+const CREATE_CODE = /^[A-Za-z0-9_-]{22,128}$/;
+
+/** A create code is stored and looked up only as this. */
+async function createCodeHash(code: string): Promise<string> {
+  return b64(await sha256(utf8(code)));
+}
+
+export const SECURITY_HEADERS: Record<string, string> = {
+  "referrer-policy": "no-referrer",
+  "x-content-type-options": "nosniff",
+  "content-security-policy":
+    "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data:; font-src 'self'; " +
+    "manifest-src 'self'; worker-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+};
+
+export const DEFAULT_WEB_ROOT = fileURLToPath(new URL("../../web/", import.meta.url));
+
+/** The brand's icons and manifest, served from web/ and cached for a day. */
+const ASSETS: Record<string, { file: string; type: string }> = {
+  "/icon.svg": { file: "icon.svg", type: "image/svg+xml" },
+  "/apple-touch-icon.png": { file: "apple-touch-icon.png", type: "image/png" },
+  "/icon-512.png": { file: "icon-512.png", type: "image/png" },
+  "/manifest.webmanifest": { file: "manifest.webmanifest", type: "application/manifest+json; charset=utf-8" },
+};
+
+class HttpError extends Error {
+  status: number;
+  code?: string;
+  constructor(status: number, message: string, code?: string) {
+    super(message);
+    this.name = "HttpError";
+    this.status = status;
+    if (code !== undefined) this.code = code;
+  }
+}
+
+function json(body: unknown, status = 200, headers: Record<string, string> = {}): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { "content-type": "application/json", "cache-control": "no-store", ...headers },
+  });
+}
+
+function withSecurityHeaders(response: Response): Response {
+  for (const [name, value] of Object.entries(SECURITY_HEADERS)) {
+    if (!response.headers.has(name)) response.headers.set(name, value);
+  }
+  return response;
+}
+
+/** Reads a JSON body of at most MAX_BODY_BYTES, counting while it streams. An empty body is `empty` if given. */
+async function readJson(request: Request, empty?: unknown): Promise<unknown> {
+  const declared = Number(request.headers.get("content-length") ?? "0");
+  if (declared > MAX_BODY_BYTES) throw new HttpError(413, "request too large (64 KB at most)");
+  if (!request.body) {
+    if (empty !== undefined) return empty;
+    throw new HttpError(400, "a JSON body is required");
+  }
+  const reader = request.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    size += value.byteLength;
+    if (size > MAX_BODY_BYTES) {
+      await reader.cancel().catch(() => {});
+      throw new HttpError(413, "request too large (64 KB at most)");
+    }
+    chunks.push(value);
+  }
+  if (size === 0 && empty !== undefined) return empty;
+  const bytes = new Uint8Array(size);
+  let offset = 0;
+  for (const chunk of chunks) {
+    bytes.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  try {
+    return JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
+  } catch {
+    throw new HttpError(400, "the body is not valid JSON");
+  }
+}
+
+function isObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/** The event's ts must be a real instant within CLOCK_SKEW_MS of the server's clock. */
+function checkFresh(event: Record<string, unknown>, nowMs: number): void {
+  const ts = typeof event.ts === "string" ? Date.parse(event.ts) : Number.NaN;
+  if (!Number.isFinite(ts) || Math.abs(ts - nowMs) > CLOCK_SKEW_MS) {
+    throw new HttpError(400, "the event's time (ts) must be within 10 minutes of now: check the device clock", "bad_time");
+  }
+}
+
+function defaultLog(line: LogLine): void {
+  process.stdout.write(`${JSON.stringify({ t: new Date().toISOString(), ...line })}\n`);
+}
+
+export function createApp(options: AppOptions): Handler {
+  const { store, publicOrigin } = options;
+  const now = options.now ?? Date.now;
+  const limiter = options.limiter ?? new WriteLimiter(undefined, now);
+  const importLimiter = options.importLimiter ?? new WriteLimiter(IMPORTS_PER_HOUR, now);
+  const amendLimiter = options.amendLimiter ?? new WriteLimiter(AMENDS_PER_HOUR, now);
+  const restLimiter = options.restLimiter ?? new WriteLimiter(REST_WRITES_PER_HOUR, now);
+  const groupLimiter = options.groupLimiter ?? new WriteLimiter(GROUPS_PER_HOUR, now);
+  const log = options.log ?? defaultLog;
+  const webRoot = options.webRoot ?? DEFAULT_WEB_ROOT;
+  const createKey = options.createKey?.trim() || undefined;
+  const saidByWrites = options.saidByWrites === true;
+  const linkReuse = options.linkReuse === true;
+  const mainCurrencyWrites = options.mainCurrencyWrites === true;
+
+  // ------------------------------------------------------------ REST
+
+  /** The owner's routes: x-create-key. No CREATE_KEY on the server: 403; a wrong or missing key: 401. */
+  function ownerAuth(request: Request): void {
+    if (!createKey) throw new HttpError(403, "group creation is turned off on this server (no CREATE_KEY)");
+    if (!secretEquals(request.headers.get("x-create-key"), createKey)) throw new HttpError(401, "unauthorized");
+  }
+
+  /**
+   * Who may create a group: the create key (exactly as before), or an unused create code in x-create-code. A wrong
+   * key, a wrong code and a used code all get the same 401. A code is looked up by its SHA-256 (nothing to compare
+   * in constant time: the stored value is a hash and the lookup is by the hash of what was sent); it is used up only
+   * when the group is written (Store.createGroup), so a creation that fails keeps it. Returns the code's hash.
+   */
+  async function createAuth(request: Request): Promise<string | undefined> {
+    const code = request.headers.get("x-create-code");
+    if (code === null || request.headers.has("x-create-key")) {
+      ownerAuth(request);
+      return undefined;
+    }
+    if (!createKey) throw new HttpError(403, "group creation is turned off on this server (no CREATE_KEY)");
+    const hash = CREATE_CODE.test(code) ? await createCodeHash(code) : "";
+    if (!hash || !store.createCodeUsable(hash)) throw new HttpError(401, "unauthorized");
+    return hash;
+  }
+
+  async function mintCreateCode(request: Request): Promise<Response> {
+    ownerAuth(request);
+    const body = await readJson(request, {});
+    if (!isObject(body)) throw new HttpError(400, "body must be {label?}", "bad_shape");
+    let label: string | null = null;
+    if (body.label !== undefined && body.label !== null) {
+      if (typeof body.label !== "string") throw new HttpError(400, "label must be text", "bad_shape");
+      const text = body.label.trim();
+      if (text.length > CREATE_CODE_LABEL_MAX) throw new HttpError(400, `label: at most ${CREATE_CODE_LABEL_MAX} characters`, "bad_shape");
+      const problem = text ? textProblem(text) : null;
+      if (problem) throw new HttpError(400, `label ${problem}`, "bad_shape");
+      label = text || null;
+    }
+    const code = b64(crypto.getRandomValues(new Uint8Array(CREATE_CODE_BYTES)));
+    const created = now();
+    store.addCreateCode(await createCodeHash(code), label, created);
+    return json({ code, link: `${publicOrigin}/new#code=${code}`, label, created: new Date(created).toISOString() }, 201);
+  }
+
+  function listCreateCodes(request: Request): Response {
+    ownerAuth(request);
+    const iso = (ms: number | null) => (ms === null ? null : new Date(ms).toISOString());
+    const codes = store.createCodes().map((c) => ({ label: c.label, created: iso(c.created_at), used: iso(c.used_at), group: c.used_group }));
+    return json({ codes });
+  }
+
+  async function createGroup(request: Request): Promise<Response> {
+    const codeHash = await createAuth(request);
+    const body = await readJson(request);
+    if (!isObject(body) || !isObject(body.event) || typeof body.view_key !== "string") {
+      throw new HttpError(400, "body must be {event, view_key}", "bad_shape");
+    }
+    const event = body.event;
+    const viewKey = body.view_key;
+    if (!VIEW_KEY.test(viewKey)) throw new HttpError(400, "view_key must be 16-128 base64url characters", "bad_shape");
+    if (event.type !== "genesis" || !isObject(event.body)) throw new HttpError(400, "event must be a genesis event", "bad_shape");
+    // MAIN_CURRENCY_WRITES: a group born with a main currency, only while the server takes one (an older server could
+    // not fold such a genesis); refused before anything is written, so a create code stays unused
+    if (!mainCurrencyWrites && "main_currency" in event.body) {
+      throw new HttpError(400, "main_currency is not switched on on this server: create the group without it", "bad_shape");
+    }
+    if (typeof event.group !== "string" || !GROUP_ID.test(event.group)) {
+      throw new HttpError(400, "group id must be 16-32 base64url characters", "bad_shape");
+    }
+    if (event.body.origin !== publicOrigin) throw new HttpError(400, `origin must be ${publicOrigin}`, "bad_shape");
+    if (event.body.view_hash !== b64(await sha256(utf8(viewKey)))) throw new HttpError(400, "view_hash does not match view_key", "bad_shape");
+    checkFresh(event, now());
+    if (store.groupExists(event.group)) throw new HttpError(409, "that group id is taken", "duplicate");
+    const state = await groupLimiter.counted(
+      "all",
+      () => new HttpError(429, `too many groups were created in the last hour (${groupLimiter.limit} at most); try again later`, "rate_limited"),
+      () =>
+        store.createGroup(
+          event as unknown as SignedEvent,
+          viewKey,
+          new Date(now()).toISOString(),
+          codeHash === undefined ? undefined : { hash: codeHash, at: now() },
+        ),
+    );
+    return json({ group: state.group, head: state.head }, 201);
+  }
+
+  /** The group from the path, authorised by x-view-key. Unknown group and wrong key look the same. */
+  function viewAuth(request: Request, group: string): void {
+    const viewKey = GROUP_ID.test(group) ? store.viewKeyOf(group) : undefined;
+    if (!secretEquals(request.headers.get("x-view-key"), viewKey)) throw new HttpError(401, "unauthorized");
+  }
+
+  function listEvents(request: Request, group: string): Response {
+    viewAuth(request, group);
+    const param = new URL(request.url).searchParams.get("after");
+    const after = param === null || param === "" ? 0 : Number(param);
+    if (!Number.isSafeInteger(after) || after < 0) throw new HttpError(400, "after must be a whole number >= 0");
+    // One page at a time: {events (at most EVENTS_PAGE), head, more}. The client asks again from the last seq.
+    return json(store.eventsAfter(group, after, EVENTS_PAGE));
+  }
+
+  /**
+   * The dashboard's own writes: passkey-signed (WebAuthn) events only. A session-key (ed25519) event is the
+   * connector's, built and signed by the MCP tools with their checks (preview, duplicate guard, write cap); it never
+   * comes in here. Accepted writes are capped per group + actor.
+   */
+  async function postEvent(request: Request, group: string): Promise<Response> {
+    viewAuth(request, group);
+    const body = await readJson(request);
+    if (!isObject(body) || !isObject(body.event)) throw new HttpError(400, "body must be {event}", "bad_shape");
+    const event = body.event;
+    // with a delegate of a connector link the person already uses in another group: the link's own signature for this
+    // delegate. With LINK_REUSE off it is not read at all, so such a delegate is refused exactly as before.
+    let linkProof: string | undefined;
+    if (linkReuse && body.link_proof !== undefined) {
+      if (typeof body.link_proof !== "string" || !LINK_PROOF.test(body.link_proof)) throw new HttpError(400, "link_proof must be a signature", "bad_shape");
+      if (event.type !== "delegate") throw new HttpError(400, "link_proof goes only with a delegate", "bad_shape");
+      linkProof = body.link_proof;
+    }
+    if (event.group !== group) throw new HttpError(400, "the event is for another group", "bad_shape");
+    if (event.type === "genesis") throw new HttpError(400, "a genesis event goes to POST /api/groups", "bad_shape");
+    // SAID_BY_WRITES off is a real write gate on every route: an older server cannot read an entry that carries
+    // said_by, so none may be written until the switch is on (rollback stays safe).
+    if (!saidByWrites && isObject(event.body) && "said_by" in event.body) {
+      throw new HttpError(400, "said_by is not switched on on this server", "bad_shape");
+    }
+    // MAIN_CURRENCY_WRITES: the same kind of gate, for a note that sets the main currency
+    if (!mainCurrencyWrites && isObject(event.body) && "main_currency" in event.body) {
+      throw new HttpError(400, "main_currency is not switched on on this server", "bad_shape");
+    }
+    if (!isObject(event.sig) || event.sig.alg !== "webauthn") {
+      throw new HttpError(400, "connector-signed entries go through the connector", "not_authorised");
+    }
+    if (typeof event.actor !== "string" || event.actor.length > 16) throw new HttpError(400, "the event has no valid actor", "bad_shape");
+    checkFresh(event, now());
+    try {
+      const { state } = await restLimiter.counted(
+        `${group}:${event.actor}`,
+        () => new HttpError(429, `too many entries from this member in the last hour (${restLimiter.limit} at most); try again later`, "rate_limited"),
+        () =>
+          store.append(
+            group,
+            async (current) => {
+              if (typeof event.seq === "number" && event.seq <= current.head.seq) throw new StaleError(current.head);
+              return event as unknown as SignedEvent;
+            },
+            linkProof !== undefined ? { linkProof } : {},
+          ),
+      );
+      return json({ head: state.head });
+    } catch (error) {
+      if (error instanceof StaleError) return json({ error: "stale", head: error.head }, 409);
+      throw error;
+    }
+  }
+
+  // ------------------------------------------------------------ MCP
+
+  async function mcp(request: Request, seedText: string | undefined): Promise<Response> {
+    const seed = seedText !== undefined ? parseSeed(seedText) : seedFromAuthorization(request.headers.get("authorization"));
+    if (!seed) return unauthorized();
+    try {
+      const key = b64(await ed25519PublicKey(seed));
+      // every group this link works in now: revoked or expired in one group, it goes on in the others
+      const at = new Date(now()).toISOString();
+      const groups: LinkGroup[] = [];
+      // groups whose stored record does not verify: named to the assistant, never read or written
+      const unverified: UnverifiedGroup[] = [];
+      let broken: BrokenError | undefined;
+      for (const group of store.groupsOfSession(key)) {
+        let state: State;
+        try {
+          state = await store.state(group);
+        } catch (error) {
+          if (!(error instanceof BrokenError)) throw error;
+          broken ??= error;
+          // named to this link only if it still worked there at the last entry that verifies; a group it was taken
+          // out of stays invisible (and does not make a one-group link a several-group one)
+          const good = store.lastVerified(group);
+          if (good && activeSession(good, key, good.head.ts)) unverified.push({ group, name: store.firstName(group), error: error.message });
+          continue;
+        }
+        const session = activeSession(state, key, at);
+        const member = session ? state.members.find((m) => m.id === session.member) : undefined;
+        if (!session || !member || member.removed_seq !== null) continue;
+        groups.push({ group, member: member.id, viewKey: store.viewKeyOf(group) ?? "", name: state.name, since: store.eventTs(group, session.granted_seq) });
+      }
+      if (!groups.length) {
+        // a link whose only group no longer verifies answers as it always did
+        if (broken) throw broken;
+        return unauthorized();
+      }
+      if (request.method !== "POST") {
+        // Stateless server: no standalone SSE stream (GET) and no sessions to end (DELETE).
+        return json({ jsonrpc: "2.0", error: { code: -32000, message: "Method not allowed." }, id: null }, 405, { allow: "POST" });
+      }
+      const server = createMcpServer({
+        store,
+        groups,
+        unverified,
+        saidByWrites,
+        mainCurrencyWrites,
+        ...(options.rates ? { rates: options.rates } : {}),
+        linkReuse,
+        sessionKey: key,
+        seed,
+        publicOrigin,
+        now,
+        limiter,
+        importLimiter,
+        amendLimiter,
+        log: (fields) => log({ route: "mcp.tool", ...fields }),
+      });
+      const transport = new WebStandardStreamableHTTPServerTransport({
+        sessionIdGenerator: undefined,
+        enableJsonResponse: true,
+        maxRequestBodySize: MCP_MAX_BODY_BYTES,
+      });
+      await server.connect(transport);
+      try {
+        return await transport.handleRequest(request);
+      } finally {
+        await transport.close().catch(() => {});
+        await server.close().catch(() => {});
+      }
+    } finally {
+      seed.fill(0);
+    }
+  }
+
+  /**
+   * POST /api/link-info, Authorization: Bearer <seed> (LINK_REUSE only): until when a connector link works and under
+   * which name, read with the link itself, so the dashboard can add it to another group without outliving it. Nothing
+   * about any group; never logged. Unknown, revoked or expired everywhere: 401, as on /mcp.
+   */
+  async function linkInfo(request: Request): Promise<Response> {
+    const seed = seedFromAuthorization(request.headers.get("authorization"));
+    if (!seed) return unauthorized();
+    try {
+      const key = b64(await ed25519PublicKey(seed));
+      const reach = await store.linkReach(key, new Date(now()).toISOString());
+      return reach ? json({ expires: reach.expires, label: reach.label }, 200, { "cache-control": "no-store" }) : unauthorized();
+    } finally {
+      seed.fill(0);
+    }
+  }
+
+  function unauthorized(): Response {
+    return json(
+      { error: "unauthorized", message: "This connector link is not valid: unknown, revoked or expired. Make a new one on the group's dashboard." },
+      401,
+    );
+  }
+
+  // ------------------------------------------------------------ static
+
+  async function serveFile(file: string, type: string, cache: string): Promise<Response> {
+    try {
+      const body = await readFile(join(webRoot, file));
+      return new Response(body, { status: 200, headers: { "content-type": type, "cache-control": cache } });
+    } catch {
+      return json({ error: "not found" }, 404);
+    }
+  }
+
+  /**
+   * The page shell, the same for every path: link previews (Open Graph) want an absolute image URL, so the one
+   * relative `/icon-512.png` preview image becomes `<PUBLIC_ORIGIN>/icon-512.png`. Nothing about any group goes in.
+   */
+  async function serveShell(): Promise<Response> {
+    try {
+      const html = (await readFile(join(webRoot, "index.html"), "utf8")).replaceAll('content="/icon-512.png"', `content="${publicOrigin}/icon-512.png"`);
+      return new Response(html, { status: 200, headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" } });
+    } catch {
+      return json({ error: "not found" }, 404);
+    }
+  }
+
+  // ------------------------------------------------------------ routing
+
+  interface Route {
+    name: string;
+    run: () => Promise<Response> | Response;
+  }
+
+  function route(request: Request): Route {
+    const path = new URL(request.url).pathname;
+    const method = request.method;
+    const read = method === "GET" || method === "HEAD";
+    const notAllowed = (name: string, allow: string): Route => ({
+      name,
+      run: () => json({ error: "method not allowed" }, 405, { allow }),
+    });
+
+    if (path === "/health") return read ? { name: "health", run: () => json({ ok: true }) } : notAllowed("health", "GET, HEAD");
+    if (path === "/mcp") return { name: "mcp", run: () => mcp(request, undefined) };
+    const mcpMatch = /^\/mcp\/([^/]+)\/?$/.exec(path);
+    if (mcpMatch) return { name: "mcp", run: () => mcp(request, mcpMatch[1]) };
+    // market rates for views: public numbers, nothing about any group; never written into a record
+    if (path === "/api/rates") {
+      if (!read) return notAllowed("api.rates", "GET, HEAD");
+      return {
+        name: "api.rates",
+        run: async () => {
+          const table = options.rates ? await options.rates() : null;
+          return table ? json(table, 200, { "cache-control": "public, max-age=3600" }) : json({ error: "no rates" }, 404);
+        },
+      };
+    }
+    // what this server allows, for the web app: three rollout switches, nothing secret
+    if (path === "/api/config") {
+      if (!read) return notAllowed("api.config", "GET, HEAD");
+      return {
+        name: "api.config",
+        run: () => json({ said_by: saidByWrites, link_reuse: linkReuse, main_currency: mainCurrencyWrites }, 200, { "cache-control": "no-cache" }),
+      };
+    }
+    if (path === "/api/link-info" && linkReuse) {
+      return method === "POST" ? { name: "api.link-info", run: () => linkInfo(request) } : notAllowed("api.link-info", "POST");
+    }
+    if (path === "/api/groups") {
+      return method === "POST" ? { name: "api.groups.post", run: () => createGroup(request) } : notAllowed("api.groups", "POST");
+    }
+    if (path === "/api/create-codes") {
+      if (method === "POST") return { name: "api.create-codes.post", run: () => mintCreateCode(request) };
+      if (read) return { name: "api.create-codes.get", run: () => listCreateCodes(request) };
+      return notAllowed("api.create-codes", "GET, POST");
+    }
+    const events = /^\/api\/g\/([^/]+)\/events$/.exec(path);
+    if (events) {
+      const group = events[1]!;
+      if (read) return { name: "api.events.get", run: () => listEvents(request, group) };
+      if (method === "POST") return { name: "api.events.post", run: () => postEvent(request, group) };
+      return notAllowed("api.events", "GET, POST");
+    }
+    if (path === "/" || path === "/new" || /^\/(g|join)\/[A-Za-z0-9_-]{1,64}\/?$/.test(path)) {
+      return read ? { name: "static.html", run: () => serveShell() } : notAllowed("static", "GET, HEAD");
+    }
+    if (path === "/app.js") {
+      return read ? { name: "static.js", run: () => serveFile("dist/app.js", "text/javascript; charset=utf-8", "no-cache") } : notAllowed("static", "GET, HEAD");
+    }
+    const asset = ASSETS[path];
+    if (asset) {
+      return read ? { name: "static.icon", run: () => serveFile(asset.file, asset.type, "public, max-age=86400") } : notAllowed("static", "GET, HEAD");
+    }
+    if (path === "/favicon.ico") {
+      return read
+        ? { name: "static.icon", run: () => new Response(null, { status: 302, headers: { location: "/icon.svg", "cache-control": "public, max-age=86400" } }) }
+        : notAllowed("static", "GET, HEAD");
+    }
+    // the service worker (offline shell); always re-checked, so a new one takes over at the next visit
+    if (path === "/sw.js") {
+      return read ? { name: "static.sw", run: () => serveFile("sw.js", "text/javascript; charset=utf-8", "no-cache") } : notAllowed("static", "GET, HEAD");
+    }
+    if (path === "/app.css") {
+      return read ? { name: "static.css", run: () => serveFile("app.css", "text/css; charset=utf-8", "no-cache") } : notAllowed("static", "GET, HEAD");
+    }
+    return { name: "notfound", run: () => json({ error: "not found" }, 404) };
+  }
+
+  return async (request: Request): Promise<Response> => {
+    const started = now();
+    let name = "unknown";
+    let response: Response;
+    try {
+      const r = route(request);
+      name = r.name;
+      response = await r.run();
+    } catch (error) {
+      if (error instanceof HttpError) {
+        response = json({ error: error.message, ...(error.code ? { code: error.code } : {}) }, error.status);
+      } else if (error instanceof ChainError) {
+        response = json({ error: error.message, code: error.code }, 400);
+      } else if (error instanceof BrokenError) {
+        response = json({ error: error.message, code: "broken" }, 409);
+      } else if (error instanceof NotFoundError) {
+        response = json({ error: "not found" }, 404);
+      } else if (error instanceof CreateCodeError) {
+        response = json({ error: "unauthorized" }, 401);
+      } else {
+        log({ route: name, error: error instanceof Error ? error.name : "unknown" });
+        response = json({ error: "internal error" }, 500);
+      }
+    }
+    log({ method: request.method, route: name, status: response.status, ms: Math.round(now() - started) });
+    return withSecurityHeaders(response);
+  };
+}

@@ -1,0 +1,34 @@
+{
+  "name": "chit",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Split shared expenses by talking to your AI assistant: a signed, append-only group ledger with an MCP connector and a passkey dashboard.",
+  "license": "MIT",
+  "homepage": "https://github.com/cptmikx/chit#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/cptmikx/chit.git"
+  },
+  "bugs": {
+    "url": "https://github.com/cptmikx/chit/issues"
+  },
+  "keywords": ["expenses", "split-bills", "mcp", "passkeys", "ledger"],
+  "type": "module",
+  "engines": { "node": ">=24" },
+  "scripts": {
+    "start": "node src/server/main.ts",
+    "build:web": "esbuild web/app.ts --bundle --format=esm --target=es2022 --minify --outfile=web/dist/app.js",
+    "typecheck": "tsc --noEmit",
+    "test": "node --test \"test/**/*.test.ts\"",
+    "e2e": "node scripts/e2e.ts"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.20.0",
+    "zod": "^3.25.0"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "esbuild": "^0.25.0",
+    "typescript": "^5.8.0"
+  }
+}
