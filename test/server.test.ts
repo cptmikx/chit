@@ -15,10 +15,13 @@ import { b64, sha256, utf8, webauthnChallenge } from "../src/core/codec.ts";
 import { ed25519PublicKey, ed25519Sign, joinMessage, linkReuseMessage, lowS, pkhOf, signEventWithSeed } from "../src/core/crypto.ts";
 import type { B64, SignedEvent, SigWebAuthn, State, UnsignedEvent } from "../src/core/types.ts";
 import { balances, mainCurrencyOf } from "../src/core/ledger.ts";
-import { allConverted, entryIn, marketRates, notConverted, nothingConverts, viewIn } from "../src/core/convert.ts";
+import { allConverted, autoFx, autoTarget, entryIn, marketRate, marketRates, notConverted, nothingConverts, viewIn, type MarketTable } from "../src/core/convert.ts";
+import { convertMinor } from "../src/core/money.ts";
 import { startServer, type Running, type StartOptions } from "../src/server/main.ts";
 import { confirmToken } from "../src/server/mcp.ts";
+import { tokenBody } from "../src/server/build.ts";
 import { Store } from "../src/server/store.ts";
+import type { Market, RateTable } from "../src/server/rates.ts";
 
 const ORIGIN = "http://localhost:5173";
 const RP_ID = "localhost";
@@ -97,7 +100,7 @@ interface Env {
 }
 
 async function boot(
-  options: Partial<Pick<StartOptions, "writesPerHour" | "restWritesPerHour" | "groupsPerHour" | "webRoot" | "dbPath" | "saidByWrites" | "linkReuse" | "mainCurrencyWrites" | "rates">> & {
+  options: Partial<Pick<StartOptions, "writesPerHour" | "restWritesPerHour" | "groupsPerHour" | "webRoot" | "dbPath" | "saidByWrites" | "linkReuse" | "mainCurrencyWrites" | "rates" | "market" | "autoRate" | "marketFetch" | "rateBudgetMs">> & {
     createKey?: string;
     t?: number;
   } = {},
@@ -114,7 +117,12 @@ async function boot(
     saidByWrites: options.saidByWrites ?? true,
     linkReuse: options.linkReuse ?? true,
     mainCurrencyWrites: options.mainCurrencyWrites ?? true,
-    ...(options.rates ? { rates: options.rates } : {}),
+    // a test's market table stands for every day up to today (each entry's own day then finds one), unless the test
+    // brings a market of its own
+    ...(options.market ? { market: options.market } : options.rates ? { market: everyDay(options.rates, () => clock.t) } : {}),
+    ...(options.marketFetch ? { marketFetch: options.marketFetch } : {}),
+    ...(options.rateBudgetMs !== undefined ? { rateBudgetMs: options.rateBudgetMs } : {}),
+    ...(options.autoRate ? { autoRate: true } : {}),
     ...(options.createKey !== undefined ? { createKey: options.createKey } : { createKey: CREATE_KEY }),
     ...(options.writesPerHour ? { writesPerHour: options.writesPerHour } : {}),
     ...(options.restWritesPerHour ? { restWritesPerHour: options.restWritesPerHour } : {}),
@@ -124,6 +132,19 @@ async function boot(
     log: (line) => logs.push(line),
   });
   return { running, url: running.url, clock, logs, db };
+}
+
+/** A market where one table (re-dated) stands for every day up to today; a later day has none. */
+function everyDay(get: () => Promise<RateTable | null>, now: () => number): Market {
+  const today = () => new Date(now()).toISOString().slice(0, 10);
+  return {
+    latest: get,
+    today,
+    async days(list) {
+      const table = await get();
+      return new Map(list.map((d) => [d, table && d <= today() ? { ...table, day: d } : null]));
+    },
+  };
 }
 
 interface Group {
@@ -2678,10 +2699,10 @@ test("review C: with LINK_REUSE off a key stays in one group, exactly as before,
   assert.equal((await api(env, "/api/link-info", { method: "POST", headers: { authorization: `Bearer ${b64(benTrip.seed)}` } })).status, 404);
   const cfg = await api(env, "/api/config");
   assert.equal(cfg.status, 200);
-  assert.deepEqual(cfg.body, { said_by: false, link_reuse: false, main_currency: false });
+  assert.deepEqual(cfg.body, { said_by: false, link_reuse: false, main_currency: false, auto_rate: false, market: false });
   const on = await boot();
   t.after(() => on.running.close());
-  assert.deepEqual((await api(on, "/api/config")).body, { said_by: true, link_reuse: true, main_currency: true });
+  assert.deepEqual((await api(on, "/api/config")).body, { said_by: true, link_reuse: true, main_currency: true, auto_rate: false, market: false });
 });
 
 test("review C: with SAID_BY_WRITES off the tools don't take said_by, don't ask who is typing, and older said_by entries still show", async (t) => {
@@ -3026,7 +3047,7 @@ test("chit_balances: one currency by default; today's market rate only where an 
   const one = await call(link, "chit_balances");
   // Ana owes Ben 10000 + 5000 (ARS) + 50 EUR at the entry's own 1500 = 75000; Ben owes Ana 5 USD at the market 1000 = 5000
   assert.match(one.text, /^In ARS:\n {2}Ana -85,000\.00\n {2}Ben \+85,000\.00\n {2}Settle: Ana owes Ben 85,000\.00 ARS\n/, one.text);
-  assert.match(one.text, /USD→ARS at 1000 \(market rate \(test\), 2026-12-10, view only\), 1 entry/);
+  assert.match(one.text, /USD→ARS at each entry's own day's market rate \(1 entry, \d+ \w{3}\), view only/);
   assert.match(one.text, /EUR→ARS at 1500 \(the bank\), 1 entry/, "an entry's own rate wins over the market table");
   assert.doesNotMatch(one.text, /^USD:|^EUR:|^ARS:/m, "no per-currency lists when everything fits in one");
   assert.match(one.text, /That is everything, in one currency/);
@@ -3116,7 +3137,7 @@ test("main currency: chit_note records the group's choice; chit_group says who c
 
   // one currency in use (ARS) but the group chose CLP: shown in CLP at today's market rate (900 / 1000), a view only
   bal = await call(ana, "chit_balances");
-  assert.match(bal.text, /^In CLP:\n {2}Ana -13,500\n {2}Ben \+13,500\n {2}Settle: Ana owes Ben 13,500 CLP\n {2}ARS→CLP at 0\.9 \(market rate \(test\), 2026-12-10, view only\), 2 entries\n/, bal.text);
+  assert.match(bal.text, /^In CLP:\n {2}Ana -13,500\n {2}Ben \+13,500\n {2}Settle: Ana owes Ben 13,500 CLP\n {2}ARS→CLP at each entry's own day's market rate \(2 entries, 10 Dec\), view only\n/, bal.text);
   assert.match(bal.text, new RegExp(`That is everything, in one currency: CLP, the group's main currency \\(note #${clpSeq}\\); in use: ARS\\.`));
   assert.equal(bal.data.converted.currency, "CLP");
   assert.equal(bal.data.main_currency.set, true);
@@ -3152,7 +3173,7 @@ test("main currency: with no rate into the chosen one, chit_balances lists each 
   await call(link, "chit_add_expense", { desc: "Dinner", currency: "ARS", total: "20000", paid_by: "me", split_equally: ["me", "Ana"], confirmed: true });
   await call(link, "chit_note", { text: "Totals in CLP from now on", main_currency: "CLP", confirmed: true });
   const bal = await call(link, "chit_balances");
-  assert.match(bal.text, /^Main currency CLP: no rate into it \(none recorded, none given, no market rate today\), so each currency as paid:\nARS:\n {2}Ana -10,000\.00\n {2}Ben \+10,000\.00\n/, bal.text);
+  assert.match(bal.text, /^Main currency CLP: no rate into it \(none recorded, none given, no market rate for their days\), so each currency as paid:\nARS:\n {2}Ana -10,000\.00\n {2}Ben \+10,000\.00\n/, bal.text);
   assert.doesNotMatch(bal.text, /In CLP:|all settled/);
   assert.equal(bal.data.converted, undefined);
   assert.equal(bal.data.currencies.length, 1);
@@ -3243,7 +3264,7 @@ test("main currency: the page's shared conversion (core/convert.ts) and chit_bal
   const bal = await call(link, "chit_balances");
   // 100,000.00 ARS → 100.00 EUR (the entry's own rate) → 2,500.00 CZK (25 per EUR today); Ana owes 1,250 - 50 = 1,200
   assert.match(bal.text, /^In CZK:\n {2}Ana -1,200\.00\n {2}Ben \+1,200\.00\n/, bal.text);
-  assert.match(bal.text, /ARS→EUR at each entry's recorded rate, then EUR→CZK at 25 \(market rate \(test\), 2026-12-10, view only\), 1 entry/);
+  assert.match(bal.text, /ARS→EUR at each entry's recorded rate, then EUR→CZK at each entry's own day's market rate \(1 entry, \d+ \w{3}\), view only/);
   assert.match(bal.text, /That is everything, in one currency: CZK/);
 
   // the dashboard's path: the same record folded in the browser's code, the same rates, the same view
@@ -3251,7 +3272,8 @@ test("main currency: the page's shared conversion (core/convert.ts) and chit_bal
   const state = await foldAll(events);
   const to = mainCurrencyOf(state)!.currency;
   assert.equal(to, "CZK");
-  const cv = viewIn(state, to, marketRates(state, to, table));
+  // each entry at its own day's table (here the one table stands for every day), as the page gets them from /api/rates?day=
+  const cv = viewIn(state, to, {}, (day) => ({ ...table, day }));
   assert.equal(nothingConverts(state, cv), false);
   assert.deepEqual(cv.unconverted, {}, "nothing left in ARS on the page either");
   assert.deepEqual(
@@ -3259,7 +3281,10 @@ test("main currency: the page's shared conversion (core/convert.ts) and chit_bal
     Object.fromEntries(bal.data.converted.net.map((r: any) => [r.member, r.amount])),
     "page total = chit_balances total",
   );
-  assert.deepEqual(cv.chained, bal.data.converted.chained);
+  assert.deepEqual(cv.daily, bal.data.converted.daily);
+  assert.equal(cv.daily[0]!.through, "EUR");
+  // one table for all (the older call) still gives the same total
+  assert.deepEqual(viewIn(state, to, marketRates(state, to, table)).net, cv.net);
   // without the hop (the ledger's convertedView alone) the ARS dinner would have stayed apart: the bug this closes
   const { convertedView } = await import("../src/core/ledger.ts");
   assert.deepEqual(Object.keys(convertedView(state, to, marketRates(state, to, table)).unconverted), ["ARS"]);
@@ -3280,7 +3305,7 @@ test("review 2-1: the entry's own rate wins over a market rate straight from its
 
   let bal = await call(link, "chit_balances");
   assert.match(bal.text, /^In CZK:\n {2}Ana -2\.50\n {2}Ben \+2\.50\n/, bal.text);
-  assert.match(bal.text, /ARS→EUR at each entry's recorded rate, then EUR→CZK at 50 \(market rate \(test\), 2026-12-10, view only\), 1 entry/);
+  assert.match(bal.text, /ARS→EUR at each entry's recorded rate, then EUR→CZK at each entry's own day's market rate \(1 entry, \d+ \w{3}\), view only/);
   assert.doesNotMatch(bal.text, /ARS→CZK at 0\.025/, "the market's straight rate is not used");
   assert.match(bal.text, /That is everything, in one currency: CZK/);
 
@@ -3442,4 +3467,513 @@ test("review C: with MAIN_CURRENCY_WRITES off no route takes main_currency, the 
   assert.equal(direct.status, 400, JSON.stringify(direct.body));
   assert.match(JSON.stringify(direct.body), /main_currency is not switched on/);
   assert.deepEqual(await head(off, g), before);
+});
+
+// ---------------------------------------------------------------- the automatic rate, and each entry's own day's rate
+
+/** 100 filler currencies: a dated table with fewer is not trusted (rates.ts MIN_CURRENCIES). */
+const FILL: Record<string, number> = Object.fromEntries(
+  Array.from({ length: 100 }, (_, i) => [`x${String.fromCharCode(97 + Math.floor(i / 26))}${String.fromCharCode(97 + (i % 26))}`, 2 + i]),
+);
+
+/**
+ * A fake of the dated source (jsdelivr, its mirror) and of the latest one: `days` maps a day to its rates (units per
+ * 1 USD, upper-case codes) or 404; changing it later is the provider publishing. Every request is kept in `asked`.
+ * No network.
+ */
+function datedSource(days: Record<string, Record<string, number> | 404>, opts: { latest?: Record<string, number> | 404 } = {}) {
+  const asked: string[] = [];
+  const fetchImpl = (async (url: unknown) => {
+    const u = String(url);
+    asked.push(u);
+    if (u === "https://open.er-api.com/v6/latest/USD") {
+      // the independent latest table (corroborates a day before it is kept): by default the newest day's values
+      const newest = Object.keys(days).sort().reverse().find((d) => days[d] !== 404);
+      const r = opts.latest ?? (newest ? days[newest] : 404);
+      if (r === 404 || r === undefined) return new Response("Not found", { status: 404 });
+      const rates: Record<string, number> = { USD: 1 };
+      for (const [k, v] of Object.entries({ ...FILL, ...r })) rates[k.toUpperCase()] = v;
+      return new Response(JSON.stringify({ result: "success", base_code: "USD", time_last_update_unix: AT_1405 / 1000, rates }), { status: 200 });
+    }
+    const m = /currency-api@(\d{4}-\d{2}-\d{2})\/v1\/currencies\/usd\.min\.json$|^https:\/\/(\d{4}-\d{2}-\d{2})\.currency-api\.pages\.dev\/v1\/currencies\/usd\.min\.json$/.exec(u);
+    const day = m?.[1] ?? m?.[2];
+    const r = day ? days[day] : undefined;
+    if (!day || r === undefined || r === 404) return new Response("Not found", { status: 404 });
+    const usd: Record<string, number> = { ...FILL, usd: 1 };
+    for (const [k, v] of Object.entries(r)) usd[k.toLowerCase()] = v;
+    return new Response(JSON.stringify({ date: day, usd }), { status: 200 });
+  }) as typeof fetch;
+  return { fetchImpl, asked, days, opts, outside: () => asked.filter((u) => !u.startsWith("http://127.0.0.1")) };
+}
+
+const DATED = "market rate (fawazahmed0 currency-api)";
+const AT_1405 = Date.parse("2026-12-10T14:05:00Z");
+
+async function autoGroup(env: Env, main = "USD") {
+  const g = await createGroup(env);
+  const ben = await inviteAndJoin(env, g, "Ben");
+  const link = await connect(env, ben.seed);
+  if (main) await call(link, "chit_note", { text: `Totals in ${main}`, main_currency: main, confirmed: true });
+  return { g, ben, link };
+}
+
+const fxOf = async (link: Client, seq: number) => (await call(link, "chit_history", { limit: 50 })).data.entries.find((x: any) => x.seq === seq)?.fx;
+
+test("automatic rate: a new entry in another currency records its day's market rate into the main currency, says so, in the fx shape every build reads", async (t) => {
+  const src = datedSource({ "2026-12-10": { CLP: 1000, ARS: 1500 }, "2026-12-05": { CLP: 800 }, "2026-12-03": 404 });
+  const env = await boot({ marketFetch: src.fetchImpl, autoRate: true, t: AT_1405 });
+  t.after(() => env.running.close());
+  const g = await createGroup(env);
+  const ben = await inviteAndJoin(env, g, "Ben");
+  const link = await connect(env, ben.seed);
+  t.after(() => link.close());
+
+  // the assistant is told: leave fx out, the server pins it; still never invent one; old entries only on the person's word
+  const told = link.getInstructions() ?? "";
+  assert.match(told, /\(4\) nothing: leave fx out; the server pins that day's market rate into the group's main currency by itself and says so\. Never invent, estimate or remember a rate\./);
+  assert.match(told, /pin_rate: true per entry, never on your own initiative/);
+  assert.match(told, /an entry with no rate of its own is taken at the market rate of its own day, as a view/);
+  const addTool = (await link.listTools()).tools.find((x) => x.name === "chit_add_expense")!;
+  assert.match(addTool.description ?? "", /With no fx, an entry in another currency than the group's main currency records that day's market rate into it, marked automatic/);
+  assert.deepEqual((await api(env, "/api/config")).body.auto_rate, true);
+  assert.deepEqual((await api(env, "/api/config")).body.market, true);
+
+  // no main currency yet (nothing logged): nothing added; then CLP leads by itself: still nothing (already in it)
+  const first = await call(link, "chit_add_expense", { desc: "Empanadas", currency: "CLP", total: "5000", paid_by: "me", split_equally: ["me", "Ana"], confirmed: true });
+  assert.equal(first.data.entry.fx, undefined, first.text);
+  const second = await call(link, "chit_add_expense", { desc: "Coffee", currency: "CLP", total: "3000", paid_by: "me", split_equally: ["me", "Ana"], confirmed: true });
+  assert.equal(second.data.entry.fx, undefined);
+
+  await call(link, "chit_note", { text: "Totals in USD", main_currency: "USD", confirmed: true });
+  // the preview says it before anything is saved
+  const preview = await call(link, "chit_add_expense", { desc: "Taxi", currency: "CLP", total: "33000", paid_by: "me", split_equally: ["me", "Ana"] });
+  assert.match(preview.text, /Rate: .*\(market rate \(fawazahmed0 currency-api\), 2026-12-10, automatic\); 33,000 CLP = 33\.00 USD at today's market rate \(automatic; say what the bank charged to replace it\)/, preview.text);
+  const taxi = await call(link, "chit_add_expense", { desc: "Taxi", currency: "CLP", total: "33000", paid_by: "me", split_equally: ["me", "Ana"], confirmed: true });
+  assert.deepEqual(taxi.data.entry.fx, [{ to: "USD", rate: "0.001", source: `${DATED}, 2026-12-10, automatic` }]);
+  assert.match(taxi.text, /\nRate: .*\(market rate \(fawazahmed0 currency-api\), 2026-12-10, automatic\); 33,000 CLP = 33\.00 USD at today's market rate \(automatic; say what the bank charged to replace it\)/, taxi.text);
+  // an older build reads it: the existing fx shape, nothing new
+  for (const f of taxi.data.entry.fx) assert.deepEqual(Object.keys(f).sort(), ["rate", "source", "to"]);
+  // the page's add form makes the very same item from the same day's table (core/convert.ts autoFx)
+  const dayTable = (await (await fetch(`${env.url}/api/rates?day=2026-12-10`)).json()) as MarketTable;
+  const state = await foldAll((await api(env, `/api/g/${g.id}/events?after=0`, { headers: { "x-view-key": g.viewKey } })).body.events);
+  assert.equal(autoTarget(state, { currency: "CLP" }), "USD");
+  assert.deepEqual(autoFx(dayTable, "CLP", "USD", 33000, "2026-12-10"), { fx: taxi.data.entry.fx[0], converted: 3300 });
+  assert.equal(autoTarget(state, { currency: "USD" }), undefined, "already in the main currency");
+  assert.equal(autoTarget(state, { currency: "CLP", imported: "Splitwise" }), undefined, "imported history");
+
+  // backdated: the table of ITS day (800 per USD on 5 Dec), not today's
+  const back = await call(link, "chit_add_expense", { desc: "Hostel", currency: "CLP", total: "8000", paid_by: "me", split_equally: ["me", "Ana"], date: "2026-12-05", confirmed: true });
+  assert.deepEqual(back.data.entry.fx, [{ to: "USD", rate: "0.00125", source: `${DATED}, 2026-12-05, automatic` }]);
+  assert.match(back.text, /8,000 CLP = 10\.00 USD at the market rate of 5 Dec \(automatic; say what the bank charged to replace it\)/);
+
+  // a day with no table (404): nothing added, and said
+  const gap = await call(link, "chit_add_expense", { desc: "Bus", currency: "CLP", total: "2000", paid_by: "me", split_equally: ["me", "Ana"], date: "2026-12-03", confirmed: true });
+  assert.equal(gap.data.entry.fx, undefined);
+  assert.match(gap.text, /No automatic rate: no market rate is known for 2026-12-03 yet; saved without a rate\./);
+
+  // a currency the table lacks: nothing added, nothing said (as before)
+  const pyg = await call(link, "chit_add_expense", { desc: "Mate", currency: "PYG", total: "20000", paid_by: "me", split_equally: ["me", "Ana"], confirmed: true });
+  assert.equal(pyg.data.entry.fx, undefined);
+  assert.doesNotMatch(pyg.text, /automatic/);
+
+  // a payment too
+  const pay = await call(link, "chit_record_payment", { from: "Ana", to: "me", currency: "ARS", amount: "3000", confirmed: true });
+  assert.deepEqual(pay.data.entry.fx, [{ to: "USD", rate: "0.000666666666667", source: `${DATED}, 2026-12-10, automatic` }]);
+  assert.match(pay.text, /3,000\.00 ARS = 2\.00 USD at today's market rate \(automatic/);
+
+  // precedence: what the bank charged, a rate the person gives, or a real rate into another currency: no automatic one
+  const charged = await call(link, "chit_add_expense", { desc: "Ferry", currency: "CLP", total: "10000", paid_by: "me", split_equally: ["me", "Ana"], fx: [{ to: "USD", charged: "10.40" }], confirmed: true });
+  assert.deepEqual(charged.data.entry.fx.map((f: any) => [f.to, f.charged]), [["USD", 1040]]);
+  const given = await call(link, "chit_add_expense", { desc: "Lunch", currency: "CLP", total: "12000", paid_by: "me", split_equally: ["me", "Ana"], fx: [{ to: "USD", rate: "0.00105", source: "Ben's bank app" }], confirmed: true });
+  assert.deepEqual(given.data.entry.fx, [{ to: "USD", rate: "0.00105", source: "Ben's bank app" }]);
+  const eur = await call(link, "chit_add_expense", { desc: "Wine", currency: "CLP", total: "9000", paid_by: "me", split_equally: ["me", "Ana"], fx: [{ to: "EUR", charged: "8.90" }], confirmed: true });
+  assert.deepEqual(eur.data.entry.fx.map((f: any) => f.to), ["EUR"], "a real rate into another currency is not joined by an automatic one");
+  assert.doesNotMatch(eur.text, /automatic/);
+});
+
+test("automatic rate: a fix keeps it (never re-priced), a real rate replaces it, a new currency gets its own, fx [] removes it; a view keeps the pinned value", async (t) => {
+  let table: RateTable = { base: "USD", day: "2026-12-10", source: "market rate (test)", rates: { USD: 1, CLP: 1000, ARS: 1250 } };
+  const env = await boot({ rates: async () => table, autoRate: true, t: AT_1405 });
+  t.after(() => env.running.close());
+  const { link } = await autoGroup(env);
+  t.after(() => link.close());
+  const taxi = await call(link, "chit_add_expense", { desc: "Taxi", currency: "CLP", total: "30000", paid_by: "me", split_equally: ["me", "Ana"], confirmed: true });
+  const pinned = { to: "USD", rate: "0.001", source: "market rate (test), 2026-12-10, automatic" };
+  assert.deepEqual(taxi.data.entry.fx, [pinned]);
+
+  // the market moves; the balance in USD stays what was pinned (Ana owes 15.00)
+  table = { ...table, rates: { USD: 1, CLP: 900, ARS: 1000 } };
+  const bal = await call(link, "chit_balances");
+  assert.match(bal.text, /^In USD:\n {2}Ana -15\.00\n {2}Ben \+15\.00\n/, bal.text);
+  // listed like any recorded rate, its source saying what it is; no view rate used
+  assert.match(bal.text, /\n {2}CLP→USD at 0\.001 \(market rate \(test\), 2026-12-10, automatic\), 1 entry\n/);
+  assert.doesNotMatch(bal.text, /view only/, "the entry's own rate, not today's market");
+
+  // a fix that says nothing about rates keeps the pinned rate exactly
+  const desc = await call(link, "chit_add_expense", { replaces: taxi.data.seq, desc: "Taxi to the airport", confirmed: true });
+  assert.deepEqual(desc.data.entry.fx, [pinned], desc.text);
+  // a fix with what the bank charged replaces it
+  const real = await call(link, "chit_add_expense", { replaces: desc.data.seq, fx: [{ to: "USD", charged: "31.20" }], confirmed: true });
+  assert.deepEqual(real.data.entry.fx.map((f: any) => [f.to, f.charged, f.source.includes("automatic")]), [["USD", 3120, false]]);
+
+  // a new currency on a fix: the old rate is dropped, the new currency gets its day's rate afresh
+  const other = await call(link, "chit_add_expense", { desc: "Dinner", currency: "CLP", total: "20000", paid_by: "me", split_equally: ["me", "Ana"], confirmed: true });
+  assert.deepEqual(other.data.entry.fx, [{ to: "USD", rate: "0.00111111111111", source: "market rate (test), 2026-12-10, automatic" }]);
+  const ars = await call(link, "chit_add_expense", { replaces: other.data.seq, currency: "ARS", total: "20000", confirmed: true });
+  assert.deepEqual(ars.data.entry.fx, [{ to: "USD", rate: "0.001", source: "market rate (test), 2026-12-10, automatic" }], ars.text);
+  // fx: [] on a fix: the person wants no rate; none is added
+  const none = await call(link, "chit_add_expense", { replaces: ars.data.seq, fx: [], confirmed: true });
+  assert.equal(none.data.entry.fx, undefined, none.text);
+
+  // a fix that moves an entry with an automatic rate to another day: that day's rate, said; the old one was the old day's
+  const bus = await call(link, "chit_add_expense", { desc: "Bus", currency: "CLP", total: "9000", paid_by: "me", split_equally: ["me", "Ana"], confirmed: true });
+  assert.equal(bus.data.entry.fx[0].source, "market rate (test), 2026-12-10, automatic");
+  const moved = await call(link, "chit_add_expense", { replaces: bus.data.seq, date: "2026-12-08", confirmed: true });
+  assert.deepEqual(moved.data.entry.fx, [{ to: "USD", rate: "0.00111111111111", source: "market rate (test), 2026-12-08, automatic" }], moved.text);
+  assert.match(moved.text, /Note: the automatic rate of #\d+ was the market rate of 10 Dec; the date moved, so it is not carried over\./);
+  assert.match(moved.text, /9,000 CLP = 10\.00 USD at the market rate of 8 Dec \(automatic/);
+});
+
+test("automatic rate: a double send is caught when the table refreshed or went away; the confirm token survives a refresh", async (t) => {
+  let table: RateTable | null = { base: "USD", day: "2026-12-10", source: "market rate (test)", rates: { USD: 1, CLP: 1000 } };
+  const env = await boot({ rates: async () => table, autoRate: true, t: AT_1405 });
+  t.after(() => env.running.close());
+  const { link } = await autoGroup(env);
+  t.after(() => link.close());
+  const ask = { desc: "Taxi", currency: "CLP", total: "12000", paid_by: "me", split_equally: ["me", "Ana"], confirmed: true };
+  const first = await call(link, "chit_add_expense", ask);
+  assert.equal(first.data.status, "recorded");
+  assert.equal(first.data.entry.fx[0].rate, "0.001");
+  // the same call again, the table refreshed in between (another rate): the same entry, not saved twice
+  table = { ...table, rates: { USD: 1, CLP: 950 } };
+  env.clock.t += 60_000;
+  const again = await call(link, "chit_add_expense", ask);
+  assert.equal(again.data.status, "already_saved", again.text);
+  // and with no table at all this time
+  table = null;
+  const third = await call(link, "chit_add_expense", ask);
+  assert.equal(third.data.status, "already_saved", third.text);
+
+  // a preview with one table, the yes after a refresh: written (at the day's rate as it now stands, said in the result)
+  table = { base: "USD", day: "2026-12-10", source: "market rate (test)", rates: { USD: 1, CLP: 1000 } };
+  const bus = await call(link, "chit_add_expense", { desc: "Bus", currency: "CLP", total: "2000", paid_by: "me", split_equally: ["me", "Ana"] });
+  assert.equal(bus.data.status, "preview");
+  const token = bus.data.confirm_token as string | undefined;
+  table = { ...table, rates: { USD: 1, CLP: 800 } };
+  const yes = await call(link, "chit_add_expense", { desc: "Bus", currency: "CLP", total: "2000", paid_by: "me", split_equally: ["me", "Ana"], confirmed: true, ...(token ? { confirm_token: token } : {}) });
+  assert.equal(yes.data.status, "recorded", yes.text);
+  assert.equal(yes.data.entry.fx[0].rate, "0.00125");
+  assert.match(yes.text, /2,000 CLP = 2\.50 USD at today's market rate \(automatic/);
+});
+
+test("automatic rate: AUTO_RATE off adds nothing and the assistant is told (4) none; chit_import never adds one", async (t) => {
+  const table: RateTable = { base: "USD", day: "2026-12-10", source: "market rate (test)", rates: { USD: 1, CLP: 1000 } };
+  const off = await boot({ rates: async () => table, t: AT_1405 });
+  t.after(() => off.running.close());
+  const a = await autoGroup(off);
+  t.after(() => a.link.close());
+  assert.match(a.link.getInstructions() ?? "", /\(4\) none\. Never invent, estimate or remember a rate\./);
+  assert.doesNotMatch(a.link.getInstructions() ?? "", /pins that day's market rate|pin_rate/);
+  const amendTool = (await a.link.listTools()).tools.find((x) => x.name === "chit_amend")!;
+  assert.doesNotMatch(JSON.stringify(amendTool.inputSchema), /pin_rate/);
+  const saved = await call(a.link, "chit_add_expense", { desc: "Taxi", currency: "CLP", total: "12000", paid_by: "me", split_equally: ["me", "Ana"], confirmed: true });
+  assert.equal(saved.data.entry.fx, undefined);
+  assert.equal((await api(off, "/api/config")).body.auto_rate, false);
+  // the view still takes it at its day's market rate (12.00 USD, Ana owes 6.00), a view only
+  assert.match((await call(a.link, "chit_balances")).text, /^In USD:\n {2}Ana -6\.00\n/);
+
+  const on = await boot({ rates: async () => table, autoRate: true, t: AT_1405 });
+  t.after(() => on.running.close());
+  const b = await autoGroup(on);
+  t.after(() => b.link.close());
+  const entries = [{ type: "expense", desc: "Old taxi", currency: "CLP", total: "5000", paid_by: "Ana", split_equally: ["Ana", "Ben"], date: "2026-11-20" }];
+  const preview = await call(b.link, "chit_import", { source: "Splitwise, as of 2026-12-09", entries });
+  assert.doesNotMatch(preview.text, /automatic/);
+  const done = await call(b.link, "chit_import", { source: "Splitwise, as of 2026-12-09", entries, confirmed: true, confirm_token: preview.data.confirm_token });
+  assert.equal(done.data.status, "recorded", done.text);
+  const hist = await call(b.link, "chit_history", { limit: 5 });
+  assert.equal(hist.data.entries.find((e: any) => e.desc === "Old taxi").fx, undefined, "imported history keeps no automatic rate");
+});
+
+test("automatic rate: pin_rate through chit_amend, only on the person's word: preview lists rate and day; refused where it cannot apply", async (t) => {
+  let table: RateTable | null = null;
+  const env = await boot({ rates: async () => table, autoRate: true, t: AT_1405 });
+  t.after(() => env.running.close());
+  const { link } = await autoGroup(env);
+  t.after(() => link.close());
+  // an old entry with no rate (saved while there was no table for its day)
+  const saved = await call(link, "chit_add_expense", { desc: "Taxi", currency: "CLP", total: "12000", paid_by: "me", split_equally: ["me", "Ana"], date: "2026-12-04", confirmed: true });
+  assert.equal(saved.data.entry.fx, undefined);
+  assert.match(saved.text, /No automatic rate: no market rate is known for 2026-12-04 yet; saved without a rate\./);
+  table = { base: "USD", day: "2026-12-10", source: "market rate (test)", rates: { USD: 1, CLP: 1000 } };
+  const own = await call(link, "chit_add_expense", { desc: "Lunch", currency: "CLP", total: "5000", paid_by: "me", split_equally: ["me", "Ana"], fx: [{ to: "USD", rate: "0.0011", source: "the bank" }], confirmed: true });
+
+  const amendTool = (await link.listTools()).tools.find((x) => x.name === "chit_amend")!;
+  assert.match(JSON.stringify(amendTool.inputSchema), /pin_rate/);
+  assert.match(amendTool.description ?? "", /pin_rate: true \(only when the person asks to pin entries that have no rate\)/);
+
+  const changes = [{ type: "expense", replaces: saved.data.seq, pin_rate: true }];
+  const preview = await call(link, "chit_amend", { changes, reason: "Ben asked to pin the old ones" });
+  assert.equal(preview.data.status, "preview", preview.text);
+  assert.match(preview.text, /rate none -> .*\(market rate \(test\), 2026-12-04, automatic\) = 12\.00 USD/, preview.text);
+  // the table refreshes between the preview and the yes: the token still holds
+  table = { ...table, rates: { USD: 1, CLP: 960 } };
+  const done = await call(link, "chit_amend", { changes, reason: "Ben asked to pin the old ones", confirmed: true, confirm_token: preview.data.confirm_token });
+  assert.equal(done.data.status, "recorded", done.text);
+  const hist = await call(link, "chit_history", { limit: 10 });
+  const pinned = hist.data.entries.find((e: any) => e.desc === "Taxi" && !e.voided);
+  assert.deepEqual(pinned.fx, [{ to: "USD", rate: "0.00104166666667", source: "market rate (test), 2026-12-04, automatic" }]);
+
+  // refused: an entry with a rate of its own; pin_rate with fx
+  await fails(link, "chit_amend", { changes: [{ type: "expense", replaces: own.data.seq, pin_rate: true }] }, /already has a rate of its own/);
+  await fails(link, "chit_amend", { changes: [{ type: "expense", replaces: own.data.seq, pin_rate: true, fx: [{ to: "USD", rate: "0.001", source: "x" }] }] }, /either fx .* or pin_rate/);
+});
+
+test("views: each entry with no rate at its OWN day's market table (not today's); 404 days and the 20-day bound say not known yet; the next call fills in; the page agrees", async (t) => {
+  // 25 days of November, each its own CLP rate; today's is far away (2000), so a view at today's rate would show
+  const days: Record<string, Record<string, number> | 404> = { "2026-12-10": { CLP: 2000 }, "2026-12-03": 404 };
+  for (let d = 1; d <= 25; d++) days[`2026-11-${String(d).padStart(2, "0")}`] = { CLP: 1000 + 10 * d };
+  const src = datedSource(days);
+  const env = await boot({ marketFetch: src.fetchImpl, t: AT_1405 });
+  t.after(() => env.running.close());
+  const { g, link } = await autoGroup(env);
+  t.after(() => link.close());
+  for (let d = 1; d <= 25; d++) {
+    await call(link, "chit_add_expense", { desc: `Day ${d}`, currency: "CLP", total: "10000", paid_by: "me", split_equally: ["me", "Ana"], date: `2026-11-${String(d).padStart(2, "0")}`, confirmed: true });
+  }
+  assert.equal(src.outside().length, 0, "no automatic rate (off): nothing fetched by a write");
+
+  // first call: the 20 newest days are fetched; the 5 oldest wait, and it says so
+  const first = await call(link, "chit_balances");
+  assert.equal(first.data.converted.missing.length, 5, first.text);
+  assert.deepEqual(first.data.converted.unknown_days, ["2026-11-05", "2026-11-04", "2026-11-03", "2026-11-02", "2026-11-01"]);
+  assert.match(first.text, /No market rate known yet for 5 of their days \(1–5 Nov\): asking again later fills in more\./);
+  // second call: the rest
+  const second = await call(link, "chit_balances");
+  assert.equal(second.data.converted.missing.length, 0, second.text);
+  assert.match(second.text, /CLP→USD at each entry's own day's market rate \(25 entries, 1–25 Nov\), view only/);
+  // each at its own day's rate (1,010 ... 1,250 CLP per USD), none at today's 2,000
+  const each = await call(link, "chit_history", { in_currency: "USD", limit: 30 });
+  for (let d = 1; d <= 25; d++) {
+    const rate = marketRate({ day: "", source: "", rates: { USD: 1, CLP: 1000 + 10 * d } }, "CLP", "USD")!;
+    const row = each.data.entries.find((e: any) => e.desc === `Day ${d}`);
+    assert.equal(row.converted.total, convertMinor(10000, "CLP", "USD", rate), `Day ${d}`);
+  }
+  // asked once per day, never again (kept for good); nothing about the group in any request
+  const beforeThird = src.asked.length;
+  await call(link, "chit_balances");
+  assert.equal(src.asked.length, beforeThird, "a third call fetches nothing");
+  for (const u of src.outside()) assert.match(u, /^https:\/\/(cdn\.jsdelivr\.net\/npm\/@fawazahmed0\/currency-api@|\d{4}-\d{2}-\d{2}\.currency-api\.pages\.dev\/|open\.er-api\.com\/v6\/latest\/USD$)\d{0,4}-?\d{0,2}-?\d{0,2}/);
+  for (const u of src.outside()) assert.doesNotMatch(u, new RegExp(g.id));
+
+  // chit_history shows each entry at its own day's rate
+  const hist = await call(link, "chit_history", { in_currency: "USD", limit: 3 });
+  const row = hist.data.entries.find((e: any) => e.desc === "Day 25");
+  assert.match(row.converted.via, /CLP→USD market rate of 2026-11-25 \(market rate \(fawazahmed0 currency-api\), 2026-11-25, view only\)/);
+  assert.match(hist.text, /An entry with no rate of its own: the market rate of its own day \(view only\)\./);
+
+  // a day with no table (404): that entry stays out, with the reason
+  await call(link, "chit_add_expense", { desc: "Gap", currency: "CLP", total: "1000", paid_by: "me", split_equally: ["me", "Ana"], date: "2026-12-03", confirmed: true });
+  const gap = await call(link, "chit_history", { in_currency: "USD", limit: 1 });
+  assert.equal(gap.data.entries[0].unconverted, "no market rate known for 2026-12-03 yet");
+
+  // the page: the same record folded in the browser's code, each day's table from GET /api/rates?day=, the same total
+  const events = (await api(env, `/api/g/${g.id}/events?after=0`, { headers: { "x-view-key": g.viewKey } })).body.events;
+  const state = await foldAll(events);
+  const tables = new Map<string, MarketTable | null>();
+  for (const e of state.entries) {
+    const r = await fetch(`${env.url}/api/rates?day=${e.body.date}`);
+    tables.set(e.body.date, r.ok ? ((await r.json()) as MarketTable) : null);
+  }
+  const page = viewIn(state, "USD", {}, (d) => tables.get(d));
+  const server = await call(link, "chit_balances");
+  assert.deepEqual(page.net, Object.fromEntries(server.data.converted.net.map((r: any) => [r.member, r.amount])), "page total = chit_balances total");
+  assert.deepEqual(page.daily, server.data.converted.daily);
+  assert.deepEqual(page.missing, server.data.converted.missing);
+  assert.equal(page.daily[0]!.entries, 25);
+});
+
+test("GET /api/rates?day=: a past day's table cached for good, today's for an hour, a future or unknown day 404, a bad day 400", async (t) => {
+  const src = datedSource({ "2026-12-08": { CLP: 1000 }, "2026-12-10": { CLP: 990 } });
+  const env = await boot({ marketFetch: src.fetchImpl, t: AT_1405 });
+  const past = await fetch(`${env.url}/api/rates?day=2026-12-08`);
+  assert.equal(past.status, 200);
+  assert.equal(past.headers.get("cache-control"), "public, max-age=31536000, immutable");
+  const body = (await past.json()) as MarketTable;
+  assert.equal(body.day, "2026-12-08");
+  assert.equal(body.rates.CLP, 1000);
+  assert.equal(body.source, DATED);
+  const today = await fetch(`${env.url}/api/rates?day=2026-12-10`);
+  assert.equal(today.status, 200);
+  assert.equal(today.headers.get("cache-control"), "public, max-age=3600");
+  const n = src.asked.length;
+  assert.equal((await fetch(`${env.url}/api/rates?day=2026-12-12`)).status, 404, "never a day not yet begun anywhere");
+  const n2 = src.asked.length;
+  const east = await fetch(`${env.url}/api/rates?day=2026-12-11`);
+  assert.equal(east.status, 200, "11 Dec has begun east of UTC: today's table stands for it");
+  assert.equal(((await east.json()) as MarketTable).rates.CLP, 990);
+  assert.equal(east.headers.get("cache-control"), "public, max-age=3600");
+  assert.equal(src.asked.length, n2, "today's table was known: nothing asked");
+  assert.equal((await fetch(`${env.url}/api/rates?day=2023-05-01`)).status, 404, "never before the source starts");
+  assert.equal(src.asked.length, n, "neither was asked for");
+  assert.equal((await fetch(`${env.url}/api/rates?day=2026-12-07`)).status, 404, "a day with no file");
+  assert.equal((await fetch(`${env.url}/api/rates?day=Dec%208`)).status, 400);
+  assert.equal((await fetch(`${env.url}/api/rates?day=2026-02-31`)).status, 400);
+  // the past day was kept in the database: a new server on the same file fetches nothing for it
+  await env.running.close();
+  const again = await boot({ marketFetch: src.fetchImpl, t: AT_1405, dbPath: env.db });
+  t.after(() => again.running.close());
+  const m = src.asked.length;
+  assert.equal((await fetch(`${again.url}/api/rates?day=2026-12-08`)).status, 200);
+  assert.equal(src.asked.length, m, "served from rate_days");
+});
+
+test("MARKET_RATES=off: no market at all: no automatic rate, no view at a market rate, no request out", async (t) => {
+  const outside: string[] = [];
+  const real = globalThis.fetch;
+  globalThis.fetch = (async (input: any, init?: any) => {
+    const u = String(input instanceof Request ? input.url : input);
+    if (!u.startsWith("http://127.0.0.1")) outside.push(u);
+    return real(input, init);
+  }) as typeof fetch;
+  t.after(() => {
+    globalThis.fetch = real;
+  });
+  const env = await boot({ autoRate: true, t: AT_1405 });
+  t.after(() => env.running.close());
+  const { link } = await autoGroup(env);
+  t.after(() => link.close());
+  assert.match(link.getInstructions() ?? "", /\(4\) none\./, "with no market the automatic rate is off");
+  assert.equal((await api(env, "/api/config")).body.auto_rate, false);
+  const saved = await call(link, "chit_add_expense", { desc: "Taxi", currency: "CLP", total: "12000", paid_by: "me", split_equally: ["me", "Ana"], confirmed: true });
+  assert.equal(saved.data.entry.fx, undefined);
+  assert.doesNotMatch(saved.text, /automatic/);
+  const bal = await call(link, "chit_balances");
+  assert.match(bal.text, /no market rate for their days/);
+  assert.equal((await fetch(`${env.url}/api/rates?day=2026-12-08`)).status, 404);
+  assert.deepEqual(outside, []);
+});
+
+// ---------------------------------------------------------------- review of the automatic rate (GPT, Dec 10)
+
+test("automatic rate, provenance: a caller can't send a source that reads automatic; the token hashes caller rates in full; a stored text is no provenance for the guard", async (t) => {
+  const table: RateTable = { base: "USD", day: "2026-12-10", source: "market rate (test)", rates: { USD: 1, CLP: 1000 } };
+  const env = await boot({ rates: async () => table, autoRate: true, t: AT_1405 });
+  t.after(() => env.running.close());
+  const { g: group, link } = await autoGroup(env);
+  t.after(() => link.close());
+  const taxi = { desc: "Taxi", currency: "CLP", total: "12000", paid_by: "me", split_equally: ["me", "Ana"] };
+  // the label is the server's: refused from a caller, in any spelling, on every write tool
+  const reserved = /that source text is reserved for the server's automatic rate/;
+  await fails(link, "chit_add_expense", { ...taxi, fx: [{ to: "USD", rate: "0.0100", source: "market rate (x), 2026-12-10, automatic" }], confirmed: true }, reserved);
+  await fails(link, "chit_add_expense", { ...taxi, fx: [{ to: "USD", rate: "0.0100", source: "Market Rate (x) 2026-12-10 AUTOMATIC" }] }, reserved);
+  await fails(link, "chit_record_payment", { from: "Ana", to: "me", currency: "CLP", amount: "5000", fx: [{ to: "USD", charged: "5", source: "market rate (x), 2026-12-10, automatic" }] }, reserved);
+  const saved = await call(link, "chit_add_expense", { ...taxi, confirmed: true });
+  await fails(link, "chit_amend", { changes: [{ type: "expense", replaces: saved.data.seq, fx: [{ to: "USD", rate: "0.0100", source: "market rate (x), 2026-12-10, automatic" }] }] }, reserved);
+
+  // the token: a caller's rate is hashed with all its values, whatever its source says; only the item a build
+  // computed itself (by identity) is hashed as {to, automatic}
+  const body = (fx: any[]) => ({ desc: "Taxi", date: "2026-12-10", currency: "CLP", total: 12000, paid: [{ m: "m2", amt: 12000 }], owed: [{ m: "m1", amt: 6000 }, { m: "m2", amt: 6000 }], fx }) as any;
+  const looks = (rate: string) => ({ to: "USD", rate, source: "market rate (x), 2026-12-10, automatic" });
+  assert.notEqual(JSON.stringify(tokenBody(body([looks("0.01")]), false)), JSON.stringify(tokenBody(body([looks("0.02")]), false)));
+  const a = looks("0.01");
+  const b = looks("0.02");
+  assert.equal(JSON.stringify(tokenBody(body([a]), false, a)), JSON.stringify(tokenBody(body([b]), false, b)), "the build's own item: its target only");
+  // and over MCP: a preview with one caller rate, a yes with another and the first token: not written
+  const pv = await call(link, "chit_amend", { changes: [{ type: "expense", replaces: saved.data.seq, fx: [{ to: "USD", rate: "0.0100", source: "the bank" }] }] });
+  const before = await head(env, group);
+  const swapped = await raw(link, "chit_amend", {
+    changes: [{ type: "expense", replaces: saved.data.seq, fx: [{ to: "USD", rate: "0.0200", source: "the bank" }] }],
+    confirmed: true,
+    confirm_token: pv.data.confirm_token,
+  });
+  assert.match(swapped.text, /^Not recorded: something changed since the preview\. Nothing was written\./, swapped.text);
+  assert.deepEqual(await head(env, group), before);
+
+  // the guard: a STORED item that reads "automatic" (here signed with Ana's passkey) counts as a rate like any other;
+  // with the automatic rate off, the same expense with no rate is a new entry, not "already saved"
+  const off = await boot({ rates: async () => table, t: AT_1405 });
+  t.after(() => off.running.close());
+  const g = await createGroup(off);
+  await inviteAndJoin(off, g, "Ben");
+  const ana = await connect(off, g.anaSeed);
+  t.after(() => ana.close());
+  await call(ana, "chit_note", { text: "Totals in USD", main_currency: "USD", confirmed: true });
+  const ev = await g.ana.sign(
+    await next(off, g, "m1", {
+      type: "expense",
+      body: { desc: "Taxi", date: "2026-12-10", currency: "CLP", total: 12000, paid: [{ m: "m1", amt: 12000 }], owed: [{ m: "m1", amt: 6000 }, { m: "m2", amt: 6000 }], fx: [looks("0.01")] },
+    } as any),
+  );
+  assert.equal((await postEvent(off, g, ev)).status, 200);
+  const plain = await call(ana, "chit_add_expense", { desc: "Taxi", currency: "CLP", total: "12000", paid_by: "me", split_equally: ["me", "Ben"], confirmed: true });
+  assert.equal(plain.data.status, "recorded", plain.text);
+});
+
+test("automatic rate: imported history is never pinned: pin_rate refused, a correction to another currency gets none", async (t) => {
+  const table: RateTable = { base: "USD", day: "2026-12-10", source: "market rate (test)", rates: { USD: 1, CLP: 1000, ARS: 1500 } };
+  const env = await boot({ rates: async () => table, autoRate: true, t: AT_1405 });
+  t.after(() => env.running.close());
+  const { link } = await autoGroup(env);
+  t.after(() => link.close());
+  const entries = [{ type: "expense", desc: "Old taxi", currency: "CLP", total: "5000", paid_by: "Ana", split_equally: ["Ana", "Ben"], date: "2026-11-20" }];
+  const preview = await call(link, "chit_import", { source: "Splitwise, as of 2026-12-09", entries });
+  await call(link, "chit_import", { source: "Splitwise, as of 2026-12-09", entries, confirmed: true, confirm_token: preview.data.confirm_token });
+  const seq = (await call(link, "chit_history", { limit: 5 })).data.entries.find((e: any) => e.desc === "Old taxi").seq as number;
+  await fails(link, "chit_amend", { changes: [{ type: "expense", replaces: seq, pin_rate: true }] }, new RegExp(`#${seq} is imported history`));
+  const fixed = await call(link, "chit_add_expense", { replaces: seq, currency: "ARS", total: "7500", confirmed: true });
+  assert.equal(fixed.data.status, "recorded", fixed.text);
+  assert.equal(fixed.data.entry.fx, undefined, "a correction of imported history gets no automatic rate");
+});
+
+test("automatic rate: a write never waits on the rate source: past the budget it is saved without a rate, and says so", async (t) => {
+  const asked: string[] = [];
+  const stalled = ((url: unknown) => {
+    asked.push(String(url));
+    return new Promise<Response>(() => {}); // never answers, ignores the abort signal
+  }) as typeof fetch;
+  const env = await boot({ marketFetch: stalled, autoRate: true, rateBudgetMs: 150, t: AT_1405 });
+  t.after(() => env.running.close());
+  const { link } = await autoGroup(env);
+  t.after(() => link.close());
+  const started = Date.now();
+  const saved = await call(link, "chit_add_expense", { desc: "Taxi", currency: "CLP", total: "12000", paid_by: "me", split_equally: ["me", "Ana"], confirmed: true });
+  assert.equal(saved.data.status, "recorded", saved.text);
+  assert.equal(saved.data.entry.fx, undefined, "saved exactly as without the automatic rate");
+  assert.match(saved.text, /No automatic rate: the market rate source did not answer in time; saved without a rate\./);
+  const pay = await call(link, "chit_record_payment", { from: "Ana", to: "me", currency: "CLP", amount: "5000", confirmed: true });
+  assert.equal(pay.data.status, "recorded", pay.text);
+  assert.equal(pay.data.entry.fx, undefined);
+  assert.ok(Date.now() - started < 2000, `both writes within the budget, took ${Date.now() - started} ms`);
+  assert.ok(asked.length > 0, "the source was asked (and goes on in the background)");
+});
+
+test("corroboration never rewrites a record: an entry pinned from a day's table later found wrong keeps its rate until a person corrects it", async (t) => {
+  // the latest table's host is down: 8 Dec's (wrong: CLP 5000) table is used for the hour, never kept
+  const src = datedSource({ "2026-12-10": { CLP: 1000 }, "2026-12-08": { CLP: 5000 } }, { latest: 404 });
+  const env = await boot({ marketFetch: src.fetchImpl, autoRate: true, t: AT_1405 });
+  t.after(() => env.running.close());
+  const { link } = await autoGroup(env);
+  const bus = await call(link, "chit_add_expense", { desc: "Bus", currency: "CLP", total: "10000", paid_by: "me", split_equally: ["me", "Ana"], date: "2026-12-08", confirmed: true });
+  const pinned = [{ to: "USD", rate: "0.0002", source: `${DATED}, 2026-12-08, automatic` }];
+  assert.deepEqual(bus.data.entry.fx, pinned);
+  const used = await fetch(`${env.url}/api/rates?day=2026-12-08`);
+  assert.equal(used.status, 200);
+  assert.equal(used.headers.get("cache-control"), "public, max-age=3600", "not corroborated: never served as final");
+  assert.equal(((await used.json()) as any).checked, undefined);
+
+  // an hour later the latest table answers: 8 Dec's CLP is 5x off it, so CLP is left out of that day (the rest kept)
+  delete src.opts.latest;
+  env.clock.t += 61 * 60 * 1000;
+  const later = await fetch(`${env.url}/api/rates?day=2026-12-08`);
+  assert.equal(later.status, 200);
+  const day = (await later.json()) as any;
+  assert.equal(day.rates.CLP, undefined, "no market rate for CLP on 8 Dec any more");
+  assert.equal(day.checked, "latest table of 2026-12-10");
+  assert.match(env.logs.map((l) => JSON.stringify(l)).join("\n"), /market table of 2026-12-08 .*: CLP left out \(far off the latest table of 2026-12-10\)/);
+  // the record keeps what it said: nothing rewrites an entry
+  assert.deepEqual(await fxOf(link, bus.data.seq), pinned);
+  // the fix is the person's: a correction with a real rate (SELF_HOST.md says how to find such entries)
+  const fixed = await call(link, "chit_add_expense", { replaces: bus.data.seq, fx: [{ to: "USD", rate: "0.001", source: "the bank's app" }], confirmed: true });
+  assert.deepEqual(fixed.data.entry.fx, [{ to: "USD", rate: "0.001", source: "the bank's app" }]);
 });

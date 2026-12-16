@@ -1,9 +1,11 @@
 // Shown once at the top of the dashboard right after creating or joining. First thing offered: add an expense (the
 // admin: invite the others). Second, optional: log by talking, with the connector link (shown only here; a new one
-// can be made any time under Group › My links, with the same steps). Last, the home screen tip.
+// can be made any time under Group › My links, with the same steps). Then the home screen tip; last, phone
+// notifications (web/notify.ts, only when the server has them).
 import { b64 } from "../src/core/codec.ts";
 import { CONNECTOR_WARNING, button, connectorSteps, copyButton, h, icon } from "./dom.ts";
 import { connectorUrl } from "./links.ts";
+import { notifyStep } from "./notify.ts";
 
 /** The dashboard listens for this on its root and opens its add form (the same as the phone's round + button). */
 export const OPEN_ADD = "chit:add";
@@ -72,6 +74,7 @@ export function welcomePanel(o: { name: string; group: string; seed: Uint8Array;
       h("p", "muted", "This page's link lets anyone read the group. Keep it within the group."),
       copyButton(() => o.dashboard, "Copy this page's link", "btn"),
     ),
+    notifyStep(o.dashboard, o.group, o.name),
     hide,
   );
   return wrap;

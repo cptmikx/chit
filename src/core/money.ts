@@ -523,6 +523,16 @@ export function rateFrom(cost: Minor, costCurrency: Currency, amount: Minor, cur
   const N = c * 10n ** BigInt(exponentOf(currency));
   const D = a * 10n ** BigInt(exponentOf(costCurrency));
   if (N === 0n) fail("bad_money", "the rate would be 0");
+  return rateOfRatio(N, D);
+}
+
+/**
+ * The exact ratio N / D (both > 0) as a stored rate: rounded half to even to 12 significant digits and to at most 16
+ * decimals (so it always fits the 18-character rate rule), trailing zeros dropped, never an exponent. Throws if it would
+ * round to "0". rateFrom and the market rates (core/convert.ts marketRate) both write rates this way.
+ */
+export function rateOfRatio(N: bigint, D: bigint): DecimalString {
+  if (N <= 0n || D <= 0n) fail("bad_money", "the rate must be more than 0");
   // p = decimals that leave exactly 12 digits before the point: 10^11 <= floor(N * 10^p / D) < 10^12
   const at = (p: number): bigint => (p >= 0 ? (N * 10n ** BigInt(p)) / D : N / (D * 10n ** BigInt(-p)));
   let p = RATE_MAX_SIG - 1 - (N.toString().length - D.toString().length);

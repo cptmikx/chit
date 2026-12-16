@@ -46,6 +46,13 @@
   --av2: #9ff0c8;
   --av3: #c9d1ff;
   --av4: #ffc999;
+  /* ticking off History: the person's own pencil (private, on this phone), the quiet ring of a row not ticked yet
+     on a row's kind tile, the settle of a ticked row */
+  --pencil: #4a4e68;
+  --tick-ring: #7d8199;        /* 3.7:1 on the card's paper */
+  --ink-faded: #5b5f7a;        /* a ticked row's words and amount (5.4:1 on the ground) */
+  --ink-faded-2: #62667f;      /* its quiet line (4.9:1) */
+  --settle-ms: 170ms;
   --radius: 14px;
   --card-radius: 18px;
   --gutter: 16px;
@@ -83,6 +90,10 @@
     --tile-neg-ink: #ffa3b5;
     --pill: #262c57;
     --pill-ink: #f1efe6;
+    --pencil: #cfd1e6;
+    --tick-ring: #7c81a3;
+    --ink-faded: #a9adcb;
+    --ink-faded-2: #9094b5;
   }
 }
 
@@ -177,7 +188,7 @@ h1 { font-size: 28px; line-height: 1.15; letter-spacing: -0.025em; margin: 4px 0
 .stamp.calm { border-color: var(--accent); background: var(--accent-2); color: var(--accent); }
 .icon.xs { width: 12px; height: 12px; stroke-width: 2.4; }
 
-/* confirmed / via link: a quiet word at the foot of a card */
+/* sealed by Ana / logged by assistant: a quiet word in the technical line of an opened card */
 .mark { font-size: 12px; white-space: nowrap; }
 .mark.ok { color: var(--ink-2); font-weight: 600; }
 .mark.ok .icon { margin-right: 3px; vertical-align: -1px; color: var(--accent); }
@@ -232,7 +243,7 @@ h1 { font-size: 28px; line-height: 1.15; letter-spacing: -0.025em; margin: 4px 0
 .banner.warn > .icon { color: var(--warn); }
 .banner .btn { margin-top: 8px; }
 .banner .btn.quiet { display: flex; padding-left: 0; text-align: left; }
-/* routine, not alarming: the "confirm what your assistant logged" strip */
+/* routine, not alarming */
 .banner.calm { background: var(--accent-2); border-color: var(--accent); }
 .banner.calm > .icon { color: var(--accent); }
 /* information (someone joined, links to look over, a link running out): paper, a hairline, a cobalt "i". Red stays
@@ -896,11 +907,10 @@ ul.lots { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100
 /* ---------------------------------------------------------------- history: cards that open on tap */
 
 .slips { display: grid; gap: 22px; }
-/* the day each row happened: a small label and a perforation line, like the tear line on a receipt roll */
+/* the day each row happened: a small quiet label (the pencil line under the new rows is the one rule in the list) */
 .day, .day-rows { display: grid; gap: 8px; }
-.dash h3.day-head { flex-wrap: nowrap; align-items: center; gap: 12px; margin: 0; padding: 0 2px 0 4px; font-size: 13px; font-weight: 700; letter-spacing: 0; color: var(--ink-2); }
+.dash h3.day-head { flex-wrap: nowrap; align-items: center; gap: 12px; margin: 2px 0 0; padding: 0 2px 0 4px; font-size: 13px; font-weight: 650; letter-spacing: 0; color: var(--ink-3); }
 .day-head > span { flex: none; }
-.day-head::after { content: ""; flex: 1; border-top: 1.5px dashed var(--rule-strong); }
 .entry { background: var(--surface); border: 1px solid var(--rule); border-radius: var(--card-radius); scroll-margin: 90px; }
 .ent-face {
   display: grid;
@@ -948,10 +958,8 @@ ul.lots { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100
   white-space: nowrap;
   vertical-align: 0;
 }
-/* new since this phone last looked: a thin cobalt edge on the card, a small word on its line */
-.entry.is-new, details.slip-group.is-new { box-shadow: inset 3px 0 0 var(--accent); }
-.new-tag { display: block; font-weight: 650; color: var(--accent); white-space: nowrap; }
-.day-new { flex: none; padding: 2px 9px; border-radius: 999px; background: var(--accent-2); color: var(--accent); font-size: 12px; font-weight: 700; letter-spacing: 0.01em; }
+/* on a row not ticked off yet that someone else added: what it costs you, a small word on its line */
+.owe-tag { display: block; font-weight: 650; color: var(--accent); white-space: nowrap; }
 .ent-amt { display: grid; justify-items: end; gap: 1px; text-align: right; }
 .ent-amt .amt { font-size: 16px; font-weight: 600; letter-spacing: -0.02em; }
 .conv { font: 400 12px/1.3 var(--mono); color: var(--ink-3); white-space: nowrap; font-variant-numeric: tabular-nums; }
@@ -1019,6 +1027,125 @@ details.slip-group { background: var(--surface-2); border: 1px solid var(--rule)
 details.slip-group > .ent-face::after { content: none; }
 .slips-inner { display: grid; gap: 8px; padding: 0 8px 8px; }
 .slips-inner:empty { display: none; }
+
+/* ---------------------------------------------------------------- ticking off History: the person's own pencil
+
+   A private reading mark. A row not ticked off yet carries a quiet ring on its kind tile's corner (the tile is the
+   button, 44 px and more, outside the card's own tap); a ticked row carries nothing of its own: it recedes (no paper
+   fill, a hairline, a flat tile, softer ink at 4.5:1 or more) under one pencil line drawn by hand, "You've seen up to
+   here". That line is the one mark of the person's hand on the page. */
+
+.trow { position: relative; }
+/* every History row's tile sits on its first line, so the ring's button sits on it whatever the row's height */
+.trow .ent-face > .ic { align-self: start; }
+
+.tick {
+  position: absolute;
+  z-index: 1;
+  top: 13px;
+  left: 15px;
+  width: 52px;
+  height: 52px;
+  padding: 0;
+  border: 0;
+  border-radius: 16px;
+  background: none;
+  color: var(--tick-ring);
+  cursor: pointer;
+  -webkit-tap-highlight-color: transparent;
+}
+.tick-svg { position: absolute; left: 29px; top: 29px; width: 24px; height: 24px; overflow: visible; }
+.tick-halo { fill: var(--surface); }
+.tick-ring { fill: var(--surface); stroke: currentColor; stroke-width: 1.7; transition: stroke 0.15s ease, transform 0.12s ease; transform-box: fill-box; transform-origin: center; }
+.tick-ghost, .ta-tick path, .seen-tick path { fill: none; stroke: var(--pencil); stroke-width: 2.4; stroke-linecap: round; stroke-linejoin: round; stroke-dasharray: 1; stroke-dashoffset: 0; }
+.tick-ghost { stroke-width: 3; stroke-dashoffset: 1; opacity: 0; transition: stroke-dashoffset 0.22s ease-out, opacity 0.15s ease; }
+.tick:hover { color: var(--pencil); }
+.tick:hover .tick-ghost, .tick:focus-visible .tick-ghost { stroke-dashoffset: 0; opacity: 0.55; }
+.tick:active .tick-ring { transform: scale(0.88); }
+.dash .tick:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+
+/* ticked: the card recedes. Only once the person has ticked something on this phone (.untouched goes then): whoever never
+   ticks keeps a normal, full-colour History */
+:where(.history-sec:not(.untouched)) .trow.ticked > .entry, :where(.history-sec:not(.untouched)) .trow.ticked > .slip-group { background: transparent; border-color: var(--rule); }
+/* the kind tile goes flat: no colour, a pencil outline */
+:where(.history-sec:not(.untouched)) .trow.ticked > :is(.entry, .slip-group) > :is(details, summary) .ent-face .ic, :where(.history-sec:not(.untouched)) .trow.ticked > .slip-group > summary.ent-face .ic { background: transparent; color: var(--ink-faded-2); box-shadow: inset 0 0 0 1.5px var(--rule-strong); filter: none; }
+:where(.history-sec:not(.untouched)) .trow.ticked > :is(.entry:not(.voided), .slip-group) .ent-face .desc { color: var(--ink-faded); font-weight: 600; }
+:where(.history-sec:not(.untouched)) .trow.ticked > :is(.entry:not(.voided), .slip-group) .ent-face .meta { color: var(--ink-faded-2); }
+:where(.history-sec:not(.untouched)) .trow.ticked > :is(.entry:not(.voided), .slip-group) .ent-face .ent-amt :is(.amt, .cur) { color: var(--ink-faded); font-weight: 500; opacity: 1; }
+
+/* "You've seen up to here": a pencil tick, the words, then a pencil line drawn by hand to the edge (a day is only a
+   small label: the line is the one rule in the list) */
+.seen-line { display: flex; align-items: center; min-height: 30px; margin: 0; color: var(--pencil); font-size: 13px; font-weight: 700; letter-spacing: 0; }
+.seen-tick { flex: none; width: 20px; height: 20px; margin-left: 2px; overflow: visible; }
+.seen-tick path { stroke-width: 2.6; }
+.seen-l { flex: none; padding: 0 10px 0 6px; }
+.seen-stroke { flex: 1; min-width: 24px; height: 8px; overflow: visible; }
+.seen-stroke path { fill: none; stroke: var(--pencil); stroke-width: 1.6; stroke-linecap: round; }
+.seen-stroke path.grain { stroke-width: 1; opacity: 0.4; }
+.seen-line.draw .seen-stroke { animation: pencil-line 0.34s ease-out 0.08s both; }
+.seen-line.draw .seen-tick path { animation: pencil 0.24s ease-out both; }
+@keyframes pencil-line { from { clip-path: inset(0 100% 0 0); } }
+@keyframes pencil { from { stroke-dashoffset: 1; } }
+.slips > .seen-line { margin: -10px 0 -8px; }
+
+/* History's line: the title, and while rows wait, "Tick off all N" at its end (on a phone it takes the reading hint's
+   place); under it, how many of them sit further down */
+.hist-head { display: flex; align-items: center; justify-content: space-between; gap: 6px 12px; margin: 0 0 10px; }
+.hist-head h2 { margin: 0; }
+.hist-head.has-ticks { margin-bottom: 8px; }
+@media (max-width: 560px) {
+  .hist-head.has-ticks .h2-sub { display: none; }
+}
+.dash .btn.tick-all { flex: none; min-height: 40px; padding: 4px 14px 4px 10px; gap: 6px; border-radius: 999px; font-size: 14.5px; font-weight: 700; }
+.ta-tick { width: 20px; height: 20px; overflow: visible; }
+.tick-further { margin: -4px 0 8px; }
+/* first use on this phone only, while rows wait: what the circles are for */
+.tick-hint { margin: -2px 0 12px; font-size: 13px; line-height: 1.4; color: var(--ink-3); }
+.further { display: inline-flex; align-items: center; gap: 3px; min-height: 40px; font-size: 14px; font-weight: 600; text-underline-offset: 3px; }
+
+/* the rows just ticked settle, top to bottom (dashboard.ts staggers --settle-at; none under reduced motion) */
+.trow { --settle-at: 0ms; }
+.trow.settle > :is(.entry, .slip-group) { animation: settle-card var(--settle-ms) ease-out var(--settle-at) both; }
+.trow.settle > :is(.entry, .slip-group) .ent-face .ic { animation: settle-ic var(--settle-ms) ease-out var(--settle-at) both; }
+.trow.settle > :is(.entry, .slip-group) .ent-face .meta { animation: settle-meta var(--settle-ms) ease-out var(--settle-at) both; }
+.trow.settle > :is(.entry, .slip-group) .ent-face :is(.desc, .ent-amt .amt) { animation: settle-ink var(--settle-ms) ease-out var(--settle-at) both; }
+@keyframes settle-card { from { background-color: var(--surface); } }
+@keyframes settle-ic { from { opacity: 0.25; transform: scale(0.92); } }
+@keyframes settle-ink { from { color: var(--ink); } }
+@keyframes settle-meta { from { color: var(--ink-3); } }
+
+/* "Ticked off 5 · Undo": beside the round + on phones, never over it */
+.tick-toast {
+  position: fixed;
+  z-index: 20;
+  left: max(16px, env(safe-area-inset-left));
+  right: calc(max(22px, calc(env(safe-area-inset-right) + 16px)) + 68px);
+  bottom: max(24px, calc(env(safe-area-inset-bottom) + 16px));
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  max-width: 420px;
+  min-height: 56px;
+  padding: 6px 6px 6px 14px;
+  border-radius: 18px;
+  background: var(--pill);
+  color: var(--pill-ink);
+  box-shadow: 0 12px 28px -10px rgba(18, 20, 42, 0.55), 0 2px 6px rgba(18, 20, 42, 0.2);
+}
+.tick-toast[hidden] { display: none; }
+.tick-toast.in { animation: toast-in 0.2s ease-out; }
+@keyframes toast-in { from { opacity: 0; transform: translateY(12px); } }
+.tt-text { flex: 1; min-width: 0; }
+.tt-main { margin: 0; font-size: 15px; font-weight: 750; line-height: 1.25; }
+.tt-sub { margin: 0; font-size: 12.5px; line-height: 1.3; color: var(--pill-ink); opacity: 0.82; }
+.dash .btn.tt-undo { flex: none; min-height: 44px; padding: 0 16px; border-radius: 13px; border-color: rgba(255, 255, 255, 0.28); background: transparent; color: var(--hl); font-weight: 800; }
+.dash .btn.tt-undo:focus-visible { outline-color: var(--hl); }
+@media (min-width: 1000px) {
+  .tick-toast { right: auto; width: 380px; }
+}
+@media (prefers-color-scheme: dark) {
+  .tick-toast { box-shadow: 0 12px 28px -8px rgba(0, 0, 0, 0.75), 0 0 0 1px rgba(255, 255, 255, 0.08); }
+}
 
 /* ---------------------------------------------------------------- notes: what someone said, as slim yellow bubbles */
 
@@ -1112,8 +1239,13 @@ details.m-more summary::-webkit-details-marker { display: none; }
 details.m-more p { margin: 2px 0 0; }
 .members + .panels:not(:empty), .sec > .panels:not(:empty) { margin-bottom: 10px; }
 .member.removed .m-name { color: var(--ink-3); text-decoration: line-through; }
-.confirm-card .c-main { font-weight: 650; }
-.confirm-card .btn { margin-top: 6px; }
+/* Seal with your passkey: folded away under My links, an optional extra */
+.seal-sum { display: inline-flex; align-items: center; gap: 8px; }
+.seal-sum .icon { color: var(--accent); }
+.seal-sum .opt, .talk-title .opt { padding: 2px 9px; border-radius: 999px; background: var(--surface-2); color: var(--ink-3); font-size: 12px; font-weight: 700; letter-spacing: 0.01em; }
+.seal-why { margin: 0 0 6px; font-size: 15px; line-height: 1.4; color: var(--ink-2); }
+.seal-info p { margin: 0; }
+.seal-card .btn { margin-top: 12px; }
 /* "Use my existing link here too": the person pastes the link their assistant has; nothing of it is kept */
 .reuse-card .c-main { margin: 0 0 4px; font-weight: 650; }
 .reuse-card .muted.small { margin: 0; }
@@ -1241,6 +1373,14 @@ details.m-more p { margin: 2px 0 0; }
 .add-sec { margin: 0 0 18px; scroll-margin-top: 76px; }
 .add-sec:empty { display: none; }
 [data-tab="group"] .add-sec { display: none; }
+/* phones: History starts right under the tabs (as Balances does) */
+@media (max-width: 999px) {
+  [data-tab="history"] .dash-grid > .history-sec { margin-top: 4px; }
+}
+/* phones on History: the round + is the way to add; the form shows here (above the list) once it is open */
+@media (max-width: 999px) {
+  [data-tab="history"] .add-sec:not(:has(.add-card[open])) { display: none; }
+}
 /* nothing logged yet: the empty Balances card leads; its button (or the +) opens the form here */
 .no-entries .add-card:not([open]) { display: none; }
 .add-card { max-width: 560px; padding: 0; }
@@ -1351,6 +1491,8 @@ details.add-more[open] .more-sum { visibility: hidden; }
 .chips[aria-invalid="true"] .pchip { border-color: var(--danger); }
 .add-each { margin: 10px 0 0; font-size: 14px; line-height: 1.4; color: var(--ink-2); }
 .add-each .amt-txt { font-weight: 700; color: var(--ink); font-variant-numeric: tabular-nums; }
+.add-auto { margin: 8px 0 0; font-size: 14px; line-height: 1.4; color: var(--ink-2); font-variant-numeric: tabular-nums; }
+.t-auto { margin: 4px 0 0; font-size: 14px; color: var(--ink-2); font-variant-numeric: tabular-nums; }
 .add-hint { margin: 2px 0 0; font-size: 13px; line-height: 1.4; color: var(--ink-3); }
 
 /* the button, and what happened right beside it (phones: the button across the form, what happened under it) */
@@ -1437,12 +1579,13 @@ details.add-more[open] .more-sum { visibility: hidden; }
 @media (min-width: 1000px) {
   .tabs { width: fit-content; }
   .tab { flex: none; padding: 0 32px; }
+  /* History has no tab of its own here: it sits beside Balances, under the one tab "Balances & History" (dashboard.ts
+     marks that one picked, aria-selected and all) */
   .tab[data-tab="history"] { display: none; }
-  /* History has no tab of its own here (it sits beside Balances): Balances stays the picked one */
-  .dash[data-tab="history"] .tab[data-tab="money"] { background: var(--ink); color: var(--surface); }
 }
-@media (min-width: 1000px) and (prefers-color-scheme: dark) {
-  .dash[data-tab="history"] .tab[data-tab="money"] { background: var(--surface); color: var(--ink); font-weight: 700; box-shadow: inset 0 0 0 1px var(--rule-strong), 0 1px 3px rgba(0, 0, 0, 0.5); }
+.tab-wide { display: none; }
+@media (min-width: 1000px) {
+  .tab-wide { display: inline; }
 }
 
 @media (max-width: 379px) {
@@ -1457,6 +1600,8 @@ details.add-more[open] .more-sum { visibility: hidden; }
   .btn:active { transform: none; }
   .add-card[open] > .add-body, details.add-more[open] > .more-body, .entry > details.opening[open] > .ent-body { animation: none; }
   .plus-dot, .pchip, .pchip .av, .pchip-tick, .fab, .adding .fab, .add-in-view .fab, .fab-away .fab, .t-mark, .t-who { transition: none; }
+  .trow.settle > *, .trow.settle .ent-face *, .trow.settle path, .seen-line.draw *, .tick-toast.in { animation: none; }
+  .tick-ring, .tick-ghost { transition: none; }
   .fab-away .fab, .add-in-view .fab { transform: none; }
   .pchip:active, .fab:active { transform: none; }
 }
@@ -1498,7 +1643,6 @@ h1.invite-name { margin: 4px 0 0; color: #ffffff; font-size: clamp(34px, 10.5vw,
 .welcome .card.talk { margin-top: 16px; padding: 16px; }
 .welcome .talk-title { display: flex; align-items: center; gap: 8px; margin: 0 0 6px; font-size: 18px; }
 .welcome .talk-title .icon { color: var(--accent); }
-.talk-title .opt { padding: 2px 9px; border-radius: 999px; background: var(--surface-2); color: var(--ink-3); font-size: 12px; font-weight: 700; letter-spacing: 0.01em; }
 .talk-lede { margin: 0 0 14px; color: var(--ink-2); }
 .talk-lede b { color: var(--ink); }
 .talk-l { margin: 0 0 6px; font-size: 14px; font-weight: 600; color: var(--ink-2); }
@@ -1524,4 +1668,90 @@ h1.invite-name { margin: 4px 0 0; color: #ffffff; font-size: clamp(34px, 10.5vw,
 }
 @media (prefers-reduced-motion: reduce) {
   .slip-wrap { animation: none; }
+}
+
+/* ================================================================ tabs: just two people, no group (web/tab.ts) */
+
+/* the add form's four plain choices: a 2 x 2 tray, each a two-line chip (who paid / how it splits) */
+.split4-field { margin-top: 2px; }
+.split4 { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; padding: 4px; background: var(--surface-2); border: 1px solid var(--rule); border-radius: 16px; }
+.s4 {
+  display: grid;
+  align-content: center;
+  gap: 1px;
+  min-height: 56px;
+  padding: 8px 12px;
+  font: inherit;
+  text-align: left;
+  color: var(--ink-2);
+  background: transparent;
+  border: 1.5px solid transparent;
+  border-radius: 12px;
+  cursor: pointer;
+  -webkit-tap-highlight-color: transparent;
+}
+.s4-paid { font-size: 15px; font-weight: 750; line-height: 1.2; }
+.s4-how { font-size: 13.5px; line-height: 1.25; }
+.s4[aria-checked="true"] { color: var(--ink); background: var(--surface); border-color: var(--accent); box-shadow: 0 1px 2px rgba(18, 20, 42, 0.1); }
+.s4[aria-checked="true"] .s4-how { color: var(--ink-2); }
+.s4:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.split4-field .add-each { margin: 8px 2px 0; }
+/* a field the form hides (the four choices in a group of three or more; Paid by and the people chips beside them) */
+.add-body .field[hidden] { display: none; }
+
+/* the line under a tab's title while the other person hasn't joined: quiet, on the band */
+.tab-wait { margin: 6px 0 0; font-size: 14px; color: var(--on-cobalt-2); }
+.tab-wait .linkish { display: inline-flex; align-items: center; min-height: 44px; color: #ffffff; font-weight: 650; }
+
+/* the steps after starting or joining */
+.tab-steps h2.welcome-title { margin-bottom: 10px; }
+.tab-step-list { display: grid; gap: 10px; margin: 0; padding: 0; list-style: none; }
+.card.tab-step { margin: 0; padding: 16px; }
+.tab-step-title { margin: 0 0 4px; font-size: 18px; font-weight: 800; letter-spacing: -0.01em; text-transform: none; color: var(--ink); }
+.tab-step-lede { margin: 0 0 12px; color: var(--ink-2); }
+.tab-step-acts { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+@media (max-width: 479px) { .tab-step-acts { grid-template-columns: 1fr; } }
+.tab-step-acts .btn { width: 100%; }
+.tab-step-acts .tab-step-later { grid-column: 1 / -1; margin: 0; color: var(--ink-2); }
+.tab-step.skipped { background: transparent; border-style: dashed; }
+.tab-step.skipped .tab-step-lede { display: none; }
+.tab-step-copy { margin-top: 10px; }
+.tab-step-copy summary { display: inline-flex; align-items: center; min-height: 44px; color: var(--ink-2); font-size: 14px; font-weight: 600; text-decoration: underline; text-underline-offset: 3px; cursor: pointer; list-style: none; }
+.tab-step-copy summary::-webkit-details-marker { display: none; }
+.tab-step-copy .linkbox { margin: 4px 0 8px; }
+.tab-step-done { margin: 10px 0 0; color: var(--pos); font-size: 14px; }
+
+/* the start page */
+.tab-start .carry { margin: 4px 0 14px; padding: 12px 14px; background: var(--surface-2); border-radius: 12px; }
+.tab-start .carry-l { margin: 0 0 4px; font-size: 13px; font-weight: 700; color: var(--ink-3); text-transform: uppercase; letter-spacing: 0.04em; }
+.tab-start .carry ul { margin: 0; padding: 0; list-style: none; font-weight: 700; }
+.tab-sofar { margin: 6px 0 10px; padding: 10px 12px; background: var(--surface-2); border-radius: 12px; font-size: 15px; }
+
+/* Settings: two people, closing for good */
+.tab-two { margin: 10px 0 0; }
+.card.tab-confirm { border-color: var(--danger); }
+.tab-confirm-q { margin: 0 0 8px; font-size: 18px; font-weight: 800; }
+.tab-confirm-list { margin: 0 0 14px; padding-left: 20px; line-height: 1.45; }
+.tab-confirm-list li + li { margin-top: 4px; }
+.banner.tab-closed .tab-fresh { margin-top: 10px; }
+.card .tab-fresh { margin-top: 10px; }
+.is-tab .admin-sec:empty { display: none; }
+
+/* home: People, then Groups; where you stand under each name */
+.home-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.home-head h2 { margin: 0; }
+.btn.with-friend { min-height: 44px; gap: 6px; }
+.home-head:has(.with-friend) { margin-bottom: 12px; }
+.gl-main { display: grid; gap: 2px; min-width: 0; }
+.gl-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.gl-sum { font-size: 14px; font-weight: 500; color: var(--ink-2); }
+.quiet-fold { margin-top: 12px; }
+.quiet-fold > summary { display: inline-flex; align-items: center; min-height: 44px; color: var(--ink-3); font-size: 14px; cursor: pointer; }
+.home-people + .home-groups { margin-top: 24px; }
+
+@media (prefers-color-scheme: dark) {
+  .s4[aria-checked="true"] { box-shadow: none; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .s4 { transition: none; }
 }

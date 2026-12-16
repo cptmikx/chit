@@ -1,0 +1,91 @@
+/* The Notify me card (web/notify.ts): the welcome's last card and a section of the Group tab. Its own file so the
+   main stylesheet stays as it is; every colour, radius and size comes from app.css's tokens. The one drawn thing is
+   the iPhone's three Home Screen steps: tiles that look like the buttons the person will tap. */
+
+/* ---------------------------------------------------------------- the card */
+
+.welcome .notify-card { margin-top: 12px; padding: 16px; }
+/* opened at the card (?notify=1): its heading clears the sticky tabs, as "Add an expense" does */
+.notify-sec { scroll-margin-top: 76px; }
+.nt-title { display: flex; align-items: center; gap: 8px; }
+.welcome .nt-title { margin: 0 0 6px; font-size: 18px; font-weight: 800; letter-spacing: -0.015em; }
+.dash .nt-title { align-items: center; }
+.nt-title .icon { color: var(--accent); }
+.nt-title .opt { padding: 2px 9px; border-radius: 999px; background: var(--surface-2); color: var(--ink-3); font-size: 12px; font-weight: 700; letter-spacing: 0.01em; }
+.nt-card .status { margin-bottom: 0; }
+
+.nt-lede { margin: 0 0 12px; color: var(--ink-2); text-wrap: pretty; }
+.nt-step { margin: 0 0 12px; }
+
+/* the two choices: whole-width rows, the label in bold and what it covers under it; the button under them keeps the
+   same gap as between them (fieldset.fs adds its own margins: taken off here) */
+fieldset.fs.nt-modes { display: grid; gap: 12px; margin: 0 0 12px; }
+fieldset.fs.nt-modes > .check { margin-top: 0; }
+.check.nt-mode { display: flex; align-items: flex-start; gap: 12px; width: 100%; padding: 11px 14px; }
+.check.nt-mode input { flex: none; margin-top: 2px; }
+.nt-mode-t { display: grid; gap: 2px; min-width: 0; }
+.nt-mode-t b { font-weight: 700; line-height: 1.3; }
+.nt-mode-s { font-size: 13px; line-height: 1.35; color: var(--ink-3); }
+
+.nt-who { display: flex; align-items: center; flex-wrap: wrap; gap: 0 6px; margin-top: 6px; }
+.nt-who .linkish.small { margin-top: 0; }
+.nt-card .hint + .btn,
+.notify-card .hint + .btn { margin-top: 10px; }
+.nt-actions .btn { flex: 1; }
+
+/* ---------------------------------------------------------------- iPhone: Share › Add to Home Screen › open */
+
+.ns-steps {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 14px minmax(0, 1fr) 14px minmax(0, 1fr);
+  align-items: start;
+  gap: 4px;
+  margin: 4px 0 14px;
+  padding: 14px 4px 12px;
+  list-style: none;
+  background: var(--surface-2);
+  border-radius: var(--radius);
+}
+.ns-step { display: grid; justify-items: center; gap: 6px; text-align: center; }
+.ns-tile {
+  position: relative;
+  display: grid;
+  place-items: center;
+  width: 58px;
+  height: 58px;
+  border-radius: 16px;
+  background: var(--surface);
+  border: 1px solid var(--rule);
+  box-shadow: 0 1px 2px var(--slip-shadow);
+  color: var(--accent);
+}
+.ns-tile .icon { width: 30px; height: 30px; stroke-width: 1.9; }
+.ns-app { display: block; width: 42px; height: 42px; border-radius: 10px; }
+.ns-n {
+  position: absolute;
+  top: -8px;
+  left: -8px;
+  display: grid;
+  place-items: center;
+  width: 22px;
+  height: 22px;
+  border-radius: 50%;
+  background: var(--accent);
+  color: var(--on-accent);
+  font-size: 12px;
+  font-weight: 800;
+}
+.ns-label { font-size: 14px; font-weight: 700; line-height: 1.25; text-wrap: balance; }
+.ns-sub { font-size: 12px; line-height: 1.3; color: var(--ink-3); text-wrap: balance; }
+.ns-arrow { display: grid; place-items: center; height: 58px; color: var(--ink-3); }
+
+/* ---------------------------------------------------------------- Prefer Claude to tell you? */
+
+details.nt-claude { margin-top: 12px; }
+.notify-card details.nt-claude { margin: 14px -16px -16px; border-top: 1px solid var(--rule); border-radius: 0 0 var(--radius) var(--radius); }
+.notify-card details.nt-claude > summary { min-height: 48px; font-size: 15px; }
+.notify-card details.nt-claude[open] { padding: 0 16px 16px; }
+.notify-card details.nt-claude[open] > summary { margin: 0 -16px 4px; }
+details.nt-claude p { font-size: 15px; }
+details.nt-claude .steps { margin: 10px 0 8px; }
+.nt-prompt { font-family: var(--font); font-size: 14px; line-height: 1.45; word-break: normal; overflow-wrap: anywhere; }

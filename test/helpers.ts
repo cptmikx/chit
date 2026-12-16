@@ -168,6 +168,14 @@ export interface GroupOptions {
   start?: string;
   /** the genesis's main_currency (the creator's choice); left out by default, as every older genesis */
   mainCurrency?: string;
+  /** a tab: the genesis invites this person as m2 (its invite seed: GroupBuilder.tabInvite) */
+  tab?: string;
+  /** the genesis's connector session (default true) */
+  session?: boolean;
+  /** the creator's passkey (default a new one) */
+  passkey?: TestPasskey;
+  /** a tab started fresh from a closed one: the genesis's `tab.from` */
+  tabFrom?: { group: string; head: string };
 }
 
 type BodyOf<T extends EventBodyOf["type"]> = Extract<EventBodyOf, { type: T }>["body"];
@@ -181,6 +189,8 @@ export interface GroupBuilder {
   viewKey: string;
   /** Ana, m1: passkey + the session seed granted at genesis */
   admin: MemberCtx;
+  /** a tab's invite seed for m2 (made by the genesis), when opts.tab was given */
+  tabInvite?: Uint8Array;
   /** the next event time (1 ms after the last one) */
   tick(): string;
   /** an unsigned event on top of the current head (ts: the next tick unless given) */
@@ -240,8 +250,9 @@ export async function makeGroup(opts: GroupOptions = {}): Promise<GroupBuilder> 
   let clock = Date.parse(opts.start ?? nowIso());
   const tick = (): string => new Date(clock++).toISOString();
 
-  const passkey = await makePasskey();
+  const passkey = opts.passkey ?? (await makePasskey());
   const seed = randomSeed();
+  const tabInvite = opts.tab !== undefined ? randomSeed() : undefined;
   const ts = tick();
   const genesis: UnsignedEvent = {
     v: 1,
@@ -258,8 +269,9 @@ export async function makeGroup(opts: GroupOptions = {}): Promise<GroupBuilder> 
       admin_name: opts.adminName ?? "Ana",
       passkey: { cred: passkey.cred, spki: passkey.spki },
       view_hash: b64(await sha256(utf8(viewKey))),
-      session: { key: await pubOf(seed), label: "Claude connector", expires: plusMs(ts, 30 * DAY_MS) },
+      ...(opts.session === false ? {} : { session: { key: await pubOf(seed), label: "Claude connector", expires: plusMs(ts, 30 * DAY_MS) } }),
       ...(opts.mainCurrency !== undefined ? { main_currency: opts.mainCurrency } : {}),
+      ...(opts.tab !== undefined && tabInvite ? { tab: { name: opts.tab, invite_key: await pubOf(tabInvite), ...(opts.tabFrom ? { from: opts.tabFrom } : {}) } } : {}),
     },
   };
   const signedGenesis = await signWebAuthn(genesis, passkey, origin, rpId);
@@ -273,6 +285,7 @@ export async function makeGroup(opts: GroupOptions = {}): Promise<GroupBuilder> 
     rpId,
     viewKey,
     admin,
+    ...(tabInvite ? { tabInvite } : {}),
     tick,
     next(actor, type, body, at) {
       const seq = g.state.head.seq + 1;

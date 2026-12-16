@@ -1,5 +1,6 @@
 // Pieces of the dashboard built from a verified State. Pure rendering: no network, no signing.
-import { rateText } from "../src/core/show.ts";
+import { dayText, rateText } from "../src/core/show.ts";
+import { autoRateDay, isAutoRate } from "../src/core/convert.ts";
 import type { Assumption, CashLot, CashLotView, Currency, Entry, Fx, Member, MemberId, Net, State, Transfer } from "../src/core/types.ts";
 import { convertMinor, exponentOf, formatMinor, rateFrom } from "../src/core/money.ts";
 import { bareAmount, fmtDay, fmtTime, plural, short, whenText } from "./links.ts";
@@ -231,28 +232,44 @@ export interface RowCtx {
   jump: (seq: number) => void;
   /** seqs whose card is open (kept across re-renders) */
   open: Set<number>;
-  /** "confirmed" (the logging member's passkey has attested it) or "via link" (signed by a connector link only) */
+  /** whose key stands behind the row: "sealed by Ana" (her passkey) or "logged by assistant" (a connector link only) */
   mark?: (seq: number, actor: MemberId) => Mark | null;
   /** the "show everything in" currency, if one is picked: the amount under an entry's total uses its rate first */
   showIn?: Currency;
-  /** added by someone else since this phone last looked at History: the small label ("new", "new · you owe 4,500.00") */
-  fresh?: (seq: number) => string | null;
+  /** on a row the person has not ticked off yet, added by someone else, that has a part for them: "your share 4,500.00" */
+  owe?: (seq: number) => string | null;
 }
 
-/** The "new" label at the head of a row's quiet line, or nothing. */
-function freshTag(seq: number, ctx: RowCtx): Kid[] {
-  const t = ctx.fresh?.(seq);
-  return t ? [h("span", "new-tag", t), " "] : [];
+/** "your share 4,500.00" at the head of a row's quiet line, or nothing. */
+function oweTag(seq: number, ctx: RowCtx): Kid[] {
+  const t = ctx.owe?.(seq);
+  return t ? [h("span", "owe-tag", t), " "] : [];
 }
 
-export type Mark = "confirmed" | "via link";
+/**
+ * Whose key stands behind a record (the `confirm` event in the record format, said in plain words):
+ * - sealed: the member's passkey signed it, on the page (`later` false) or afterwards by sealing everything up to it
+ *   (`later` true: their assistant logged it, then they sealed with their passkey: `confirmed_seq`);
+ * - assistant: signed by the member's connector link only, not sealed since.
+ */
+export type Mark = { kind: "sealed"; by: MemberId; later: boolean } | { kind: "assistant"; by: MemberId };
 
-/** The small quiet mark at the foot of a card. Words, not colour: "confirmed" or "via link". */
-export function markEl(m: Mark | null): HTMLElement | null {
+/** The small quiet mark in a card's technical line: "sealed by Ana" or "logged by assistant"; the title says more. */
+export function markEl(m: Mark | null, state: State, meId: MemberId | null): HTMLElement | null {
   if (!m) return null;
-  return m === "confirmed"
-    ? h("span", { class: "mark ok", attrs: { title: "Confirmed with the passkey of the person who logged it" } }, icon("check", "icon xs"), "confirmed")
-    : h("span", { class: "mark via", attrs: { title: "Signed by a connector link; not confirmed with their passkey yet" } }, "via link");
+  const name = nameOf(state, m.by);
+  const whose = hasMe(m.by, meId) ? "your" : `${name}'s`;
+  if (m.kind === "sealed") {
+    const title = m.later
+      ? `Logged through ${whose} assistant, then sealed with ${whose} passkey: ${hasMe(m.by, meId) ? "you stand" : `${name} stands`} behind it.`
+      : `Signed with ${whose} passkey.`;
+    return h("span", { class: "mark ok", attrs: { title } }, icon("check", "icon xs"), `sealed by ${sayName(state, m.by, meId)}`);
+  }
+  return h(
+    "span",
+    { class: "mark via", attrs: { title: `Logged through ${whose} assistant link and not sealed with ${whose} passkey since. Assistants can mishear: worth a look.` } },
+    "logged by assistant",
+  );
 }
 
 function seqLink(seq: number, ctx: RowCtx): HTMLElement {
@@ -329,7 +346,10 @@ function fxLines(cur: Currency, fx: Fx[] | undefined, ctx: RowCtx): HTMLElement[
   if (!fx || !fx.length) return [];
   return fx.map((r) => {
     const lots = (r.lots ?? []).map((l) => l.seq);
-    const p = h("p", "fx", h("span", "mono", rateText(cur, r.rate, r.to)), " · ", ...sourceWithLinks(r.source, lots, ctx));
+    // an automatic rate (the market rate of the entry's day, recorded by itself): "market rate, 10 Dec, automatic"
+    const autoDay = isAutoRate(r) ? autoRateDay(r) : undefined;
+    const source = autoDay ? [`market rate, ${dayText(autoDay)}, automatic`] : sourceWithLinks(r.source, lots, ctx);
+    const p = h("p", autoDay ? "fx fx-auto" : "fx", h("span", "mono", rateText(cur, r.rate, r.to)), " · ", ...source);
     if (r.as_of) append(p, ` · ${fmtDay(r.as_of)}`);
     if (r.charged !== undefined) append(p, " · charged ", h("span", "mono", money(r.charged, r.to)));
     // the cash lots, unless the source already names each one (the server writes "cash: ATM, fee included #5")
@@ -378,7 +398,7 @@ function voidLine(v: Entry["voided"], ctx: RowCtx): HTMLElement | null {
 
 /** The foot of an opened card: who added it (and who said it, when two people share one assistant account: "Added
  * by Ben, said by Cy") and when in words, then the record's own details small (its number, the one it replaces,
- * confirmed / via link, where it was imported from). */
+ * sealed by / logged by assistant, where it was imported from). */
 function footLine(
   seq: number,
   actor: MemberId,
@@ -386,7 +406,7 @@ function footLine(
   ctx: RowCtx,
   o: { verb?: string; imported?: string; replaces?: number; saidBy?: MemberId } = {},
 ): HTMLElement {
-  const mark = markEl(ctx.mark?.(seq, actor) ?? null);
+  const mark = markEl(ctx.mark?.(seq, actor) ?? null, ctx.state, ctx.meId);
   const said = o.saidBy !== undefined ? `, said by ${sayName(ctx.state, o.saidBy, ctx.meId)}` : "";
   return h(
     "div",
@@ -437,7 +457,7 @@ function card(seq: number, cls: string, ctx: RowCtx, face: HTMLElement, body: Ki
     if (!det.open) det.classList.add("opening");
   });
   det.addEventListener("animationend", () => det.classList.remove("opening"));
-  return h("article", { class: `entry ${cls}${ctx.fresh?.(seq) ? " is-new" : ""}`, attrs: { id: `e${seq}` } }, det, ...after);
+  return h("article", { class: `entry ${cls}`, attrs: { id: `e${seq}` } }, det, ...after);
 }
 
 /** "imported": a quiet small-caps label on the row's line (where it came from is in the opened card). */
@@ -473,7 +493,7 @@ export function entryRow(e: Entry, ctx: RowCtx): HTMLElement {
   const voided = e.voided ? (e.voided.replaced_by !== undefined ? "replaced" : "voided") : null;
   const cls = `${e.kind}${e.voided ? " voided" : ""}`;
   const imp = e.body.imported;
-  const impMeta: Kid[] = [...freshTag(e.seq, ctx), ...(imp ? [importedTag(), " "] : [])];
+  const impMeta: Kid[] = [...oweTag(e.seq, ctx), ...(imp ? [importedTag(), " "] : [])];
 
   if (e.kind === "expense") {
     const b = e.body;
@@ -482,8 +502,8 @@ export function entryRow(e: Entry, ctx: RowCtx): HTMLElement {
       b.paid.length === 1
         ? `${sayName(state, b.paid[0]!.m, meId)} paid`
         : `${b.paid.map((p) => `${sayName(state, p.m, meId)} ${bare(p.amt, b.currency)}`).join(", ")} paid`;
-    // a kind no icon shows ("museum", "laundry") is said in words
-    const kindWord = k === "receipt" && b.kind ? b.kind : null;
+    // a kind no icon shows ("museum", "laundry") is said in words; "other" says nothing
+    const kindWord = k === "receipt" && b.kind && b.kind.toLowerCase() !== "other" ? b.kind : null;
     const how = [b.fx?.some((f) => f.lots?.length) ? "from cash" : null, b.items?.length ? "by item" : null];
     // "5 Dec → 7 Dec · you paid · Hotel Salta"
     const meta = [whenText(b), kindWord, payers, ...how, b.place, addedBy(ctx, e.actor, b.paid.map((p) => p.m), imp, b.said_by)].filter((x): x is string => !!x).join(" · ");
@@ -559,7 +579,7 @@ export function cashRow(c: CashLot, ctx: RowCtx): HTMLElement {
     footLine(c.seq, c.actor, c.ts, ctx, { replaces: b.replaces, saidBy: b.said_by }),
   ];
   const cashMeta = [`${fmtDay(b.date)} · ${b.source}`, addedBy(ctx, c.actor, [b.member], undefined, b.said_by)].filter(Boolean).join(" · ");
-  const f = face("cash", "cash", [`${capital(sayName(ctx.state, b.member, ctx.meId))} got cash`], [...freshTag(c.seq, ctx), cashMeta], totalEl(b.amount, b.currency), `for ${money(b.cost, b.cost_currency)}`, voided);
+  const f = face("cash", "cash", [`${capital(sayName(ctx.state, b.member, ctx.meId))} got cash`], [...oweTag(c.seq, ctx), cashMeta], totalEl(b.amount, b.currency), `for ${money(b.cost, b.cost_currency)}`, voided);
   return card(c.seq, `cash${c.voided ? " voided" : ""}`, ctx, f, body, [voidLine(c.voided, ctx)]);
 }
 
@@ -583,7 +603,7 @@ export function noteRow(a: Assumption, ctx: RowCtx): HTMLElement {
     a.said_by !== undefined
       ? `note by ${sayName(st, a.said_by, ctx.meId)}, added by ${sayName(st, a.actor, ctx.meId)}`
       : `note by ${sayName(st, a.actor, ctx.meId)}`;
-  const f = face("note", "note", [`“${a.text}”`], [...freshTag(a.seq, ctx), [by, parties, main].filter(Boolean).join(" · ")], null, null, null);
+  const f = face("note", "note", [`“${a.text}”`], [...oweTag(a.seq, ctx), [by, parties, main].filter(Boolean).join(" · ")], null, null, null);
   const body: Kid[] = [
     a.text.length > 90 ? h("p", "n-text", a.text) : null,
     partiesLine(st, a),
@@ -598,7 +618,7 @@ export function notesList(notes: Assumption[], ctx: RowCtx): HTMLElement {
   const st = ctx.state;
   const ul = h("ul", "notes");
   for (const n of notes.slice().reverse()) {
-    const mark = markEl(ctx.mark?.(n.seq, n.actor) ?? null);
+    const mark = markEl(ctx.mark?.(n.seq, n.actor) ?? null, st, ctx.meId);
     ul.appendChild(
       h(
         "li",
@@ -675,8 +695,9 @@ export function memberStatus(state: State, m: Member): string {
   if (m.joined_seq === null) return "invited, hasn't joined yet";
   const now = new Date().toISOString();
   const links = state.sessions.filter((s) => s.member === m.id && s.revoked_seq === null && s.expires > now).length;
-  const confirmed = m.confirmed_seq !== null ? ` · confirmed up to #${m.confirmed_seq}` : "";
-  return `joined${confirmed} · ${plural(links, "Claude link", "Claude links")}`;
+  // the record's confirmed_seq, in plain words: how far this member's passkey has sealed the record
+  const sealed = m.confirmed_seq !== null ? ` · sealed up to #${m.confirmed_seq}` : "";
+  return `joined${sealed} · ${plural(links, "Claude link", "Claude links")}`;
 }
 
 /** Behind "Details" on a member: the passkey's short id and when they were invited, joined, removed. */
@@ -695,7 +716,14 @@ export function memberDetails(m: Member): HTMLElement {
 
 /** The verified badge, a pill: how many signed records were checked here. One tap opens the two check codes (same
  * codes on two phones = same history, same people). */
-export function verifiedBadge(count: number, recordCode: string, groupCode: string | null, open: boolean, onToggle: (open: boolean) => void): HTMLElement {
+export function verifiedBadge(
+  count: number,
+  recordCode: string,
+  groupCode: string | null,
+  open: boolean,
+  onToggle: (open: boolean) => void,
+  peopleLabel = "Group check code",
+): HTMLElement {
   const det = h(
     "details",
     "badge ok",
@@ -714,7 +742,7 @@ export function verifiedBadge(count: number, recordCode: string, groupCode: stri
         "codes",
         h("dt", null, "Record check code"),
         h("dd", null, h("span", "mono code fp-ledger", recordCode), h("span", "code-what", "Same on everyone's phone = same history.")),
-        h("dt", null, "Group check code"),
+        h("dt", null, peopleLabel),
         h("dd", null, h("span", "mono code fp-group", groupCode ?? "…"), h("span", "code-what", "Changes only when someone joins or leaves.")),
       ),
       h("p", "codes-how", "Compare them out loud, or with what your assistant says at the end of each answer."),

@@ -77,6 +77,26 @@ export interface GenesisBody {
   /** the group's main currency from the start, the creator's choice (a later note may change it); left out: none
    * chosen, and the event hashes exactly as before */
   main_currency?: Currency;
+  /** present only on a tab: a ledger of exactly two people (TAB_WRITES). The genesis invites the other person at once
+   * (m2, at seq 1). Left out: an ordinary group, and the event hashes exactly as before. */
+  tab?: TabGenesis;
+}
+
+/** The other person of a tab, invited by the genesis itself. */
+export interface TabGenesis {
+  /** their name (the same rule as any member's name; not the creator's) */
+  name: string;
+  /** ed25519 public key of their one-time invite key (its seed travels in the join link) */
+  invite_key: B64;
+  /** a fresh start of a closed tab, signed by the starter: that tab's id and its head hash at the close. The server
+   * lets one tab only ever start from it, and only by one of its two people (by passkey). */
+  from?: TabFrom;
+}
+
+/** The closed tab a fresh one continues. */
+export interface TabFrom {
+  group: string;
+  head: B64;
 }
 
 export interface InviteBody {
@@ -245,6 +265,11 @@ export interface AssumptionBody {
  * chain before this event. One tap on the dashboard, whenever the person likes (e.g. before settling up). */
 export type ConfirmBody = Record<string, never>;
 
+/** Closes a tab for good (a lost passkey: close it and start a fresh one with the balance). Passkey-only, empty body,
+ * by either joined person; valid in a tab only. After it the record takes nothing more and every connector link stops
+ * there; it stays readable. */
+export type CloseBody = Record<string, never>;
+
 export interface VoidBody {
   /** seq of a live expense, payment or cash event */
   seq: number;
@@ -278,7 +303,8 @@ export type EventBodyOf =
   | { type: "cash"; body: CashBody }
   | { type: "confirm"; body: ConfirmBody }
   | { type: "box"; body: BoxBody }
-  | { type: "unbox"; body: UnboxBody };
+  | { type: "unbox"; body: UnboxBody }
+  | { type: "close"; body: CloseBody };
 
 export type EventType = EventBodyOf["type"];
 /** An event before it is signed. signingBytes() covers exactly this. */
@@ -388,6 +414,13 @@ export interface State {
    * (not even the key) while neither set one, so an older record folds to exactly the state it always did. Views that
    * need a currency then fall back to ledger.mainCurrencyOf's rule. */
   mainCurrency?: Currency;
+  /** a tab: two people only (its genesis had `tab`). Absent (not even the key) for every ordinary group, so an older
+   * record folds to exactly the state it always did. */
+  tab?: true;
+  /** a tab started fresh from a closed one (its genesis `tab.from`). Absent otherwise. */
+  tab_from?: TabFrom;
+  /** a closed tab: the `close` event. Absent until then. Nothing is accepted after it; no connector link works. */
+  closed?: { seq: number; actor: MemberId; ts: IsoTime };
 }
 
 // ---------------------------------------------------------------- ledger views

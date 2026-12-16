@@ -8,6 +8,7 @@ import { messageView, pasteLinkView, renderHome } from "./home.ts";
 import { renderCreate } from "./create.ts";
 import { renderJoin } from "./join.ts";
 import { mountDashboard } from "./dashboard.ts";
+import { renderStartTab } from "./tab.ts";
 
 async function boot(root: HTMLElement): Promise<void> {
   const r = parseRoute(location.pathname, location.hash);
@@ -20,6 +21,9 @@ async function boot(root: HTMLElement): Promise<void> {
       return;
     case "join":
       await renderJoin(root, r);
+      return;
+    case "tab":
+      await renderStartTab(root, r);
       return;
     case "group": {
       let viewKey = r.viewKey;

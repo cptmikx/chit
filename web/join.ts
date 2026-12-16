@@ -10,7 +10,9 @@ import { GroupData, describeError } from "./groupdata.ts";
 import { addDays, dashboardUrl, laterIso } from "./links.ts";
 import { createPasskey, ED25519_MISSING, ed25519Supported, newEd25519Key, passkeyErrorMessage, passkeyProblem, rememberLink, signWithPasskey } from "./passkey.ts";
 import { mountDashboard } from "./dashboard.ts";
+import { myPasskeys, tabInviteText, tabSteps, type MyPasskey } from "./tab.ts";
 import { welcomePanel } from "./welcome.ts";
+import { tabMemo } from "./tab-view.ts";
 import { loadGroup, saveGroup } from "./store.ts";
 import { messageView } from "./home.ts";
 
@@ -59,7 +61,8 @@ export async function renderJoin(root: HTMLElement, r: { group: string; viewKey:
       await mountDashboard(root, { data, preloaded: true });
       return;
     }
-    messageView(root, `${member.name} has already joined`, `This invite was used. If that wasn't you, tell the admin of ${st0.name}.`, false, dash);
+    const starter = st0.members.find((m) => m.id === "m1")?.name ?? "them";
+    messageView(root, `${member.name} has already joined`, `This invite was used. If that wasn't you, tell ${st0.tab ? starter : `the admin of ${st0.name}`}.`, false, dash);
     return;
   }
   if (member.removed_seq !== null) {
@@ -74,19 +77,30 @@ export async function renderJoin(root: HTMLElement, r: { group: string; viewKey:
     messageView(
       root,
       replaced ? "This join link was replaced by a newer one" : "This join link doesn't match the invite",
-      replaced ? `Ask the admin of ${st0.name} for the latest link for ${member.name}.` : "It may be an older link. Ask for the latest one.",
+      replaced ? `Ask ${st0.tab ? (st0.members.find((m) => m.id === "m1")?.name ?? "them") : `the admin of ${st0.name}`} for the latest link for ${member.name}.` : "It may be an older link. Ask for the latest one.",
     );
     return;
   }
 
   const problem = passkeyProblem();
   const status = statusLine();
-  const label = "Join";
+  // a tab (two people, no group): the passkey this phone already uses elsewhere, when it has one (one Face ID; a new
+  // one, named "Dana · Chit", otherwise); no new Claude link (letting Claude log here is its own step, after)
+  const isTab = st0.tab === true;
+  const reuse: MyPasskey | undefined = isTab ? (await myPasskeys())[0] : undefined;
+  const label = isTab ? "Join with my passkey" : "Join";
   const btn = button(label, "btn primary big", "key");
   if (problem) btn.disabled = true;
+  const fresh = isTab && reuse ? button("Use a new passkey instead", "linkish small") : null;
 
   // kept across retries: never a second passkey for one join
-  let pk: PasskeyRef | null = null;
+  let pk: PasskeyRef | null = reuse?.passkey ?? null;
+  fresh?.addEventListener("click", () => {
+    pk = null;
+    inviteSig = null;
+    fresh.remove();
+    setLabel(btn, "Join with a new passkey");
+  });
   let inviteSig: string | null = null;
   let session: { seed: Uint8Array; pub: string } | null = null;
 
@@ -98,7 +112,7 @@ export async function renderJoin(root: HTMLElement, r: { group: string; viewKey:
         if (!pk) {
           step("Making your passkey…");
           try {
-            pk = await createPasskey(member.name, st0.name);
+            pk = await createPasskey(member.name, isTab ? "Chit" : st0.name);
           } catch (err) {
             throw new Error(passkeyErrorMessage(err, "making your passkey"));
           }
@@ -130,7 +144,7 @@ export async function renderJoin(root: HTMLElement, r: { group: string; viewKey:
             member: member.id,
             passkey: pk,
             invite_sig: inviteSig,
-            session: { key: session.pub, label: "Claude connector", expires: addDays(ts, SESSION_DAYS) },
+            ...(isTab ? {} : { session: { key: session.pub, label: "Claude connector", expires: addDays(ts, SESSION_DAYS) } }),
           },
         } as UnsignedEvent;
 
@@ -139,6 +153,8 @@ export async function renderJoin(root: HTMLElement, r: { group: string; viewKey:
         try {
           signed = await signWithPasskey(ev, pk.cred);
         } catch (err) {
+          // the passkey of another record may not be on this phone: offer a new one
+          if (reuse && pk.cred === reuse.passkey.cred && fresh?.isConnected) fresh.hidden = false;
           throw new Error(passkeyErrorMessage(err, "signing your join"));
         }
         step("Checking it on this phone…");
@@ -159,6 +175,15 @@ export async function renderJoin(root: HTMLElement, r: { group: string; viewKey:
           throw err;
         }
         data.adoptOwn(signed, next);
+        if (isTab) {
+          const starter = st.members.find((m) => m.id !== member.id)?.name ?? "";
+          saveGroup(r.group, { view_key: r.viewKey, name: st.name, me: { member: member.id, cred: pk.cred }, tab: tabMemo(st, starter) });
+          history.replaceState(null, "", dash.slice(location.origin.length));
+          session = null;
+          await mountDashboard(root, { data, tabWelcome: (host) => tabSteps(host, { other: starter, joined: true }), preloaded: true });
+          window.scrollTo(0, 0);
+          return;
+        }
         saveGroup(r.group, { view_key: r.viewKey, name: st.name, me: { member: member.id, cred: pk.cred } });
         // which link this phone made here (nothing secret), for the revoke question in other groups
         rememberLink(session.pub, next, r.group, member.id);
@@ -172,6 +197,40 @@ export async function renderJoin(root: HTMLElement, r: { group: string; viewKey:
     );
   });
 
+  if (isTab) {
+    // what Dana sees: who started it, what is in it so far from her side, one button
+    const t = tabInviteText(st0, member.id);
+    if (fresh) fresh.hidden = true;
+    const band = brandBar(undefined, h("p", "invite-from", t.from), h("h1", "invite-name", t.title));
+    band.classList.add("invite-top");
+    replaceKids(
+      root,
+      band,
+      h(
+        "div",
+        "slip-wrap",
+        h(
+          "section",
+          { class: "card form slip", attrs: { "aria-label": t.title } },
+          h("p", "join-as", "You join as ", h("b", null, member.name), "."),
+          t.sofar ? h("p", "tab-sofar", t.sofar) : h("p", "muted", "Nothing in it yet."),
+          h("p", "muted", "Just the two of you: nobody else can join."),
+          problem ? h("div", "banner bad", icon("warn"), h("p", null, problem)) : null,
+          btn,
+          h("p", "hint join-quiet", reuse ? "One Face ID, with the passkey you already use in Chit." : "No account, no email. Your phone asks twice (Face ID or screen lock): once to make the passkey, once to sign."),
+          fresh,
+          status,
+        ),
+      ),
+      h(
+        "div",
+        "badge ok join-badge",
+        stamp("signed", "calm"),
+        h("div", null, h("p", "badge-main", "Invite checked on this phone"), h("p", "badge-sub", `Signed by ${st0.members.find((m) => m.id === "m1")?.name ?? "them"}`)),
+      ),
+    );
+    return;
+  }
   // "Already in" lists only people who joined; invited-not-joined people are not in yet
   const others = st0.members.filter((m) => m.id !== member.id && m.removed_seq === null && m.joined_seq !== null);
   // who invited: the invite's signer, from the record (always there; "the admin" only if the record is odd)

@@ -2,18 +2,33 @@
  * The whole HTTP surface as one web-standard handler.
  *
  *   GET  /health                      {ok:true}
- *   GET  /api/rates                   today's market rates (USD-based), for views only; 404 when the server has none
- *   GET  /api/config                  the rollout switches: {said_by, link_reuse, main_currency}
+ *   GET  /api/rates                   the latest market rates (USD-based); 404 when the server has none
+ *   GET  /api/rates?day=YYYY-MM-DD    the market rates of that day (views at an entry's own day's rate, the page's
+ *                                     automatic rate); 404 when none is known (a future day, the source down, no file);
+ *                                     a past day's table never changes: cached for a year
+ *   GET  /api/config                  what this server allows: {said_by, link_reuse, main_currency, auto_rate, market,
+ *                                     push_key?, tabs?, member_tabs?} (push_key: the VAPID public key; absent when notifications are off; the tab
+ *                                     keys only with TAB_WRITES)
  *   POST /api/groups                  x-create-key, or x-create-code (an unused create code, used up by this);
- *                                     {event: genesis, view_key} -> {group, head}   (GROUPS_PER_HOUR in all)
+ *                                     {event: genesis, view_key} -> {group, head}   (GROUPS_PER_HOUR in all); with
+ *                                     MEMBER_TABS a tab's genesis needs neither: its passkey must be in a group here;
+ *                                     a fresh start (tab.from) only by one of the closed tab's two people, once
+ *                                     (409 already_continued)
  *   POST /api/create-codes            x-create-key; {label?} -> {code, link, label, created} (the code is shown only here)
  *   GET  /api/create-codes            x-create-key -> {codes: [{label, created, used, group}]} (never a code)
  *   GET  /api/g/:g/events?after=N     x-view-key -> {events (at most EVENTS_PAGE), head, more}
+ *   GET  /api/g/:g/continued          x-view-key -> {by: member id | null}: a closed tab started fresh, by whom (never
+ *                                     the fresh tab's id or link); always null without MEMBER_TABS
  *   POST /api/g/:g/events             x-view-key; {event, link_proof?} (passkey-signed by the dashboard; never a session-key
  *                                     event; link_proof only with a delegate that reuses the person's link from another group)
  *                                     -> {head} | 409 stale | 400 {error, code} | 429 (REST_WRITES_PER_HOUR per group + actor)
+ *   POST /api/g/:g/push               x-view-key; {member, endpoint, keys, mode} -> 201 {on, mode, member} (phone
+ *                                     notifications, src/server/push.ts; 404 without a VAPID key)
+ *   DELETE /api/g/:g/push             x-view-key; {endpoint} -> {on: false} (this device, this group)
+ *   POST /api/g/:g/push/check         x-view-key; {endpoint} -> {on, mode?, member?}
  *   POST /mcp/:seed, /mcp + Bearer     MCP streamable HTTP, stateless, as the session's member, in every group the link works in
- *   GET  /, /new, /g/:g, /join/:g     web/index.html;  /app.js -> web/dist/app.js;  /app.css -> web/app.css;  /sw.js -> web/sw.js
+ *   GET  /, /new, /tab, /g/:g, /join/:g   web/index.html;  /app.js -> web/dist/app.js;  /app.css -> web/app.css;  /sw.js -> web/sw.js
+ *                                     /notify.css -> web/notify.css (the Notify me card)
  *   GET  /icon.svg, /apple-touch-icon.png, /icon-512.png, /manifest.webmanifest (a day's cache); /favicon.ico -> 302 /icon.svg
  *
  * Logs: one line per request with method, a route NAME, status and ms. Never a path, header, key or body.
@@ -35,6 +50,7 @@ import {
   EVENTS_PAGE,
   GROUPS_PER_HOUR,
   IMPORTS_PER_HOUR,
+  TAB_CAPS,
   MAX_BODY_BYTES,
   MCP_MAX_BODY_BYTES,
   REST_WRITES_PER_HOUR,
@@ -42,10 +58,11 @@ import {
 } from "./limits.ts";
 import { parseSeed, secretEquals, seedFromAuthorization } from "./links.ts";
 import { createMcpServer, type LinkGroup, type UnverifiedGroup } from "./mcp.ts";
+import { PushError, type Pusher } from "./push.ts";
 import type { Handler } from "./node.ts";
-import { BrokenError, CreateCodeError, NotFoundError, StaleError, type Store } from "./store.ts";
+import { BrokenError, CreateCodeError, NotFoundError, StaleError, TabStartError, type Store, type TabCaps } from "./store.ts";
 
-import type { RateTable } from "./rates.ts";
+import { isDay, type Market } from "./rates.ts";
 export type LogLine = Record<string, string | number | boolean>;
 
 export interface AppOptions {
@@ -64,8 +81,14 @@ export interface AppOptions {
   amendLimiter?: WriteLimiter;
   /** accepted passkey-signed REST writes per group + actor per hour (default REST_WRITES_PER_HOUR) */
   restLimiter?: WriteLimiter;
-  /** today's market rates for views (src/server/rates.ts); unset = GET /api/rates answers 404 */
-  rates?: () => Promise<RateTable | null>;
+  /** market rates (src/server/rates.ts): views at each entry's own day's rate, the automatic rate; unset = none at
+   * all (MARKET_RATES=off: GET /api/rates answers 404, nothing is fetched) */
+  market?: Market;
+  /** AUTO_RATE: a new entry in another currency than the group's main one records its day's market rate (default off
+   * here; main() turns it on unless AUTO_RATE=off). Needs `market`. */
+  autoRate?: boolean;
+  /** how long a write waits for the automatic rate's table (default 2.5 s; tests shorten it) */
+  rateBudgetMs?: number;
   /** group creations per hour on the whole server (default GROUPS_PER_HOUR) */
   groupLimiter?: WriteLimiter;
   log?: (line: LogLine) => void;
@@ -75,6 +98,15 @@ export interface AppOptions {
   linkReuse?: boolean;
   /** MAIN_CURRENCY_WRITES: a note may set the group's main currency (default off; reading it is always on) */
   mainCurrencyWrites?: boolean;
+  /** phone notifications (VAPID_PRIVATE_KEY set); unset = off everywhere: the routes are 404, push_key is null */
+  pusher?: Pusher;
+  /** TAB_WRITES: a tab (two people, no group) may be started and closed, and may take its person's own connector link
+   * by passkey (default off; reading tabs is always on) */
+  tabWrites?: boolean;
+  /** MEMBER_TABS: with TAB_WRITES, a person in a group here may start a tab with their own passkey, no key or code */
+  memberTabs?: boolean;
+  /** the caps on tabs people start themselves (default TAB_CAPS) */
+  tabCaps?: TabCaps;
 }
 
 const GROUP_ID = /^[A-Za-z0-9_-]{16,32}$/;
@@ -197,6 +229,9 @@ export function createApp(options: AppOptions): Handler {
   const saidByWrites = options.saidByWrites === true;
   const linkReuse = options.linkReuse === true;
   const mainCurrencyWrites = options.mainCurrencyWrites === true;
+  const tabWrites = options.tabWrites === true;
+  const memberTabs = tabWrites && options.memberTabs === true;
+  const autoRate = options.autoRate === true && options.market !== undefined;
 
   // ------------------------------------------------------------ REST
 
@@ -251,7 +286,10 @@ export function createApp(options: AppOptions): Handler {
   }
 
   async function createGroup(request: Request): Promise<Response> {
-    const codeHash = await createAuth(request);
+    // MEMBER_TABS: a tab someone starts with their own passkey comes with no key and no code; anything else needs one,
+    // exactly as before (with the switch off, nothing changes here at all)
+    const own = memberTabs && !request.headers.has("x-create-key") && !request.headers.has("x-create-code");
+    const codeHash = own ? undefined : await createAuth(request);
     const body = await readJson(request);
     if (!isObject(body) || !isObject(body.event) || typeof body.view_key !== "string") {
       throw new HttpError(400, "body must be {event, view_key}", "bad_shape");
@@ -265,6 +303,11 @@ export function createApp(options: AppOptions): Handler {
     if (!mainCurrencyWrites && "main_currency" in event.body) {
       throw new HttpError(400, "main_currency is not switched on on this server: create the group without it", "bad_shape");
     }
+    // TAB_WRITES: a tab's genesis only while the server takes one (an older server could not fold it); refused before
+    // anything is written, so a create code stays unused
+    const isTab = "tab" in event.body;
+    if (!tabWrites && isTab) throw new HttpError(400, "tabs are not switched on on this server", "bad_shape");
+    if (own && !isTab) ownerAuth(request);
     if (typeof event.group !== "string" || !GROUP_ID.test(event.group)) {
       throw new HttpError(400, "group id must be 16-32 base64url characters", "bad_shape");
     }
@@ -281,6 +324,7 @@ export function createApp(options: AppOptions): Handler {
           viewKey,
           new Date(now()).toISOString(),
           codeHash === undefined ? undefined : { hash: codeHash, at: now() },
+          own ? { at: now(), caps: options.tabCaps ?? TAB_CAPS } : undefined,
         ),
     );
     return json({ group: state.group, head: state.head }, 201);
@@ -290,6 +334,12 @@ export function createApp(options: AppOptions): Handler {
   function viewAuth(request: Request, group: string): void {
     const viewKey = GROUP_ID.test(group) ? store.viewKeyOf(group) : undefined;
     if (!secretEquals(request.headers.get("x-view-key"), viewKey)) throw new HttpError(401, "unauthorized");
+  }
+
+  /** Whether a closed tab was started fresh, and by which of its two people: never which tab, nor its link. */
+  async function continuedBy(request: Request, group: string): Promise<Response> {
+    viewAuth(request, group);
+    return json({ by: await store.continuedBy(group) });
   }
 
   function listEvents(request: Request, group: string): Response {
@@ -330,6 +380,8 @@ export function createApp(options: AppOptions): Handler {
     if (!mainCurrencyWrites && isObject(event.body) && "main_currency" in event.body) {
       throw new HttpError(400, "main_currency is not switched on on this server", "bad_shape");
     }
+    // TAB_WRITES: and for closing a tab (a tab already stored keeps working otherwise)
+    if (!tabWrites && event.type === "close") throw new HttpError(400, "closing a tab is not switched on on this server", "bad_shape");
     if (!isObject(event.sig) || event.sig.alg !== "webauthn") {
       throw new HttpError(400, "connector-signed entries go through the connector", "not_authorised");
     }
@@ -346,12 +398,26 @@ export function createApp(options: AppOptions): Handler {
               if (typeof event.seq === "number" && event.seq <= current.head.seq) throw new StaleError(current.head);
               return event as unknown as SignedEvent;
             },
-            linkProof !== undefined ? { linkProof } : {},
+            { ...(linkProof !== undefined ? { linkProof } : {}), ...(tabWrites ? { tabCoverage: true } : {}) },
           ),
       );
       return json({ head: state.head });
     } catch (error) {
       if (error instanceof StaleError) return json({ error: "stale", head: error.head }, 409);
+      throw error;
+    }
+  }
+
+  /** The phone-notification routes (push.ts): the view key opens them, as it opens the group's reads. */
+  async function pushRoute(request: Request, group: string, action: "subscribe" | "unsubscribe" | "check"): Promise<Response> {
+    const pusher = options.pusher!;
+    viewAuth(request, group);
+    const body = await readJson(request);
+    try {
+      if (action === "subscribe") return json(await pusher.subscribe(group, body), 201);
+      return json(action === "unsubscribe" ? pusher.unsubscribe(group, body) : pusher.check(group, body));
+    } catch (error) {
+      if (error instanceof PushError) return json({ error: error.message }, error.status);
       throw error;
     }
   }
@@ -385,7 +451,16 @@ export function createApp(options: AppOptions): Handler {
         const session = activeSession(state, key, at);
         const member = session ? state.members.find((m) => m.id === session.member) : undefined;
         if (!session || !member || member.removed_seq !== null) continue;
-        groups.push({ group, member: member.id, viewKey: store.viewKeyOf(group) ?? "", name: state.name, since: store.eventTs(group, session.granted_seq) });
+        // a tab is named by the other person ("just you and Dana")
+        const other = state.tab ? state.members.find((m) => m.id !== member.id) : undefined;
+        groups.push({
+          group,
+          member: member.id,
+          viewKey: store.viewKeyOf(group) ?? "",
+          name: state.name,
+          since: store.eventTs(group, session.granted_seq),
+          ...(other ? { tab: { other: other.name } } : {}),
+        });
       }
       if (!groups.length) {
         // a link whose only group no longer verifies answers as it always did
@@ -402,8 +477,13 @@ export function createApp(options: AppOptions): Handler {
         unverified,
         saidByWrites,
         mainCurrencyWrites,
-        ...(options.rates ? { rates: options.rates } : {}),
+        notify: options.pusher !== undefined,
+        ...(options.market ? { market: options.market } : {}),
+        autoRate,
+        ...(options.rateBudgetMs !== undefined ? { rateBudgetMs: options.rateBudgetMs } : {}),
         linkReuse,
+        tabWrites,
+        memberTabs,
         sessionKey: key,
         seed,
         publicOrigin,
@@ -498,23 +578,54 @@ export function createApp(options: AppOptions): Handler {
     if (path === "/mcp") return { name: "mcp", run: () => mcp(request, undefined) };
     const mcpMatch = /^\/mcp\/([^/]+)\/?$/.exec(path);
     if (mcpMatch) return { name: "mcp", run: () => mcp(request, mcpMatch[1]) };
-    // market rates for views: public numbers, nothing about any group; never written into a record
+    // market rates: public numbers, nothing about any group; a view never writes them into a record
     if (path === "/api/rates") {
       if (!read) return notAllowed("api.rates", "GET, HEAD");
+      const day = new URL(request.url).searchParams.get("day");
+      if (day !== null) {
+        return {
+          name: "api.rates.day",
+          run: async () => {
+            if (!isDay(day)) return json({ error: "day must be a calendar day like 2026-12-08" }, 400);
+            const m = options.market;
+            // one day, so at most one fetch per request
+            const table = m ? ((await m.days([day], 1)).get(day) ?? null) : null;
+            if (!table) return json({ error: "no rates for that day" }, 404, { "cache-control": "no-store" });
+            // a past day kept for good (corroborated) never changes; one used for an hour only may still be replaced
+            const final = day < m!.today() && table.checked !== undefined;
+            return json(table, 200, { "cache-control": final ? "public, max-age=31536000, immutable" : "public, max-age=3600" });
+          },
+        };
+      }
       return {
         name: "api.rates",
         run: async () => {
-          const table = options.rates ? await options.rates() : null;
+          const table = options.market ? await options.market.latest() : null;
           return table ? json(table, 200, { "cache-control": "public, max-age=3600" }) : json({ error: "no rates" }, 404);
         },
       };
     }
-    // what this server allows, for the web app: three rollout switches, nothing secret
+    // what this server allows, for the web app: the rollout switches and the automatic rate, nothing secret
     if (path === "/api/config") {
       if (!read) return notAllowed("api.config", "GET, HEAD");
       return {
         name: "api.config",
-        run: () => json({ said_by: saidByWrites, link_reuse: linkReuse, main_currency: mainCurrencyWrites }, 200, { "cache-control": "no-cache" }),
+        run: () =>
+          json(
+            {
+              said_by: saidByWrites,
+              link_reuse: linkReuse,
+              main_currency: mainCurrencyWrites,
+              auto_rate: autoRate,
+              market: options.market !== undefined,
+              // phone notifications: the VAPID public key; absent = off (as from an older server)
+              ...(options.pusher ? { push_key: options.pusher.publicKey } : {}),
+              // only while on: with the switch off the answer is exactly what it always was
+              ...(tabWrites ? { tabs: true, member_tabs: memberTabs } : {}),
+            },
+            200,
+            { "cache-control": "no-cache" },
+          ),
       };
     }
     if (path === "/api/link-info" && linkReuse) {
@@ -528,6 +639,20 @@ export function createApp(options: AppOptions): Handler {
       if (read) return { name: "api.create-codes.get", run: () => listCreateCodes(request) };
       return notAllowed("api.create-codes", "GET, POST");
     }
+    const push = /^\/api\/g\/([^/]+)\/push(\/check)?$/.exec(path);
+    if (push) {
+      if (!options.pusher) return { name: "notfound", run: () => json({ error: "not found" }, 404) };
+      const group = push[1]!;
+      if (push[2] !== undefined) return method === "POST" ? { name: "api.push.check", run: () => pushRoute(request, group, "check") } : notAllowed("api.push.check", "POST");
+      if (method === "POST") return { name: "api.push.post", run: () => pushRoute(request, group, "subscribe") };
+      if (method === "DELETE") return { name: "api.push.delete", run: () => pushRoute(request, group, "unsubscribe") };
+      return notAllowed("api.push", "POST, DELETE");
+    }
+    const continued = /^\/api\/g\/([^/]+)\/continued$/.exec(path);
+    if (continued) {
+      const group = continued[1]!;
+      return read ? { name: "api.continued.get", run: () => continuedBy(request, group) } : notAllowed("api.continued", "GET");
+    }
     const events = /^\/api\/g\/([^/]+)\/events$/.exec(path);
     if (events) {
       const group = events[1]!;
@@ -535,7 +660,7 @@ export function createApp(options: AppOptions): Handler {
       if (method === "POST") return { name: "api.events.post", run: () => postEvent(request, group) };
       return notAllowed("api.events", "GET, POST");
     }
-    if (path === "/" || path === "/new" || /^\/(g|join)\/[A-Za-z0-9_-]{1,64}\/?$/.test(path)) {
+    if (path === "/" || path === "/new" || path === "/tab" || /^\/(g|join)\/[A-Za-z0-9_-]{1,64}\/?$/.test(path)) {
       return read ? { name: "static.html", run: () => serveShell() } : notAllowed("static", "GET, HEAD");
     }
     if (path === "/app.js") {
@@ -556,6 +681,9 @@ export function createApp(options: AppOptions): Handler {
     }
     if (path === "/app.css") {
       return read ? { name: "static.css", run: () => serveFile("app.css", "text/css; charset=utf-8", "no-cache") } : notAllowed("static", "GET, HEAD");
+    }
+    if (path === "/notify.css") {
+      return read ? { name: "static.css", run: () => serveFile("notify.css", "text/css; charset=utf-8", "no-cache") } : notAllowed("static", "GET, HEAD");
     }
     return { name: "notfound", run: () => json({ error: "not found" }, 404) };
   }
@@ -579,6 +707,9 @@ export function createApp(options: AppOptions): Handler {
         response = json({ error: "not found" }, 404);
       } else if (error instanceof CreateCodeError) {
         response = json({ error: "unauthorized" }, 401);
+      } else if (error instanceof TabStartError) {
+        const code = error.kind === "limit" ? "rate_limited" : error.kind === "used" ? "already_continued" : "not_eligible";
+        response = json({ error: error.message, code }, error.kind === "limit" ? 429 : error.kind === "used" ? 409 : 403);
       } else {
         log({ route: name, error: error instanceof Error ? error.name : "unknown" });
         response = json({ error: "internal error" }, 500);

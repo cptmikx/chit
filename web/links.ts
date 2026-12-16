@@ -6,6 +6,8 @@ export type Route =
   | { kind: "new"; createKey: string }
   | { kind: "group"; group: string; viewKey: string }
   | { kind: "join"; group: string; viewKey: string; member: string; inviteSeed: string }
+  /** /tab#with=Dana: start a tab (two people, no group) with one friend; `with` may be "" */
+  | { kind: "tab"; with: string; from?: string }
   | { kind: "broken"; message: string }
   | { kind: "notfound" };
 
@@ -27,6 +29,13 @@ export function parseRoute(pathname: string, hash: string): Route {
   const path = pathname.replace(/\/+$/, "") || "/";
   if (path === "/" || path === "/index.html") return { kind: "home" };
   if (path === "/new") return { kind: "new", createKey: frag };
+  if (path === "/tab") {
+    const raw = hash.startsWith("#") ? hash.slice(1) : hash;
+    const w = /(?:^|&)with=([^&]*)/.exec(raw);
+    const f = /(?:^|&)from=([^&]*)/.exec(raw);
+    const from = f ? decode(f[1]!) : "";
+    return { kind: "tab", with: w ? decode(w[1]!).replace(/\s+/g, " ").trim().slice(0, 80) : "", ...(GROUP_RE.test(from) ? { from } : {}) };
+  }
 
   let m = /^\/g\/([^/]+)$/.exec(path);
   if (m) {
@@ -53,6 +62,13 @@ export function parseRoute(pathname: string, hash: string): Route {
 
 export function dashboardUrl(origin: string, group: string, viewKey: string): string {
   return `${origin}/g/${group}#${viewKey}`;
+}
+
+/** The page that starts a tab with `name` (the assistant's chit_start_tab gives the same link); `from`: a closed one
+ * to start fresh from, with its balance. */
+export function tabUrl(origin: string, name: string, from?: string): string {
+  const parts = [...(name ? [`with=${encodeURIComponent(name)}`] : []), ...(from ? [`from=${encodeURIComponent(from)}`] : [])];
+  return parts.length ? `${origin}/tab#${parts.join("&")}` : `${origin}/tab`;
 }
 
 export function joinUrl(origin: string, group: string, viewKey: string, member: string, inviteSeed: string): string {

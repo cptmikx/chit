@@ -232,7 +232,9 @@ Record #6 · TYV6-NRWC · Group G·K0HI-P2GN
 
 **7. Dashboards re-verify.** Ben's phone fetches the events (`GET /api/g/<group>/events?after=N` with `x-view-key`,
 500 a page), folds them with the same `applyEvent`, and compares the server's record with its stored copy. It shows
-the entry as "via link" until Ana confirms with her passkey (section 6).
+the entry as "logged by assistant" (in its opened card) unless Ana seals it with her passkey (section 6). On Ben's
+phone the new row is not ticked off yet: History shows a quiet ring on its tile, and "your share" on it, until Ben
+ticks it off, privately.
 
 ## 4. Event types
 
@@ -241,7 +243,7 @@ member's passkey or one of their live connector links.
 
 | type | signed by | body | what the fold does |
 |---|---|---|---|
-| `genesis` | passkey | `name, origin, rp_id, admin_name, passkey, view_hash, session?, main_currency?` | creates the group and `m1`, the admin; `main_currency`: the creator's choice of currency for totals |
+| `genesis` | passkey | `name, origin, rp_id, admin_name, passkey, view_hash, session?, main_currency?, tab?` | creates the group and `m1`, the admin; `main_currency`: the creator's choice of currency for totals; `tab: {name, invite_key, from?}` makes a tab: `m2` invited at #1, and nobody else ever; `from: {group, head}` names the closed tab it starts fresh from (the server allows one per closed tab, by one of its two people) |
 | `invite` | passkey, admin only | `member, name, invite_key` | adds a not-yet-joined member; `member` must be the next id. Re-issue: same id and name, new key, the old invite is used up |
 | `join` | passkey (the new one) | `member, passkey, invite_sig, session?` | checks the invite signature; the passkey must not belong to another member |
 | `delegate` | passkey | `key, label, expires` | a new connector link; the key must be new to this group; label 1..80 characters; expiry after `ts`, at most 400 days ahead |
@@ -254,7 +256,8 @@ member's passkey or one of their live connector links.
 | `cash` | any key | `member, currency, amount, cost_currency, cost, source, date`, optional `note, replaces, said_by` | a cash source (an ATM withdrawal with its fee); no effect on balances; a correction keeps its currency |
 | `confirm` | passkey | `{}` | "my passkey agrees with everything up to here": sets the member's `confirmed_seq` to `seq - 1` |
 | `box` | passkey | `key, label` | a device's X25519 key, reserved for a store that keeps records encrypted (the server does not use it); at most 16 live per member |
-| `unbox` | any key | `key` | drops a device box; by its owner or the admin |
+| `unbox` | any key | `key` | drops a device box; by its owner or the admin (in a tab: by its owner only) |
+| `close` | passkey | `{}` | only in a tab, by either person (or by `m1` before `m2` joined): nothing is accepted after it, every link stops there, the record stays readable |
 
 Common rules for every event after genesis: the actor exists, has joined and was not removed; `seq`, `prev` and `ts`
 fit the head; the event is at most 16,384 canonical characters and nested at most 16 deep.
@@ -367,17 +370,42 @@ the server says so in its answer.
 When an entry is converted, `entryNetFx` apportions the converted total over the paid side and over the owed side, each
 in proportion to the original amounts, so the converted net still sums to zero. The server's tools add two more steps
 (`viewIn` in `src/core/convert.ts`, which the dashboard runs too) for an entry still left out: first one hop, the
-entry's recorded rate into another currency and then a view rate from there; only then today's market rate straight
-from the entry's currency. The answer says which rates it used.
+entry's recorded rate into another currency and then a view rate from there; only then the market rate of the entry's
+own day straight from the entry's currency. The answer says which rates it used.
 
-**The market-rate view.** The server can fetch a public rate table (`open.er-api.com`, at most once every 6 hours;
-`MARKET_RATES=off` turns it off) and serve it at `/api/rates`. The dashboard uses it to show one total in the group's
-main currency (below), for entries that have no rate of their own. Each such line is
-labelled with its source, the table's day and ", view only". **An entry's own rate always wins**: an ARS entry with
+**The market-rate view: each entry at its own day's rate.** The server fetches public rate tables, one per calendar
+day (the dated `fawazahmed0 currency-api` files on jsdelivr, a mirror behind it; each request carries only a day;
+`MARKET_RATES=off` turns all of it off) and serves them at `/api/rates?day=YYYY-MM-DD`. A past day's table never
+changes, so the server keeps it for good in its database (`rate_days`) and the phone keeps it too. An entry with no
+rate of its own is shown at the table of ITS day: a dinner on 7 Dec at 7 Dec's CLP rate, a taxi today at today's,
+never all at today's. In `chit_balances` such entries are one line: "CLP→USD at each entry's own day's market rate
+(4 entries, 7–10 Dec), view only". A day whose table is not known yet (no file, the source down, more than 20 new
+days in one call, the phone offline) leaves its entries out of the total, listed with "no market rate known for <day>
+yet", never at another day's rate; the next call fills in more. **An entry's own rate always wins**: an ARS entry with
 its own ARS→EUR rate goes to CZK through EUR (its rate, then EUR→CZK), never at the market's ARS→CZK. A rate the
-person gives for one answer beats both. A market rate is never written into the record. A table value that is zero,
-negative or not a finite number gives no rate. The dashboard keeps the last table for its first paint and offline, up
-to 3 days past the table's day, and swaps in the server's the moment it answers.
+person gives for one answer beats both. A view writes nothing. A table value that is zero, negative or not a finite
+number gives no rate.
+
+**The automatic rate** (`AUTO_RATE`, on unless set to `off`). The server never invents a rate; with nothing better, it
+records the public market rate of the entry's day, labelled automatic, replaceable by a real one. A new expense or
+payment in another currency than the group's main currency, sent with no rate at all, gets one ordinary `fx` item into
+the main currency: `{to: "USD", rate: "0.000972999270251", source: "market rate (fawazahmed0 currency-api), 2026-12-10,
+automatic"}`, from the table of the entry's own date (backdated entries too). The answer says so: "33,000 CLP =
+32.11 USD at today's market rate (automatic; say what the bank charged to replace it)", and the dashboard's card shows
+"market rate, 10 Dec, automatic". What the bank charged, cash or a rate the person gives always win; a later fix with
+one of those replaces it, a fix that says nothing about rates keeps it exactly (never re-priced), a fix to another
+currency gets that currency's rate of the same day. No main currency yet, no table for that day (said), a currency
+the table lacks, imported history (`chit_import`, and corrections of it): nothing is added. A write never waits on
+the rate source: with no answer within 2.5 s the entry is saved with no rate, and the answer says so. The rate is
+exact to 12 significant digits (both table values divided as decimals, no float noise). Only the server writes the
+"…, automatic" label: a rate someone sends with a source that reads like it is refused ("that source text is reserved
+for the server's automatic rate"). A day's table is believed only within bounds (USD = 1, 100+ currencies, values
+within [1e-9, 1e9]) and when no fiat currency moved more than 3x against a kept day a week around it; otherwise that
+day has no market rate. The dashboard's add form and "Mark paid" do the
+same before the passkey signs, showing "≈ 32.11 USD at today's market rate" first. Entries saved earlier with no rate
+are not changed; a person who wants them pinned says so, and `chit_amend` with `pin_rate: true` per entry records each
+one's own day's rate as a normal correction (the preview lists each rate and day; one yes; imported history is
+refused).
 
 ## 6. Trust: who can do what
 
@@ -389,10 +417,15 @@ to 3 days past the table's day, and swaps in the server's the moment it answers.
 | **a removed member** | read, if they kept the dashboard link (the view key does not rotate on the server yet) | write: their links are revoked by the removal itself |
 | **a co-member** | void or correct any entry, as themselves, in the open | sign as someone else; rewrite history; invite (admin only) |
 
-**Confirmed vs via link.** The server could misuse a connector link, so the dashboard separates the two kinds of
-signature. An entry is "confirmed" when its author's passkey has confirmed up to it (`seq <= confirmed_seq` of the
-member who logged it). Otherwise it shows "via link". "Confirm everything so far" on the dashboard signs a `confirm`
-event with the passkey. A forged entry made with a link can never become confirmed unless its supposed author confirms it.
+**Sealed vs logged by assistant.** The server could misuse a connector link, so the dashboard separates the two
+kinds of signature. An entry is "sealed by Ana" when Ana's passkey signed it or has confirmed up to it since
+(`seq <= confirmed_seq` of the member who logged it: the record's `confirm` event). Otherwise its opened card says
+"logged by assistant". "Seal with your passkey", an optional extra folded away under Group > My links, signs a
+`confirm` event with the passkey (and ticks History off on that phone). A forged entry made with a link can never
+become sealed unless its supposed author seals it. Nothing asks anyone to seal or confirm: what a person has read is
+theirs. Each phone keeps its own ticks in History (`web/ticks.ts`), never sent anywhere and never part of the record;
+a row someone else voids or replaces after it was ticked off comes back not ticked. Undo takes back only its own tap,
+so a tick made in another tab of the same browser in between stays.
 
 **What the phone checks.** The dashboard (`web/groupdata.ts`) folds every event in the browser with `applyEvent`,
 checks the view key against `view_hash`, and compares the new record with the copy it stored last time. If the server
@@ -506,8 +539,8 @@ comes back as a preview ("group assumed").
 **The main currency, as the assistant sees it.** `chit_group` has one line for it: "Main currency: CLP (set by Ana,
 10 Dec, note #12)", "Main currency: USD (chosen by Ana when the group was created)", or, while nobody chose one, "Main currency: not set (totals use USD, the currency your imported
 history is in; say which currency you want to make it a choice)" (or "the currency most entries are in").
-`chit_balances` with no currency asked for answers in it: everything converted at each entry's own rate, today's
-market rate only where an entry has none, as a view. It also converts when only one currency is still open but the
+`chit_balances` with no currency asked for answers in it: everything converted at each entry's own rate, the market
+rate of the entry's own day only where an entry has none, as a view. It also converts when only one currency is still open but the
 main currency is another (the group chose another, or the imported history is in another and settled). If nothing at all converts into the main currency, it lists each currency as paid instead of an empty
 total. It says "That is everything, in one currency" only when every entry converted; any entry left out is listed by
 number, also one whose currency nets to zero (it moves no balance, but it is not in the total), and each currency as
@@ -525,6 +558,10 @@ rollback. With `LINK_REUSE` off, no link is added to a second group; links alrea
 With `MAIN_CURRENCY_WRITES` off, `chit_note` has no `main_currency`, the passkey route refuses a note that carries it,
 `POST /api/groups` refuses a genesis that carries it, and the dashboard and the create page hide their fields; a main currency a note already set is still read and followed everywhere.
 `GET /api/config` tells the dashboard which is on.
+
+**Tabs** (`TAB_WRITES`, `MEMBER_TABS`, both off unless set to `on`): a record for exactly two people, closed for good
+with a passkey-only `close`. With both off a stored tab still reads and takes entries; only starting one and closing
+one are refused. Details, caps and the link rules: `docs/DESIGN.md`, "Tabs".
 
 ## 8. Storage and limits
 
@@ -553,7 +590,7 @@ HTTP routes:
 | `POST/GET /api/create-codes` | `x-create-key` | make or list single-use codes for friends to start a group |
 | `GET /api/g/<group>/events?after=N` | `x-view-key` | `{events, head, more}`, 500 a page |
 | `POST /api/g/<group>/events` | `x-view-key` | one passkey-signed event (`link_proof` for link reuse); connector-signed events must go through the connector |
-| `GET /api/rates`, `GET /api/config` | none | market table (or 404); the three switches |
+| `GET /api/rates`, `GET /api/rates?day=YYYY-MM-DD`, `GET /api/config` | none | the latest market table, or that day's (or 404); the three switches, `auto_rate` and `market` |
 | `POST /api/link-info` | Bearer seed | `{label, expires}` of a link, only with `LINK_REUSE` |
 | `/mcp/<seed>` or `/mcp` + Bearer | the seed | the connector |
 
@@ -624,7 +661,7 @@ where needed). `test/helpers.ts` builds groups with software passkeys that produ
 `scripts/e2e.ts` (`npm run e2e`) drives the real server and headless Chrome over the DevTools protocol, with a
 virtual authenticator per person (`WebAuthn.addVirtualAuthenticator`) and the MCP SDK client on the connector links
 the pages hand out. It walks through creating a group, inviting, joining, writing through the connector,
-confirming, making and revoking a link, going offline, adding and marking paid by hand, a create code, a second group
+ticking History off (private, nothing sent), sealing, making and revoking a link, going offline, adding and marking paid by hand, a create code, a second group
 with link reuse, `said_by`, choosing the main currency on the Group tab, and finally a tamper: it changes one amount
 in the stored JSON, restarts, and checks that phones show a red banner and the server refuses writes.
 
@@ -640,7 +677,7 @@ in the stored JSON, restarts, and checks that phones show a red banner and the s
 | actor | the member an event is from (`m1`, `m2`, ...) |
 | canonical | the one JSON encoding of a value that gets signed and hashed |
 | check code | short form of a hash for people: record (`#6 · TYV6-NRWC`) or group (`G·K0HI-P2GN`) |
-| confirm | a passkey event that marks everything before it as seen by that member |
+| confirm | a passkey event that marks everything before it as stood behind by that member; the dashboard calls it sealing |
 | connector link | `/mcp/<seed>`: the assistant's signing credential for one member |
 | delegate | the passkey event that adds a connector link |
 | entry | an expense or a payment |
@@ -656,5 +693,6 @@ in the stored JSON, restarts, and checks that phones show a red banner and the s
 | pkh | `b64url(sha256(spki))` of a passkey |
 | said_by | who said an entry, when two people share one assistant account |
 | session | a connector link's public key, label and expiry, as the record knows it |
+| ticked off | a History row the person marked as seen on their own phone; private, not in the record |
 | view key | the secret after `#` in the dashboard link; read access |
 | void | an event that cancels an entry or cash source, with a reason |

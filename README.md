@@ -42,7 +42,15 @@ Four rules shape everything:
 
 Messy trips are the point: cash from an ATM priced at what it really cost (fees included), a card charge taken at
 the bank's own rate, two people who share their money counted as one, someone who joined late added to the right
-nights. Amounts are exact to the cent, in every currency, and **the server never invents an exchange rate**.
+nights. Amounts are exact to the cent, in every currency. An exchange rate is what the bank charged, what the cash cost,
+or that day's public market rate, marked automatic. **It is never made up.**
+
+Also in the box:
+
+- **With one friend, no group.** A private tab for two: who paid, split evenly or one owes it all.
+- **Notifications, if you want them.** One short message when someone else adds or changes something, straight from your
+  server to your phone. Off until you tap "Notify me".
+- **Tick off what you've seen.** A private mark in History; nobody else sees it, nothing needs confirming.
 
 ## How it works, in 60 seconds
 
@@ -119,7 +127,7 @@ Things to say:
 | "add Dana to all the stays except the first night" | one preview of every corrected entry, one yes |
 | "that dinner was 150k, not 140k" | a new entry replaces the old one; nothing is deleted |
 | "who owes what?" · "simplify debts" | balances in the group's main currency (each currency on request) and the fewest payments that settle everyone |
-| "show everything in EUR" | a converted view: each entry at its own rate, today's market rate only where it has none |
+| "show everything in EUR" | a converted view: each entry at its own rate, the market rate of its own day where it has none |
 
 ## Self-host
 
@@ -144,7 +152,7 @@ Young: started in December 2026 and used daily by a small group of friends. **No
 spelled out in [docs/DESIGN.md](docs/DESIGN.md):
 
 - Whoever runs the server sees connector links as they pass, so it could add entries as a member until that link
-  expires or is revoked. Such entries show as "via link", never as "confirmed by passkey".
+  expires or is revoked. Only a passkey can seal the record, so such entries never show as sealed by you.
 - The dashboard's code (`app.js`) comes from the server. To check without trusting it, use `scripts/verify.ts`.
 - A removed member who kept the dashboard link can still read the group: read keys do not rotate yet.
 - One server process and one SQLite file per deployment; no clustering.

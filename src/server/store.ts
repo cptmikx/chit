@@ -1,9 +1,14 @@
 /**
  * The ledger store: SQLite (node:sqlite) + the folded State per group, cached in memory.
  *
- * - `events` is append-only. This file holds the only SQL in the server. None of it updates or deletes a group, an
+ * - `events` is append-only. This file holds the only SQL in the server that touches a record (push.ts has SQL only
+ *   for its own file, beside this one). None of it updates or deletes a group, an
  *   event or a session. The one UPDATE marks a create code used (`create_codes`: one-time permissions to start a
  *   group, kept apart from every record; a code is stored only as its SHA-256).
+ * - `rate_days` keeps public market-rate tables of past days (src/server/rates.ts), one row per day, written once:
+ *   public numbers, nothing about any group. Made only when the first day is looked up (a server with market rates
+ *   off never adds it); an older server ignores it. A day is kept only once corroborated (`checked` says by what).
+ *   The one DELETE drops a wrong day (scripts/rates-drop-day.ts, or the market when a later table proves it wrong).
  * - Every append runs inside a per-group async mutex: load the cached state, build the event against its head,
  *   `applyEvent` (verifies shape, chain, signature, rules), and only then INSERT, in one transaction.
  * - `session_groups` is an index (session public key -> the groups it was granted in), derived from events. It is
@@ -15,7 +20,11 @@
  *   latest expiry it has there. Every stored event passed that check, so the rebuild takes every (key, group).
  * - `sessions` (key -> its first group) is the older index, kept and still filled the same way (first group wins), so
  *   an older server can open this database.
+ * - Phone notifications (src/server/push.ts) keep their own file beside this one, made only when the server has a
+ *   VAPID key: nothing of them is in here. An append tells `onAppend` listeners after it is stored; a listener only
+ *   notes it in memory (no SQLite, no await) and nothing it does can fail or slow the append.
  */
+import { createHash } from "node:crypto";
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -23,7 +32,7 @@ import { activeSession, applyEvent } from "../core/chain.ts";
 import { canonical, unb64 } from "../core/codec.ts";
 import { ed25519Verify, linkReuseMessage } from "../core/crypto.ts";
 import { ChainError } from "../core/errors.ts";
-import type { B64, IsoTime, SignedEvent, State } from "../core/types.ts";
+import type { B64, IsoTime, MemberId, SignedEvent, State } from "../core/types.ts";
 
 export interface Head {
   seq: number;
@@ -75,6 +84,52 @@ export interface CreateCodeRow {
   used_group: string | null;
 }
 
+/** What an append listener hears: the group, the events just stored (in order), the state before and after. */
+export type AppendListener = (appended: { group: string; events: SignedEvent[]; previous: State; state: State }) => void;
+
+/** A tab start was refused before anything was written: the starter is not in a group here, or not in the closed tab
+ * it starts fresh from (`not_eligible`), a cap is reached (`limit`), or that closed tab was started fresh already
+ * (`used`: one fresh tab per closed one). */
+export class TabStartError extends Error {
+  kind: "not_eligible" | "limit" | "used";
+  constructor(kind: "not_eligible" | "limit" | "used", message: string) {
+    super(message);
+    this.name = "TabStartError";
+    this.kind = kind;
+  }
+}
+
+/** The caps on tabs people start themselves (MEMBER_TABS), over a rolling window of `windowMs`. */
+export interface TabCaps {
+  /** per person (pkh) within the window */
+  perPerson: number;
+  /** per person, ever */
+  total: number;
+  /** on the whole server within the window */
+  server: number;
+  windowMs: number;
+}
+
+/** The pkh a genesis or join brings into its group (b64url sha256 of the passkey's SPKI), worked out synchronously
+ * (the index is filled inside a transaction). Only an index: eligibility is decided by folding the record. */
+export function memberPkhOf(e: SignedEvent): B64 | null {
+  if (e.type !== "genesis" && e.type !== "join") return null;
+  const spki = (e.body as { passkey?: { spki?: unknown } }).passkey?.spki;
+  if (typeof spki !== "string") return null;
+  try {
+    return createHash("sha256").update(unb64(spki)).digest("base64url");
+  } catch {
+    return null;
+  }
+}
+
+/** The closed tab a genesis starts fresh from (`tab.from`), if any. */
+function tabFromOf(e: SignedEvent): { group: string; head: B64 } | null {
+  if (e.type !== "genesis") return null;
+  const f = (e.body as { tab?: { from?: { group?: unknown; head?: unknown } } }).tab?.from;
+  return f && typeof f.group === "string" && typeof f.head === "string" ? { group: f.group, head: f.head } : null;
+}
+
 /** Session keys an event brings into its group. */
 export function sessionKeysOf(e: SignedEvent): B64[] {
   if (e.type === "delegate") return [e.body.key];
@@ -113,13 +168,33 @@ export class Store {
   private readonly lastGood = new Map<string, State>();
   private readonly loading = new Map<string, Promise<State>>();
   private readonly mutex = new KeyedMutex();
+  private readonly appended: AppendListener[] = [];
+  /** MEMBER_TABS: the passkey index (member_pkhs) and the tab starts (tab_starts) are kept */
+  private readonly tabTables: boolean;
 
-  private constructor(db: DatabaseSync) {
+  private constructor(db: DatabaseSync, tabTables: boolean) {
     this.db = db;
+    this.tabTables = tabTables;
   }
 
-  /** Opens (or creates) the database file; ":memory:" works too. */
-  static open(path: string): Store {
+  /** Told after every stored append (one event or many), with the state before and after. */
+  onAppend(listener: AppendListener): void {
+    this.appended.push(listener);
+  }
+
+  private tell(group: string, events: SignedEvent[], previous: State, state: State): void {
+    for (const listener of this.appended) {
+      try {
+        listener({ group, events, previous, state });
+      } catch {
+        // a listener (notifications) never fails a write that is already stored
+      }
+    }
+  }
+
+  /** Opens (or creates) the database file; ":memory:" works too. `memberTabs`: keep the two tables tabs people start
+   * themselves need (made then, and only then; the passkey index is rebuilt from the events at every open). */
+  static open(path: string, opts: { memberTabs?: boolean } = {}): Store {
     if (path !== ":memory:") mkdirSync(dirname(path), { recursive: true });
     const db = new DatabaseSync(path, { timeout: 5_000 });
     db.exec("PRAGMA journal_mode = WAL");
@@ -155,7 +230,19 @@ export class Store {
         used_group TEXT
       );
     `);
-    const store = new Store(db);
+    // MEMBER_TABS: who is in which record by passkey (an index, rebuilt from the events like session_groups: it only
+    // names candidates) and the tabs people started themselves (the caps count these rows, so they survive restarts).
+    // Made only with the switch on, so a server without it keeps exactly its tables; an older server ignores both.
+    const tabTables = opts.memberTabs === true;
+    if (tabTables) {
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS member_pkhs (pkh TEXT NOT NULL, group_id TEXT NOT NULL, PRIMARY KEY (pkh, group_id));
+        CREATE TABLE IF NOT EXISTS tab_starts (pkh TEXT NOT NULL, group_id TEXT NOT NULL, created_at INTEGER NOT NULL, source_group TEXT NOT NULL, source_seq INTEGER NOT NULL);
+        CREATE INDEX IF NOT EXISTS tab_starts_at ON tab_starts (created_at);
+        CREATE TABLE IF NOT EXISTS tab_successors (source_group TEXT PRIMARY KEY, group_id TEXT NOT NULL, pkh TEXT NOT NULL);
+      `);
+    }
+    const store = new Store(db, tabTables);
     store.rebuildSessionIndex();
     return store;
   }
@@ -174,6 +261,11 @@ export class Store {
 
   /** Puts the session keys an event brings into both indexes (inside the caller's transaction). */
   private indexSessions(group: string, event: SignedEvent): void {
+    const pkh = this.tabTables ? memberPkhOf(event) : null;
+    if (pkh) this.db.prepare("INSERT OR IGNORE INTO member_pkhs (pkh, group_id) VALUES (?, ?)").run(pkh, group);
+    // a fresh start: which tab continues which closed one (also rebuilt from the events at every boot)
+    const from = pkh ? tabFromOf(event) : null;
+    if (from) this.db.prepare("INSERT OR IGNORE INTO tab_successors (source_group, group_id, pkh) VALUES (?, ?, ?)").run(from.group, group, pkh);
     const keys = sessionKeysOf(event);
     if (!keys.length) return;
     const first = this.db.prepare("INSERT OR IGNORE INTO sessions (key, group_id) VALUES (?, ?)");
@@ -193,6 +285,37 @@ export class Store {
       if (this.db.isTransaction) this.db.exec("ROLLBACK");
       throw error;
     }
+  }
+
+  private rateDays = false;
+
+  /** `rate_days`, made the first time a day is looked up. */
+  private ensureRateDays(): void {
+    if (this.rateDays) return;
+    // checked: what corroborated the table before it was kept (a kept neighbouring day, or the independent latest table)
+    this.db.exec(
+      "CREATE TABLE IF NOT EXISTS rate_days (day TEXT PRIMARY KEY, source TEXT NOT NULL, json TEXT NOT NULL, fetched_at INTEGER NOT NULL, checked TEXT NOT NULL)",
+    );
+    this.rateDays = true;
+  }
+
+  /** A past day's market-rate table, as kept (rates.ts DayStore). */
+  getRateDay(day: string): { source: string; json: string; checked: string } | undefined {
+    this.ensureRateDays();
+    const row = this.db.prepare("SELECT source, json, checked FROM rate_days WHERE day = ?").get(day) as { source: string; json: string; checked: string } | undefined;
+    return row ? { source: row.source, json: row.json, checked: row.checked } : undefined;
+  }
+
+  /** Drops a kept day's market-rate table (scripts/rates-drop-day.ts: a wrong day is fetched again). Rows removed. */
+  dropRateDay(day: string): number {
+    this.ensureRateDays();
+    return Number(this.db.prepare("DELETE FROM rate_days WHERE day = ?").run(day).changes);
+  }
+
+  /** Keeps a past day's market-rate table for good (the first one kept for a day stays), with what corroborated it. */
+  keepRateDay(day: string, source: string, json: string, fetchedAt: number, checked: string): void {
+    this.ensureRateDays();
+    this.db.prepare("INSERT OR IGNORE INTO rate_days (day, source, json, fetched_at, checked) VALUES (?, ?, ?, ?, ?)").run(day, source, json, fetchedAt, checked);
   }
 
   groupExists(group: string): boolean {
@@ -289,10 +412,15 @@ export class Store {
    * it does there (so adding it around can never stretch its life). Without `linkProof` (or with LINK_REUSE off, when
    * the caller never passes one) it is refused exactly as before.
    */
-  private async checkSessionKeys(group: string, event: SignedEvent, linkProof?: B64): Promise<void> {
+  private async checkSessionKeys(group: string, event: SignedEvent, linkProof?: B64, coverage?: State): Promise<void> {
     for (const key of sessionKeysOf(event)) {
       const elsewhere = this.groupsOfSession(key).filter((g) => g !== group);
       if (!elsewhere.length) continue;
+      // "Let Claude log here too" (TAB_WRITES): a tab may take the link its person already uses, by their passkey alone
+      if (event.type === "delegate" && linkProof === undefined && coverage?.tab) {
+        await this.coveredByPasskey(group, event, coverage);
+        continue;
+      }
       if (event.type !== "delegate" || linkProof === undefined) {
         throw new ChainError("duplicate", "That session key is already used in another group. Make a new one.");
       }
@@ -310,6 +438,109 @@ export class Store {
         throw new ChainError("bad_time", `The link works until ${reach.expires.slice(0, 10)} in your other groups; here it can run until then at most.`);
       }
     }
+  }
+
+  /**
+   * A tab's delegate that carries a connector key another record already holds, with no link proof: allowed only when
+   * the passkey that signs it is the one that granted that link (the same pkh as the key's member) in a record where
+   * that member is joined, not removed, and the key is live (not revoked, not expired, not a closed tab); and only up to
+   * the latest expiry it has there. So only the person whose passkey granted the link can bring it here, by a separate
+   * passkey signature they chose to make; nobody else, and no link alone. `state`: the tab before the delegate.
+   */
+  private async coveredByPasskey(group: string, event: SignedEvent, state: State): Promise<void> {
+    const body = event.body as { key: B64; expires: IsoTime };
+    const pkh = state.members.find((m) => m.id === event.actor)?.pkh ?? null;
+    let until: IsoTime | null = null;
+    for (const other of this.groupsOfSession(body.key)) {
+      if (other === group) continue;
+      let st: State;
+      try {
+        st = await this.state(other);
+      } catch {
+        continue;
+      }
+      const s = activeSession(st, body.key, event.ts);
+      if (!s || pkh === null) continue;
+      const owner = st.members.find((m) => m.id === s.member);
+      if (!owner || owner.pkh !== pkh) continue;
+      if (until === null || s.expires > until) until = s.expires;
+    }
+    if (until === null) {
+      throw new ChainError("not_authorised", "That Claude link isn't one your passkey made, or it no longer works anywhere (revoked or expired). Make a new one here.");
+    }
+    if (body.expires > until) throw new ChainError("bad_time", `That Claude link works until ${until.slice(0, 10)}; here it can run until then at most.`);
+  }
+
+  // ---------------------------------------------------------------- tabs people start (MEMBER_TABS)
+
+  /**
+   * Where a person (a passkey's pkh) may start a tab from: a record that is not a tab, where that exact passkey's member
+   * has joined and is not removed, decided by folding that record now. The index only names candidates. null: none.
+   * (A closed tab is a source only when named in the genesis, `tab.from`: see freshSource.)
+   */
+  async tabSource(pkh: B64): Promise<{ group: string; member: MemberId; seq: number } | null> {
+    if (!this.tabTables) return null;
+    const rows = this.db.prepare("SELECT group_id FROM member_pkhs WHERE pkh = ? ORDER BY rowid").all(pkh) as Array<{ group_id: string }>;
+    for (const { group_id: group } of rows) {
+      let st: State;
+      try {
+        st = await this.state(group);
+      } catch {
+        continue; // unknown, or a record that does not verify: never a source
+      }
+      const m = eligible(st, pkh);
+      if (m) return { group, member: m, seq: st.head.seq };
+    }
+    return null;
+  }
+
+  /**
+   * The closed tab a fresh one starts from (its genesis `tab.from`), checked against the record folded now: a tab,
+   * closed, its head is the signed one, and the starter's passkey is one of its two joined people. Then: not started
+   * fresh already. Throws TabStartError; run again inside the creation transaction (freshCheck).
+   */
+  private async freshSource(from: { group: string; head: B64 }, pkh: B64): Promise<void> {
+    let st: State | null = null;
+    try {
+      st = await this.state(from.group);
+    } catch {
+      // unknown, or a record that does not verify: never a source (said below, like any other)
+    }
+    this.freshCheck(st, from, pkh);
+  }
+
+  private freshCheck(st: State | null | undefined, from: { group: string; head: B64 }, pkh: B64): void {
+    const in_ = st?.tab ? st.members.find((m) => m.pkh === pkh && m.joined_seq !== null && m.removed_seq === null) : undefined;
+    if (!st || !st.tab || !in_) {
+      throw new TabStartError("not_eligible", "Only one of the two people in that tab, with the passkey they used in it, can start it fresh.");
+    }
+    if (!st.closed) throw new TabStartError("not_eligible", "That tab isn't closed: only a closed tab can be started fresh.");
+    if (st.head.hash !== from.head) throw new TabStartError("not_eligible", "That closed tab doesn't match what this page signed. Open it again and start fresh from there.");
+    const used = this.db.prepare("SELECT pkh FROM tab_successors WHERE source_group = ?").get(from.group) as { pkh: string } | undefined;
+    if (used) {
+      const by = st.members.find((m) => m.pkh === used.pkh);
+      throw new TabStartError(
+        "used",
+        used.pkh === pkh ? "You already started a fresh one from this tab." : `${by?.name ?? "The other person"} already started a fresh one from this tab. Ask ${by?.name ?? "them"} for the link.`,
+      );
+    }
+  }
+
+  /** Who started a closed tab fresh (their member id in it), or null: never which tab, nor its link. */
+  async continuedBy(group: string): Promise<MemberId | null> {
+    if (!this.tabTables) return null;
+    const row = this.db.prepare("SELECT pkh FROM tab_successors WHERE source_group = ?").get(group) as { pkh: string } | undefined;
+    if (!row) return null;
+    const st = await this.state(group);
+    return st.members.find((m) => m.pkh === row.pkh)?.id ?? null;
+  }
+
+  /** Tabs started by this person: within `sinceMs` (ms since the epoch, exclusive) and ever. */
+  tabStarts(pkh: B64, sinceMs: number): { recent: number; total: number } {
+    if (!this.tabTables) return { recent: 0, total: 0 };
+    const recent = this.db.prepare("SELECT COUNT(*) AS n FROM tab_starts WHERE pkh = ? AND created_at > ?").get(pkh, sinceMs) as { n: number | bigint };
+    const total = this.db.prepare("SELECT COUNT(*) AS n FROM tab_starts WHERE pkh = ?").get(pkh) as { n: number | bigint };
+    return { recent: Number(recent.n), total: Number(total.n) };
   }
 
   private insertEvent(group: string, event: SignedEvent, hash: B64): void {
@@ -359,13 +590,59 @@ export class Store {
    * in the same transaction: the group and the used mark land together or not at all, so a failed creation never
    * burns a code, and of two creations racing on one code exactly one gets it (the other: CreateCodeError).
    */
-  async createGroup(genesis: SignedEvent, viewKey: string, createdAt: IsoTime, code?: { hash: string; at: number }): Promise<State> {
+  async createGroup(
+    genesis: SignedEvent,
+    viewKey: string,
+    createdAt: IsoTime,
+    code?: { hash: string; at: number },
+    tab?: { at: number; caps: TabCaps },
+  ): Promise<State> {
     const group = genesis.group;
     return this.mutex.run(group, async () => {
       if (this.groupExists(group)) throw new ChainError("duplicate", "A group with that id already exists.");
       const state = await applyEvent(null, genesis);
       await this.checkSessionKeys(group, genesis);
+      // a tab a person starts themselves (MEMBER_TABS): their passkey (the genesis signature proved it) must be a joined
+      // member of a record here that is not a tab; found by folding, checked again inside the transaction below
+      const pkh = state.members[0]!.pkh!;
+      // a fresh start names its closed tab (signed): that tab, and only it, is the source, whatever else the starter is
+      // in; one fresh tab per closed one, however it is created
+      const from = state.tab_from ?? null;
+      if (from && !this.tabTables) throw new TabStartError("not_eligible", "Starting a tab fresh isn't switched on on this server.");
+      if (from) await this.freshSource(from, pkh);
+      const source = tab && !from ? await this.tabSource(pkh) : null;
+      if (tab && (!state.tab || (!from && !source))) throw new TabStartError("not_eligible", "Only someone who is in a group on this server can start a tab.");
       this.transaction(() => {
+        let sourceGroup = from?.group ?? source?.group ?? "";
+        let sourceSeq = 0;
+        if (from) {
+          // again inside the transaction: of two starts from one closed tab, exactly one gets past this
+          const now = this.cache.get(from.group);
+          this.freshCheck(now, from, pkh);
+          this.db.prepare("INSERT INTO tab_successors (source_group, group_id, pkh) VALUES (?, ?, ?)").run(from.group, group, pkh);
+          sourceSeq = now!.head.seq;
+        } else if (tab && source) {
+          // in the same transaction as the creation, so neither a removal since the fold nor a request racing this one
+          // gets past it: the cached state is what every committed append left (single process), and the counts see
+          // every row committed before. Rolling window: a start at time t counts until t + windowMs (exclusive).
+          const now = this.cache.get(source.group);
+          if (!now || !eligible(now, pkh)) {
+            throw new TabStartError("not_eligible", "Only someone who is in a group on this server can start a tab.");
+          }
+          sourceGroup = source.group;
+          sourceSeq = now.head.seq;
+        }
+        if (tab) {
+          const since = tab.at - tab.caps.windowMs;
+          const mine = this.tabStarts(pkh, since);
+          const all = Number((this.db.prepare("SELECT COUNT(*) AS n FROM tab_starts WHERE created_at > ?").get(since) as { n: number | bigint }).n);
+          if (mine.total >= tab.caps.total) throw new TabStartError("limit", `You have started ${tab.caps.total} tabs on this server, the most one person can.`);
+          if (mine.recent >= tab.caps.perPerson) throw new TabStartError("limit", `You started ${tab.caps.perPerson} tabs in the last 24 hours. Try again tomorrow.`);
+          if (all >= tab.caps.server) throw new TabStartError("limit", "Too many tabs were started on this server in the last 24 hours. Try again later.");
+          this.db
+            .prepare("INSERT INTO tab_starts (pkh, group_id, created_at, source_group, source_seq) VALUES (?, ?, ?, ?, ?)")
+            .run(pkh, group, tab.at, sourceGroup, sourceSeq);
+        }
         if (code) {
           const used = this.db
             .prepare("UPDATE create_codes SET used_at = ?, used_group = ? WHERE code_hash = ? AND used_at IS NULL")
@@ -388,16 +665,17 @@ export class Store {
   async append(
     group: string,
     build: (state: State) => Promise<SignedEvent>,
-    opts: { linkProof?: B64 } = {},
+    opts: { linkProof?: B64; tabCoverage?: boolean } = {},
   ): Promise<{ event: SignedEvent; state: State; previous: State }> {
     return this.mutex.run(group, async () => {
       const previous = await this.state(group);
       const event = await build(previous);
       if (event.group !== group) throw new ChainError("bad_shape", "The event is for another group.");
       const state = await applyEvent(previous, event);
-      await this.checkSessionKeys(group, event, opts.linkProof);
+      await this.checkSessionKeys(group, event, opts.linkProof, opts.tabCoverage ? previous : undefined);
       this.transaction(() => this.insertEvent(group, event, state.head.hash));
       this.cache.set(group, state);
+      this.tell(group, [event], previous, state);
       return { event, state, previous };
     });
   }
@@ -441,6 +719,7 @@ export class Store {
           for (const { event, hash } of done) this.insertEvent(group, event, hash);
         });
         this.cache.set(group, working);
+        this.tell(group, done.map((d) => d.event), previous, working);
       }
       return { events: done.map((d) => d.event), state: working, previous };
     });
@@ -500,4 +779,12 @@ export class Store {
     const head: Head = { seq: Number(last.seq), hash: last.hash, ts: (JSON.parse(last.json) as SignedEvent).ts };
     return { events: page.map((row) => JSON.parse(row.json) as SignedEvent), head, more };
   }
+}
+
+/** The member of `st` with this pkh, when they joined and were not removed, and `st` is not a tab. A tab is never a
+ * source for an ordinary start (a closed one is, named in the genesis: freshCheck). */
+function eligible(st: State, pkh: B64): MemberId | null {
+  if (st.tab) return null;
+  const m = st.members.find((x) => x.pkh === pkh);
+  return m && m.joined_seq !== null && m.removed_seq === null ? m.id : null;
 }

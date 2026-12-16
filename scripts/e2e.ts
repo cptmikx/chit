@@ -5,7 +5,8 @@
 //
 // People: Ana (creates the group, invites on the dashboard with her passkey), Ben (joins), Cy (invited; her link is
 // re-issued, then she joins as the same member), Eli (invited, then cancelled), Dana (starts her own group with a
-// one-time create code). Screenshots go to docs/screens/.
+// one-time create code). Screenshots go to docs/screens/. Then a second server with market rates on and a faked rate
+// source (no network), and a third with tabs on (scripts/e2e-tabs.ts; E2E_ONLY=tabs runs only those).
 // Everything temporary (DB, Chrome profile) lives in one temp folder that is deleted at the end, pass or fail.
 import { execFileSync, spawn, type ChildProcess } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
@@ -19,6 +20,9 @@ import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/
 import { ledgerFingerprint } from "../src/core/chain.ts";
 import { b64, unb64 } from "../src/core/codec.ts";
 import { ed25519PublicKey } from "../src/core/crypto.ts";
+import { dayText } from "../src/core/show.ts";
+import { startServer as startInProcess, type Running } from "../src/server/main.ts";
+import { tabsFlow, type PhoneLike } from "./e2e-tabs.ts";
 
 const ROOT = fileURLToPath(new URL("..", import.meta.url));
 const CHROME = process.env.CHROME ?? "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
@@ -130,6 +134,8 @@ interface ServerEnv {
   origin: string;
   dbPath: string;
   createKey: string;
+  /** more environment for this server (the tab flow's switches) */
+  extra?: Record<string, string>;
 }
 
 const serverLog: string[] = [];
@@ -149,6 +155,7 @@ async function startServer(env: ServerEnv): Promise<ChildProcess> {
       SAID_BY_WRITES: "on",
       LINK_REUSE: "on",
       MAIN_CURRENCY_WRITES: "on",
+      ...env.extra,
     },
     stdio: ["ignore", "pipe", "pipe"],
   });
@@ -290,6 +297,18 @@ class Phone {
     });
     p.authenticatorId = authenticatorId;
     return p;
+  }
+
+  /** A second tab of this phone's browser (the same storage), in a window of its own so both pages stay visible.
+   * Close it with `close()`. */
+  async secondTab(): Promise<Phone & { close: () => Promise<void> }> {
+    const { targetId } = await this.cdp.send("Target.createTarget", { url: "about:blank", browserContextId: this.contextId, newWindow: true });
+    const { sessionId } = await this.cdp.send("Target.attachToTarget", { targetId, flatten: true });
+    const p = new Phone(`${this.name} (tab 2)`, this.cdp, sessionId, this.contextId);
+    await p.send("Page.enable");
+    await p.send("Runtime.enable");
+    await p.send("Emulation.setDeviceMetricsOverride", PHONE);
+    return Object.assign(p, { close: async () => void (await this.cdp.send("Target.closeTarget", { targetId })) });
   }
 
   /** The passkeys on this phone's virtual authenticator: how many, and how many signatures they made. */
@@ -493,7 +512,7 @@ async function sessionShort(link: string): Promise<string> {
 const PAGE_HELPERS = `
   const amt = (t) => { const s = (t || '').trim(); const neg = /^[\\u2212-]/.test(s); const n = Number(s.replace(/[^0-9]/g, '')); return neg ? -n : n; };
   const showTab = (el) => { const p = el && el.closest('[data-panel]'); if (p && !p.getClientRects().length) { const t = document.querySelector('.tabs [data-tab="' + p.dataset.panel + '"]'); if (t) t.click(); } return el; };
-  const secBy = (title) => showTab([...document.querySelectorAll('section.sec')].find((s) => { const h = s.querySelector(':scope > h2, :scope > h3'); return h && h.firstChild && h.firstChild.textContent.trim() === title; }));
+  const secBy = (title) => showTab([...document.querySelectorAll('section.sec')].find((s) => { const h = s.querySelector(':scope > h2, :scope > h3, :scope > .hist-head > h2'); return h && h.firstChild && h.firstChild.textContent.trim() === title; }));
   // one currency as the page shows it: the tile's currency, everyone's net from "Everyone's balances" (read even
   // while that fold is closed), the "Settle up" pills by their full names (data-name: the pill itself says "you")
   const card = (s, cur) => ({
@@ -600,9 +619,60 @@ function pageCodes(p: Phone): Promise<{ ledger: string; group: string; text: str
   );
 }
 
-/** The quiet mark at the foot of a history slip: "confirmed" or "via link" (textContent: CSS upper-cases it). */
+/** The quiet mark in the technical line of a history slip: "sealed by you" / "sealed by Ana" or "logged by assistant"
+ * (textContent: CSS upper-cases it). */
 function markOf(p: Phone, seq: number): Promise<string | null> {
   return p.eval(`document.getElementById('e${seq}')?.querySelector('.foot .mark')?.textContent.trim() ?? null`);
+}
+
+// ---------------------------------------------------------------- ticking off History (private to the phone)
+
+/** The top-level History rows in page order (a folded run of imported rows counts as one), ticked off or not. */
+const TICK_ROWS = `[...document.querySelectorAll('.history-sec .slips .trow')].filter((r) => !r.parentElement.closest('.trow')).map((r) => ({ seq: Number(r.dataset.seq), ticked: r.classList.contains('ticked') }))`;
+
+function tickRows(p: Phone): Promise<Array<{ seq: number; ticked: boolean }>> {
+  return p.eval(TICK_ROWS);
+}
+
+/** What the page says after a tick: the toast ("Ticked off 3"), whether it shows, and where the keyboard is. */
+function tickSaid(p: Phone): Promise<Json> {
+  return p.eval(`(() => { const t = document.querySelector('.tick-toast'); const a = document.activeElement; return { toast: t && !t.hidden ? t.querySelector('.tt-main').textContent.trim() : null, sub: t?.querySelector('.tt-sub')?.textContent.trim() ?? '', live: document.querySelector('.dash > p.sr[role="status"]')?.textContent ?? '', focus: a === document.body ? 'body' : (a?.closest('.trow')?.dataset.seq ?? (a?.classList.contains('tick-all') ? 'tick-all' : a?.classList.contains('tt-undo') ? 'undo' : a?.id || a?.className || '')) }; })()`);
+}
+
+/** The contrast of a ticked row's words and amount on what is behind them (WCAG ratio), the lowest found. */
+const TICKED_CONTRAST = `(() => {
+  const rgb = (c) => (c.match(/[\\d.]+/g) || []).map(Number);
+  const lum = (c) => { const [r, g, b] = rgb(c).map((v) => { v /= 255; return v <= 0.03928 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4; }); return 0.2126 * r + 0.7152 * g + 0.0722 * b; };
+  const bgOf = (el) => { for (let e = el; e; e = e.parentElement) { const c = getComputedStyle(e).backgroundColor; const v = rgb(c); if (v.length && (v.length < 4 || v[3] > 0.5)) return c; } return 'rgb(255, 255, 255)'; };
+  // the element's own opacity blends its colour into what is behind it
+  const seen = (el) => { const c = rgb(getComputedStyle(el).color), b = rgb(bgOf(el)), o = Number(getComputedStyle(el).opacity) * (c.length > 3 ? c[3] : 1); return 'rgb(' + [0, 1, 2].map((i) => c[i] * o + b[i] * (1 - o)).join(',') + ')'; };
+  const ratio = (el) => { const a = lum(seen(el)), b = lum(bgOf(el)); return (Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05); };
+  const els = [...document.querySelectorAll('.history-sec .trow.ticked > .entry:not(.voided) > details > summary :is(.desc, .amt, .meta, .cur)')];
+  return els.length ? { n: els.length, min: Math.round(Math.min(...els.map(ratio)) * 100) / 100 } : null;
+})()`;
+
+/** Every request the page makes from now until stop() (method and path). */
+async function recordRequests(p: Phone): Promise<{ list: Array<{ method: string; url: string }>; stop: () => void }> {
+  const list: Array<{ method: string; url: string }> = [];
+  let on = true;
+  p.cdp.on((msg) => {
+    if (on && msg.sessionId === p.sessionId && msg.method === "Network.requestWillBeSent") list.push({ method: msg.params.request.method, url: msg.params.request.url });
+  });
+  await p.send("Network.enable");
+  return { list, stop: () => (on = false) };
+}
+
+const TICK_SHOTS = process.env.E2E_TICK_SHOTS || "";
+/** The ticking screens at 390 px, light and dark (only with E2E_TICK_SHOTS=<folder>). */
+async function tickShot(p: Phone, name: string): Promise<void> {
+  if (!TICK_SHOTS) return;
+  mkdirSync(TICK_SHOTS, { recursive: true });
+  for (const scheme of ["light", "dark"]) {
+    await p.send("Emulation.setEmulatedMedia", { features: [{ name: "prefers-color-scheme", value: scheme }] });
+    await sleep(350);
+    await p.screenshot(join(TICK_SHOTS, `${name}-${scheme}.png`));
+  }
+  await p.send("Emulation.setEmulatedMedia", { features: [] });
 }
 
 function secText(p: Phone, title: string, inner = true): Promise<string> {
@@ -696,6 +766,9 @@ async function flow(ctx: Ctx): Promise<void> {
     check(/Welcome, Ana/.test(welcome), "the welcome panel greets Ana", welcome.slice(0, 200));
     check(/Invite someone/.test(welcome) && /this page/.test(welcome) && /Claude can't/.test(welcome), "the welcome panel says to invite people further down this page (Claude can't)", welcome.slice(0, 300));
     check(/Share → Add to Home Screen/.test(welcome) && /Android: ⋮ → Add to Home screen/.test(welcome), "the home screen tip gives the iPhone and the Android wording", welcome);
+    // a new group opens on History, and History is not a blank list: it starts with the first expense to add
+    const start = await ana.eval<Json>(`(() => { const c = document.querySelector('.history-sec .first-run'); return { tab: document.querySelector('.tabs [aria-selected="true"]')?.dataset.tab, shown: !!c && c.getClientRects().length > 0, text: c ? c.innerText.replace(/\\s+/g, ' ').trim() : '' }; })()`);
+    check(start.tab === "history" && start.shown && start.text === "No expenses yet Add your first expense or tell your assistant what you paid", "a new group opens on History with 'No expenses yet · Add your first expense', not a blank list", start);
     await reviewShot(ana, "after-create");
     line("INFO", `   connector link ${origin}/mcp/<seed> · dashboard ${origin}/g/${m[1]}#<view key> · passkeys ${pk.count}, signatures ${pk.signCount}`);
     // what making a group costs on the authenticator (one passkey made, the genesis signed): step q compares with it
@@ -791,7 +864,7 @@ async function flow(ctx: Ctx): Promise<void> {
     await ben.send("Emulation.setEmulatedMedia", { features: [] });
     await ben.tap({ button: "Add your first expense" });
     const opened = await ben.waitFor<Json>(`(() => { const f = document.querySelector('.add-card'); return f && f.open ? { tab: document.querySelector('.tabs [aria-selected="true"]')?.dataset.tab, focus: document.activeElement?.id } : null; })()`, "the add form to open from 'Add your first expense'");
-    check(opened.tab === "money" && opened.focus === "add-desc", "'Add your first expense' opens the add form, cursor in 'What was it?'", opened);
+    check(opened.tab === "history" && opened.focus === "add-desc", "'Add your first expense' opens the add form where Ben is (History, the first tab), cursor in 'What was it?'", opened);
     await ben.eval("(() => { document.querySelector('.add-card').open = false; window.scrollTo(0, 0); return true; })()");
     await reviewShot(ben, "after-join");
     const benMcp = await connect(ctx, link);
@@ -985,7 +1058,7 @@ async function stepD(ctx: Ctx, s: Seen): Promise<void> {
 
   // ------------------------------------------------------------ e. the dashboard
   const { ana, ben, a } = s;
-  await step("e. Ana's dashboard: badge, check codes = MCP's, 'who is in changed' strip, confirm strip, balances = chit_balances, notes, cash, dates/kind/place, void struck through", async () => {
+  await step("e. Ana's dashboard: opens on History; badge, check codes = MCP's, 'who is in changed' strip, no confirm strip (History offers 'Tick off all N'), balances = chit_balances, notes, cash, dates/kind/place, void struck through", async () => {
     await ana.goto(a.dash);
     const r = await dashboardReady(ana);
     check(r.ok, "verified badge shown", r.badge);
@@ -1018,11 +1091,14 @@ async function stepD(ctx: Ctx, s: Seen): Promise<void> {
     await ana.tap({ button: "Got it" });
     await ana.waitFor("!document.querySelector('.group-change')", "the strip to go after Got it");
 
-    // the routine "look over what your assistant logged" strip
+    // nothing asks anyone to look things over: no strip; History (the tab a plain open lands on) shows the rows not
+    // ticked off yet as they are, with one quiet "Tick off all N" over them
     const rec = await ok(anaMcp, "chit_record", { after_seq: 0, limit: 200 });
-    const viaLink = (rec.data.events as Json[]).filter((e) => e.actor === "m1" && e.sig?.alg === "ed25519" && e.seq > 1).length;
-    const calm = await ana.eval<Json>("(() => { const s = document.querySelector('.confirm-strip'); return s ? { text: s.innerText.replace(/\\s+/g, ' '), red: s.classList.contains('bad') } : null; })()");
-    check(calm && calm.text.startsWith(`${viaLink} entries logged through your assistant since you last confirmed. Look them over, then Confirm.`) && !calm.red, `the calm strip: '${viaLink} entries logged through your assistant since you last confirmed'`, calm);
+    check(!(await ana.eval<boolean>("!!document.querySelector('.confirm-strip, .confirm-card')")), "no 'look over what your assistant logged' strip, no confirm card");
+    const open0 = await ana.eval<Json>(`({ tab: document.querySelector('.tabs [aria-selected="true"]')?.dataset.tab, order: [...document.querySelectorAll('.tabs .tab')].map((b) => b.innerText.replace(/\\s+/g, ' ').trim()) })`);
+    check(open0.tab === "history" && same(open0.order, ["History", "Balances", "Group"]), "the page opens on History, first in the tab bar (History, Balances, Group)", open0);
+    const bar = await ana.eval<Json>(`(() => { const b = document.querySelector('.history-sec .tick-all'); return { text: b?.textContent.trim() ?? null, ticks: document.querySelectorAll('.history-sec .trow > .tick').length, ticked: document.querySelectorAll('.history-sec .trow.ticked').length }; })()`);
+    check(bar.ticks > 5 && bar.ticked === 0 && bar.text === `Tick off all ${bar.ticks}`, "everything the assistants logged since this phone last looked is not ticked off yet: 'Tick off all N' over it", bar);
     check(rec.data.more === false && (rec.data.events as Json[]).length === d.head, "chit_record: the whole raw record in one page", { more: rec.data.more, n: rec.data.events.length });
     // the dashboard reads the record page by page: GET ?after=N gives what follows N, and says whether more follow
     const get = async (after: number) => (await fetch(`${ctx.origin}/api/g/${a.group}/events?after=${after}`, { headers: { "x-view-key": a.viewKey } })).json() as Promise<Json>;
@@ -1054,8 +1130,9 @@ async function stepD(ctx: Ctx, s: Seen): Promise<void> {
     check(/Ben and Cy count as one/.test(notes) && /Counted as one from here on: Ben \+ Cy/.test(notes) && /Write a note/.test(notes), "Notes section: the note, its parties, and 'Write a note'", notes);
     check((await ana.eval<string>("document.querySelector('#note-text')?.getAttribute('maxlength') ?? ''")) === "1000", "a note can be up to 1000 characters");
 
-    // the row's quiet line as written (a "new · …" label for rows added since this phone last looked sits in front of it)
-    const meta = (n: number) => ana.eval<string>(`(() => { const m = document.getElementById('e${n}')?.querySelector('.meta'); if (!m) return ''; const c = m.cloneNode(true); c.querySelector('.new-tag')?.remove(); return c.textContent.replace(/\\s+/g, ' ').trim(); })()`);
+    // the row's quiet line as written (on a row someone else added and this phone has not ticked off, "you owe …" sits
+    // in front of it)
+    const meta = (n: number) => ana.eval<string>(`(() => { const m = document.getElementById('e${n}')?.querySelector('.meta'); if (!m) return ''; const c = m.cloneNode(true); c.querySelector('.owe-tag')?.remove(); return c.textContent.replace(/\\s+/g, ' ').trim(); })()`);
     // the kind is the icon tile (its name is the tile's label), the row says when, who paid, where
     const kindOf = (n: number) => ana.eval<string>(`document.getElementById('e${n}')?.querySelector('.ic')?.getAttribute('aria-label') ?? ''`);
     const hm = await meta(d.hotelSeq);
@@ -1086,43 +1163,86 @@ async function stepD(ctx: Ctx, s: Seen): Promise<void> {
     }
     const members = await secText(ana, "Members");
     check(/Cy invited, hasn't joined yet/.test(members), "Members: Cy invited, hasn't joined yet", members);
-    check(/Ana\s*YOU\s*ADMIN\s*joined · confirmed up to #1 · 1 Claude link/i.test(members), "Members: Ana confirmed up to #1 (her genesis)", members);
+    check(/Ana\s*YOU\s*ADMIN\s*joined · sealed up to #1 · 1 Claude link/i.test(members), "Members: Ana sealed up to #1 (her genesis)", members);
     check(!/key [A-Za-z0-9_-]{8}/.test(members), "Members no longer shows 'key XXXXXXXX' on the row", members);
     const membersAll = await secText(ana, "Members", false);
     check(/passkey [A-Za-z0-9_-]{8}/.test(membersAll), "the member's passkey id sits behind Details, labelled 'passkey'", membersAll);
     check(/New join link/.test(members) && /Cancel invite/.test(members), "Cy (invited) has 'New join link' and 'Cancel invite'", members);
     await ana.eval(`(() => { document.querySelector('#show-in [data-cur=""]').click(); return true; })()`);
     const marks = { dinner: await markOf(ana, d.dinnerSeq), taxi: await markOf(ana, d.amendSeq) };
-    check(marks.dinner === "via link" && marks.taxi === "via link", "rows logged through Claude say 'via link'", marks);
+    check(marks.dinner === "logged by assistant" && marks.taxi === "logged by assistant", "rows logged through Claude say 'logged by assistant' (in the opened card's technical line)", marks);
+    const why = await ana.eval<string>(`document.getElementById('e${d.dinnerSeq}')?.querySelector('.foot .mark')?.title ?? ''`);
+    check(/^Logged through your assistant link and not sealed with your passkey since\./.test(why), "the mark's title says what it means", why);
     await reviewShot(ana, "dashboard");
   });
 
-  await step("e. Ana taps 'Confirm everything so far' (one passkey signature): her rows flip from 'via link' to 'confirmed'", async () => {
-    const before = await ana.passkeys();
-    const head0 = (await ok(anaMcp, "chit_group")).data.head_seq as number;
-    await ana.tap({ button: "Confirm everything so far" });
-    const res = await ana.waitFor<string>(
-      `(() => {
-        const e = document.querySelector('.confirm-strip .status.error, .confirm-card .status.error');
-        if (e && e.textContent.trim()) return 'ERROR: ' + e.textContent.trim();
-        return (!document.querySelector('.confirm-strip') && document.querySelector('.confirm-card .status.ok')?.textContent.trim()) || null;
-      })()`,
-      "the confirm to go through",
-      30_000,
-    );
-    must(!res.startsWith("ERROR"), "confirming worked", res);
-    check(res.includes(`up to #${head0}`), `the note says 'up to #${head0}'`, res);
-    const after = await ana.passkeys();
-    check(after.signCount === before.signCount + 1, "one passkey signature", { before, after });
-    const marks = { dinner: await markOf(ana, d.dinnerSeq), hotel: await markOf(ana, d.hotelSeq), cash: await markOf(ana, d.cashSeq), benTaxi: await markOf(ana, d.amendSeq) };
-    check(marks.dinner === "confirmed" && marks.hotel === "confirmed" && marks.cash === "confirmed", "Ana's rows now say 'confirmed'", marks);
-    check(marks.benTaxi === "via link", "Ben's rows still say 'via link' (Ana confirmed only for herself)", marks);
-    const members = await secText(ana, "Members");
-    check(new RegExp(`Ana\\s*YOU\\s*ADMIN\\s*joined · confirmed up to #${head0}`, "i").test(members), `Members: Ana confirmed up to #${head0}`, members);
-    const g = await ok(anaMcp, "chit_group");
-    const m1 = (g.data.members as Json[]).find((m) => m.id === "m1");
-    check(m1?.confirmed_seq === head0 && g.data.head_seq === head0 + 1, `chit_group: Ana confirmed_seq ${head0}, the confirm is #${head0 + 1}`, { m1, head: g.data.head_seq });
-    await reviewShot(ana, "confirmed");
+  await step("e. Ana ticks off History until its third row (private, on this phone): no passkey, nothing sent; that row and every row below it grey out, the two above don't, no card opens; Undo; a reload keeps the ticks", async () => {
+    await ana.goto(a.dash);
+    must((await dashboardReady(ana)).ok, "the dashboard verifies");
+    await ana.eval("window.scrollTo(0, 0)");
+    const signs = (await ana.passkeys()).signCount;
+    const net = await recordRequests(ana);
+    const rows0 = await tickRows(ana);
+    must(rows0.length >= 6 && rows0.every((r) => !r.ticked), "no History row is ticked off yet", rows0);
+    const HINT = "document.querySelector('.history-sec .tick-hint')?.textContent ?? null";
+    check((await ana.eval<string | null>(HINT)) === "Tap a circle: seen from here down. Only you see it.", "first use on this phone: one quiet line under the title says what the circles do", await ana.eval(HINT));
+    await ana.eval(`(() => { const h = document.getElementById('history-h'); window.scrollTo(0, h.getBoundingClientRect().top + window.scrollY - 86); return true; })()`);
+    await tickShot(ana, "e-six-unticked");
+    await ana.eval("window.scrollTo(0, 0)");
+    const third = rows0[2]!.seq;
+    const label = await ana.eval<string>(`document.querySelector('.trow[data-seq="${third}"] > .tick')?.getAttribute('aria-label') ?? ''`);
+    check(/^Tick off until .+, \d{1,2} [A-Z][a-z]{2}( \d{4})?$/.test(label), "each tick is a real button, named 'Tick off until <row>, <day>'", label);
+    await ana.tap(`.trow[data-seq="${third}"] > .tick`);
+    const rows1 = await ana.waitFor<Array<{ seq: number; ticked: boolean }>>(`(() => { const r = ${TICK_ROWS}; return r[2] && r[2].ticked ? r : null; })()`, "the rows to be ticked off");
+    check(!rows1[0]!.ticked && !rows1[1]!.ticked && rows1.slice(2).every((r) => r.ticked), "the tapped row and every row below it are ticked off; the two above are not", rows1);
+    check(!(await ana.eval<boolean>("!!document.querySelector('.history-sec details.ent[open]')")), "ticking opens no card");
+    check((await ana.eval<string | null>(HINT)) === null, "after the first tick the first-use line is gone");
+    const greyed = await ana.waitFor<string>("(() => { const e = document.querySelector('.history-sec .trow.ticked > .entry'); const c = e ? getComputedStyle(e).backgroundColor : ''; return /, 0\\)$|transparent/.test(c) ? c : null; })()", "a ticked card to settle into grey");
+    check(!!greyed, "after the first tick the ticked cards are grey", greyed);
+    // the announcement follows the toast by a short timer: wait for it, not for a fixed time (a busy machine is slower)
+    for (let i = 0; i < 40 && !(await tickSaid(ana)).live; i++) await sleep(50);
+    const said = await tickSaid(ana);
+    const n = rows1.length - 2;
+    check(said.toast === `Ticked off ${n}` && said.sub === "Only you see your ticks", `a short note: 'Ticked off ${n}', 'Only you see your ticks', with Undo`, said);
+    check(said.live === `Ticked off ${n} rows. Only on this phone.`, "screen readers hear it once, politely", said);
+    check(said.focus === String(rows1[1]!.seq), "the keyboard stays in the list: on the nearest row above not ticked off yet", said);
+    const line0 = await ana.eval<Json>(`(() => { const l = document.querySelector('.history-sec .seen-line'); if (!l) return null; const prev = [...document.querySelectorAll('.history-sec .slips .trow')].filter((r) => r.compareDocumentPosition(l) & Node.DOCUMENT_POSITION_FOLLOWING); return { text: l.textContent.trim(), above: prev.length }; })()`);
+    check(line0 && line0.text === "You've seen up to here" && line0.above === 2, "'You've seen up to here' sits under the two rows not ticked off yet", line0);
+    // ticked rows recede, but the words and the money still read (4.5:1 or more), and they still open
+    await sleep(500);
+    const look = await ana.eval<Json>(`(() => { const t = document.querySelector('.trow[data-seq="${third}"]'); const e = t.querySelector(':scope > .entry'); const ic = getComputedStyle(e.querySelector('.ent-face .ic')); const u = document.querySelector('.trow:not(.ticked) > .entry'); const h2 = document.getElementById('history-h'); return { own: t.childElementCount, sr: e.querySelector('summary .sr')?.textContent ?? '', bg: getComputedStyle(e).backgroundColor, tile: ic.backgroundColor, outline: ic.boxShadow !== 'none', left: Math.round(e.getBoundingClientRect().left), unticked: Math.round(u.getBoundingClientRect().left), title: Math.round(h2.getBoundingClientRect().left) }; })()`);
+    check(look.own === 1 && look.sr === " · ticked off" && look.bg === "rgba(0, 0, 0, 0)" && look.tile === "rgba(0, 0, 0, 0)" && look.outline, "a ticked row carries no mark of its own (screen readers hear 'ticked off'): no paper fill, its kind tile flat", look);
+    check(look.left === look.title && look.unticked === look.title, "rows take the full width, their cards aligned with the History title", look);
+    const light = await ana.eval<Json>(TICKED_CONTRAST);
+    await ana.send("Emulation.setEmulatedMedia", { features: [{ name: "prefers-color-scheme", value: "dark" }] });
+    await sleep(200);
+    const dark = await ana.eval<Json>(TICKED_CONTRAST);
+    await ana.send("Emulation.setEmulatedMedia", { features: [] });
+    check(light && dark && light.min >= 4.5 && dark.min >= 4.5, "ticked rows' words, lines and amounts keep 4.5:1 contrast, light and dark", { light, dark });
+    await ana.tap(`#e${third} > details.ent > summary`);
+    await ana.waitFor(`!!document.querySelector('#e${third} > details.ent[open]')`, "a ticked card to open on a tap");
+    await ana.eval(`(() => { document.querySelector('#e${third} > details.ent').open = false; return true; })()`);
+    // Undo puts back exactly what was there
+    await ana.tap(".tick-toast .tt-undo");
+    const rows2 = await ana.waitFor<Array<{ seq: number; ticked: boolean }>>(`(() => { const r = ${TICK_ROWS}; return r.every((x) => !x.ticked) ? r : null; })()`, "Undo to put the ticks back");
+    check(rows2.length === rows0.length, "after Undo no row is ticked off", rows2);
+    const undone = await tickSaid(ana);
+    check(undone.toast === null && undone.focus === String(third), "Undo closes the note; the keyboard is back on the tick that was tapped", undone);
+    await ana.tap(`.trow[data-seq="${third}"] > .tick`);
+    await ana.waitFor(`(() => { const r = ${TICK_ROWS}; return r[2] && r[2].ticked || null; })()`, "the ticks again");
+    const kept = await ana.eval<string | null>(`localStorage.getItem('chit:tick:${a.group}')`);
+    check((await ana.eval<string | null>("localStorage.getItem('chit:ticked-once')")) === "1", "this phone remembers it has ticked once");
+    check(!!kept && JSON.parse(kept).v === 1, "the ticks are kept in this browser only (localStorage chit:tick:<group>)", kept);
+    await ana.goto(a.dash);
+    must((await dashboardReady(ana)).ok, "the dashboard verifies again");
+    const rows3 = await tickRows(ana);
+    check(same(rows3, rows1), "a reload keeps the ticks as they were", { before: rows1, after: rows3 });
+    check((await ana.eval<string | null>(HINT)) === null, "the first-use line stays gone (rows still wait, but this phone has ticked before)");
+    net.stop();
+    check((await ana.passkeys()).signCount === signs, "ticking asked for no passkey");
+    const writes = net.list.filter((r) => r.method !== "GET");
+    check(writes.length === 0, "ticking sent nothing to the server (no POST)", writes);
+    await reviewShot(ana, "ticked");
   });
 
   const e2 = await step("e. Dashboard 'New connector link' (Ana's passkey) works over MCP; revoking the first link makes it 401", async () => {
@@ -1208,6 +1328,9 @@ async function stepD(ctx: Ctx, s: Seen): Promise<void> {
     must(r.ok && r.banners.length === 0, "the dashboard is clean before the screenshots", r);
     await ana.eval("window.scrollTo(0, 0)");
     await sleep(400);
+    // a plain open lands on History (the first tab) with its first two rows whole on a 390 x 844 screen
+    const first2 = await ana.eval<Json>(`(() => { const rows = [...document.querySelectorAll('.history-sec .slips .trow')].slice(0, 2).map((r) => { const b = r.getBoundingClientRect(); return [Math.round(b.top), Math.round(b.bottom)]; }); return { tab: document.querySelector('.tabs [aria-selected="true"]')?.dataset.tab, rows, screen: innerHeight, y: Math.round(scrollY) }; })()`);
+    check(first2.tab === "history" && first2.y === 0 && first2.rows.length === 2 && first2.rows.every(([t, b]: number[]) => t >= 0 && b <= first2.screen), "a plain open lands on History; at 390 x 844 its first two rows are on screen whole, no scrolling", first2);
     await ana.screenshot(join(SCREENS, "dashboard-light.png"));
     const light = await ana.eval<string>("getComputedStyle(document.body).backgroundColor");
     await ana.send("Emulation.setEmulatedMedia", { features: [{ name: "prefers-color-scheme", value: "dark" }] });
@@ -1216,17 +1339,24 @@ async function stepD(ctx: Ctx, s: Seen): Promise<void> {
     check(dark !== light, "dark mode changes the page background", { light, dark });
     await ana.screenshot(join(SCREENS, "dashboard-dark.png"));
     await ana.send("Emulation.setEmulatedMedia", { features: [] });
-    // at rest on the first screen the inline "Add an expense" card is right there: the round + stays away (it would
-    // sit on the Show in chips); scrolled past the card, it is back
-    const FAB_STATE = `(() => { const f = document.querySelector('.fab'), c = document.querySelector('.add-sec').getBoundingClientRect(), s = getComputedStyle(f); return { y: Math.round(window.scrollY), cardInView: c.bottom > 0 && c.top < innerHeight, shown: s.display !== 'none' && s.visibility !== 'hidden' && s.opacity === '1' }; })()`;
+    // History on a phone: the round + is the way to add (no inline card on this tab), there at once
+    const FAB_STATE = `(() => { const f = document.querySelector('.fab'), c = document.querySelector('.add-sec').getBoundingClientRect(), s = getComputedStyle(f); return { y: Math.round(window.scrollY), cardInView: c.height > 0 && c.bottom > 0 && c.top < innerHeight, shown: s.display !== 'none' && s.visibility !== 'hidden' && s.opacity === '1' }; })()`;
     const PAST_ADD = "(() => { const c = document.querySelector('.add-sec'); window.scrollTo(0, c.getBoundingClientRect().bottom + window.scrollY + 8); return Math.round(window.scrollY); })()";
     const atTop = await ana.eval<Json>(FAB_STATE);
-    check(atTop.y === 0 && atTop.cardInView && !atTop.shown, "at rest at the top, with the 'Add an expense' card on screen, the round + is hidden", atTop);
+    check(atTop.y === 0 && !atTop.cardInView && atTop.shown, "on History at the top, the round + shows (no inline add card on this tab)", atTop);
+    // Balances: at rest at the top the inline "Add an expense" card is right there, so the + stays away (it would sit
+    // on the Show in chips); scrolled past the card, it is back
+    await ana.tap('.tabs [data-tab="money"]');
+    await ana.eval("window.scrollTo(0, 0)");
+    await sleep(500);
+    const balTop = await ana.eval<Json>(FAB_STATE);
+    check(balTop.y === 0 && balTop.cardInView && !balTop.shown, "on Balances at rest at the top, with the 'Add an expense' card on screen, the round + is hidden", balTop);
     await ana.eval(PAST_ADD);
     await sleep(700);
     const past = await ana.eval<Json>(FAB_STATE);
     check(!past.cardInView && past.shown, "scrolled past the 'Add an expense' card, the round + shows", past);
     await ana.eval("window.scrollTo(0, 0)");
+    await ana.tap('.tabs [data-tab="history"]');
     await sleep(300);
     // History: the cards with their kind tiles under their days, the top one opened by a tap (its shares and who added it)
     const firstId = await ana.eval<string>(`(() => { ${PAGE_HELPERS} return secBy('History')?.querySelector('article.entry')?.id ?? ''; })()`);
@@ -1242,6 +1372,11 @@ async function stepD(ctx: Ctx, s: Seen): Promise<void> {
     await ana.screenshot(join(SCREENS, "dashboard-desktop.png"));
     const wide = await ana.eval<Json>(`(() => { ${PAGE_HELPERS} const h = secBy('History'), st = secBy('Settle up') || secBy('Balances'); return { scroll: document.documentElement.scrollWidth, side: !!h && !!st && h.getBoundingClientRect().left > st.getBoundingClientRect().right }; })()`);
     check(wide.scroll <= 1280 && wide.side, "at 1280 px: no sideways scroll, History sits in its own column beside the money", wide);
+    // the tab drawn as picked is the one marked picked, on both layouts and across a resize
+    const TABS = `[...document.querySelectorAll('.tabs .tab')].map((b) => ({ tab: b.dataset.tab, shown: b.getClientRects().length > 0, selected: b.getAttribute('aria-selected') === 'true', drawn: getComputedStyle(b).backgroundColor !== 'rgba(0, 0, 0, 0)', text: b.innerText.replace(/\\s+/g, ' ').trim() }))`;
+    const wideTabs = await ana.eval<Json[]>(TABS);
+    const honest = (ts: Json[]) => ts.every((t) => t.selected === (t.shown && t.drawn)) && ts.filter((t) => t.selected).length === 1;
+    check(honest(wideTabs) && wideTabs.find((t) => t.tab === "money").selected && wideTabs.find((t) => t.tab === "money").text === "Balances & History" && !wideTabs.find((t) => t.tab === "history").selected, "at 1280 px: History has no tab of its own; the one drawn picked, 'Balances & History', is the one aria-selected", wideTabs);
     // a tablet: still the tabs, and (once the add card is scrolled away) the round + is there, clear of the edges
     await ana.send("Emulation.setDeviceMetricsOverride", { width: 768, height: 1024, deviceScaleFactor: 1, mobile: true });
     await sleep(300);
@@ -1252,7 +1387,10 @@ async function stepD(ctx: Ctx, s: Seen): Promise<void> {
     if (SHOTS) await ana.screenshot(join(SHOTS, "tablet.png"));
     await ana.send("Emulation.setDeviceMetricsOverride", PHONE);
     await sleep(300);
-    // phones: the round + opens the add form on Balances with the cursor in "What was it?", and hides while it is open
+    const phoneTabs = await ana.eval<Json[]>(TABS);
+    check(honest(phoneTabs) && phoneTabs.find((t) => t.tab === "history").selected && phoneTabs.find((t) => t.tab === "money").text === "Balances", "back at 390 px: History is the picked tab again, drawn and aria-selected", phoneTabs);
+    // phones: on History the round + opens the add form right there (over the list) with the cursor in "What was
+    // it?", and hides while it is open
     await ana.send("Emulation.setEmulatedMedia", { features: [{ name: "prefers-color-scheme", value: "light" }] });
     await ana.eval(PAST_ADD);
     await sleep(700);
@@ -1260,7 +1398,7 @@ async function stepD(ctx: Ctx, s: Seen): Promise<void> {
     const fab = await ana.waitFor<Json>(`(() => { const f = document.querySelector('.add-card'); return f && f.open ? { tab: document.querySelector('.tabs [aria-selected="true"]')?.dataset.tab, focus: document.activeElement?.id } : null; })()`, "the add form to open from the + button");
     await sleep(400);
     const fabGone = await ana.eval<string>("getComputedStyle(document.querySelector('.fab')).visibility");
-    check(fab.tab === "money" && fab.focus === "add-desc" && fabGone === "hidden", "the + opens the add form on Balances, cursor in 'What was it?'; the + hides while it is open", { ...fab, fabGone });
+    check(fab.tab === "history" && fab.focus === "add-desc" && fabGone === "hidden", "the + opens the add form on History (it stays there), cursor in 'What was it?'; the + hides while it is open", { ...fab, fabGone });
     // docs/screens/add-open.png: the form being filled in, More options open
     await ana.type("#add-desc", "Taxi to the airport");
     await ana.type("#add-amt", "12000");
@@ -1488,7 +1626,7 @@ async function stepD(ctx: Ctx, s: Seen): Promise<void> {
     const g = await ok(anaMcp2, "chit_group");
     check(g.data.notes?.[0]?.text === first, "chit_group's newest note is the same text", g.data.notes?.[0]);
     const seq = g.data.head_seq as number;
-    check((await markOf(ana, seq)) === "confirmed", "a note signed with the passkey is 'confirmed' at once", await markOf(ana, seq));
+    check((await markOf(ana, seq)) === "sealed by you", "a note signed with the passkey says 'sealed by you' at once", await markOf(ana, seq));
   });
 
   // ------------------------------------------------------------ l. cancel an invite
@@ -1523,7 +1661,7 @@ async function stepD(ctx: Ctx, s: Seen): Promise<void> {
     await ana.send("Network.emulateNetworkConditions", { offline: true, latency: 0, downloadThroughput: -1, uploadThroughput: -1 });
     try {
       await ana.send("Page.reload");
-      const text = await ana.waitFor<string>(`(() => { const t = document.body.innerText; return /Offline/.test(t) && /Settle up/.test(t) ? t : null; })()`, "the dashboard to open with no network", 30_000);
+      const text = await ana.waitFor<string>(`(() => { const t = document.body.innerText; return /Offline/.test(t) && /Settle up/.test(document.body.textContent) ? t : null; })()`, "the dashboard to open with no network", 30_000);
       check(/Offline: showing the copy on this phone/.test(text), "offline, the dashboard says it shows the copy on this phone", text.slice(0, 300));
     } finally {
       await ana.send("Network.emulateNetworkConditions", { offline: false, latency: 0, downloadThroughput: -1, uploadThroughput: -1 });
@@ -1533,9 +1671,13 @@ async function stepD(ctx: Ctx, s: Seen): Promise<void> {
   });
 
   // ------------------------------------------------------------ add by hand
-  await step("e4. Ana adds an expense by hand on the dashboard: a short form, one passkey signature, it lands in History", async () => {
+  await step("e4. Ana adds an expense by hand from History (the round +): a short form, one passkey signature; she stays on History, the new row on screen and ticked off already (her own, signed here)", async () => {
+    await ana.goto(a.dash);
     const before = (await dashboardReady(ana)).badge;
-    await ana.tap(".add-card > summary");
+    await ana.eval("window.scrollTo(0, 0)");
+    await sleep(300);
+    await ana.tap(".fab");
+    await ana.waitFor("document.querySelector('.add-card[open]') && document.activeElement?.id === 'add-desc' || null", "the add form to open from the + on History");
     await ana.type("#add-desc", "Water by hand");
     await ana.type("#add-amt", "3000");
     await ana.eval(`(() => { const c = document.getElementById('add-cur'); c.value = 'ARS'; const k = document.getElementById('add-kind'); k.value = 'groceries'; return true; })()`);
@@ -1548,7 +1690,10 @@ async function stepD(ctx: Ctx, s: Seen): Promise<void> {
     check(/Water by hand/.test(top) && /3,000\.00/.test(top) && /you paid/.test(top), "the newest History card is the hand-added expense, paid by you", top.slice(0, 200));
     const icon = await ana.eval<string>(`(${NEWEST})?.querySelector('.ic')?.getAttribute('aria-label') ?? ''`);
     check(icon === "groceries", "it carries the category picked in the form", icon);
-    // the day's own word (a "New since you last looked" label may sit beside it on the same divider)
+    await sleep(500);
+    const where = await ana.eval<Json>(`(() => { const e = ${NEWEST}; const r = e.getBoundingClientRect(); return { tab: document.querySelector('.tabs [aria-selected="true"]')?.dataset.tab, ticked: !!e.closest('.trow.ticked'), top: Math.round(r.top), bottom: Math.round(r.bottom), screen: innerHeight }; })()`);
+    check(where.tab === "history" && where.top >= 0 && where.bottom <= where.screen, "she is still on History, the new row on screen", where);
+    check(where.ticked, "her own row, signed with her passkey on this page, is ticked off already", where);
     const under = await ana.eval<string>(`(${NEWEST})?.closest('.day')?.querySelector('.day-head > span')?.textContent.trim() ?? ''`);
     check(under === "Today", "it sits under today's date in History (the form's day defaults to today)", under);
     const after = (await dashboardReady(ana)).badge;
@@ -1668,40 +1813,209 @@ async function stepD(ctx: Ctx, s: Seen): Promise<void> {
     await ana.tap({ button: "Together" });
   });
 
-  // ------------------------------------------------------------ new since you last looked
-  await step("e6. New since you last looked: Ana looks at History; Ben's assistant adds an expense; her next visit says 'History · 1', marks the row 'new · you owe 1,500.00' under 'New since you last looked'; a first visit marks nothing", async () => {
+  // ------------------------------------------------------------ something new, while Ana is on another tab
+  const e6first = await step("e6. Something new: Ana has the page open on Balances; Ben's assistant adds an expense; when she comes back the History tab says 'History · 1'; on History the row is not ticked off, 'your share 1,500.00'; the count goes once she has looked; a first visit has everything ticked off", async () => {
     await ana.goto(a.dash);
     must((await dashboardReady(ana)).ok, "the dashboard verifies");
-    await ana.eval(`(() => { document.querySelector('.tabs [data-tab="history"]').click(); window.scrollTo(0, 0); return true; })()`);
+    await ana.eval("window.scrollTo(0, 0)");
     await sleep(2600);
     const head = (await ok(anaMcp2, "chit_group")).data.head_seq as number;
     const kept = await ana.eval<string | null>(`localStorage.getItem('chit:seen:${a.group}')`);
     check(kept === String(head), "after 2 s on History this browser keeps the highest record number it showed", { kept, head });
-    check(await ana.eval<boolean>("document.querySelector('.tabs .tab-n').hidden"), "no count on the History tab: nothing new");
+    await ana.tap('.tabs [data-tab="money"]');
+    check(await ana.eval<boolean>("document.querySelector('.tabs .tab-n').hidden"), "on Balances, no count on the History tab: nothing new");
 
     const ice = await write(s.c.benMcp, "chit_add_expense", { desc: "Ice cream", currency: "ARS", total: "3000", paid_by: "Ben", split_equally: ["Ana", "Ben"] });
     const iceSeq = ice.done.data.seq as number;
-    await ana.goto(a.dash);
-    must((await dashboardReady(ana)).ok, "the dashboard verifies again");
-    const tab = await ana.eval<string>(`document.querySelector('.tabs [data-tab="history"]').textContent.replace(/\\s+/g, ' ').trim()`);
-    check(tab === "History · 1 new", "the History tab reads 'History · 1' (one new row)", tab);
-    const row = await ana.eval<Json>(`(() => { const e = document.getElementById('e${iceSeq}'); if (!e) return null; return { cls: e.className, tag: e.querySelector('.new-tag')?.textContent ?? '', day: e.closest('.day')?.querySelector('.day-head')?.textContent ?? '', marked: document.querySelectorAll('.history-sec .is-new').length }; })()`);
-    check(row && /\bis-new\b/.test(row.cls) && row.tag === "new · you owe 1,500.00", "Ben's row is marked 'new · you owe 1,500.00'", row);
-    check(row && /New since you last looked/.test(row.day), "its day divider says 'New since you last looked'", row);
-    check(row && row.marked === 1, "only that row is marked (nothing Ana added herself)", row);
-    await ana.eval(`(() => { document.querySelector('.tabs [data-tab="history"]').click(); window.scrollTo(0, 0); return true; })()`);
-    await reviewShot(ana, "new-since");
-    await ana.waitFor("document.querySelector('.tabs .tab-n').hidden || null", "the History count to go after 2 s on History", 8000);
-    await ana.goto(a.dash);
-    must((await dashboardReady(ana)).ok, "the dashboard verifies once more");
-    check((await ana.eval<number>("document.querySelectorAll('.history-sec .is-new').length")) === 0, "once looked at, the next visit marks nothing");
+    // back on the page (it pulls on focus, at most every 5 s)
+    await sleep(5200);
+    await ana.eval("window.dispatchEvent(new Event('focus'))");
+    const tab = await ana.waitFor<string>(`(() => { const t = document.querySelector('.tabs [data-tab="history"]').textContent.replace(/\\s+/g, ' ').trim(); return t !== 'History' ? t : null; })()`, "the History tab to count the new row", 15_000);
+    check(tab === "History · 1 new", "the History tab reads 'History · 1' (one new row, while Ana is on another tab)", tab);
+    await ana.tap('.tabs [data-tab="history"]');
+    check(await ana.eval<boolean>("document.querySelector('.tabs .tab-n').hidden"), "on History itself the tab has no count (the rows say it)");
+    const row = await ana.eval<Json>(`(() => { const e = document.getElementById('e${iceSeq}'); if (!e) return null; return { ticked: !!e.closest('.trow.ticked'), tick: !!e.closest('.trow')?.querySelector(':scope > .tick'), tag: e.querySelector('.owe-tag')?.textContent ?? '', tags: document.querySelectorAll('.history-sec .owe-tag').length }; })()`);
+    check(row && !row.ticked && row.tick && row.tag === "your share 1,500.00", "Ben's row is not ticked off yet and says 'your share 1,500.00'", row);
+    await reviewShot(ana, "new-row");
+    await sleep(2600);
+    await ana.tap('.tabs [data-tab="money"]');
+    check(await ana.eval<boolean>("document.querySelector('.tabs .tab-n').hidden"), "once looked at, the count is gone (the row stays not ticked off until she ticks it)");
+    check(await ana.eval<boolean>(`!!document.querySelector('.trow[data-seq="${iceSeq}"]:not(.ticked) > .tick')`), "looking ticks nothing off by itself");
 
-    // a first visit in this browser has nothing to compare with
+    // a first visit in this browser starts with everything so far ticked off (nothing to point at); no passkey here
     const first = await openPhone(ctx, "first visit");
     await first.goto(a.dash);
     must((await dashboardReady(first)).ok, "the dashboard verifies on a first visit");
-    const fv = await first.eval<Json>(`({ marks: document.querySelectorAll('.is-new').length, tab: document.querySelector('.tabs [data-tab="history"]').textContent.trim() })`);
-    check(fv.marks === 0 && fv.tab === "History", "a first visit marks nothing; the tab says just 'History'", fv);
+    const fv = await first.eval<Json>(`({ ticks: document.querySelectorAll('.history-sec .trow > .tick').length, ticked: document.querySelectorAll('.history-sec .trow.ticked').length, bar: !!document.querySelector('.tick-all'), tab: document.querySelector('.tabs [data-tab="history"]').textContent.trim() })`);
+    const PAPER = "(() => { const e = document.querySelector('.history-sec .trow.ticked > .entry'); return e ? getComputedStyle(e).backgroundColor : ''; })()";
+    check(!/, 0\)$|transparent|^$/.test(await first.eval<string>(PAPER)), "nothing is grey before this phone's first tick: the cards keep their paper", await first.eval(PAPER));
+    check(fv.ticks === 0 && fv.ticked > 5 && !fv.bar && fv.tab === "History", "a first visit: every row ticked off, no 'Tick off all', the tab says just 'History'", fv);
+    check(!(await first.eval<boolean>("!!document.querySelector('.tick-hint')")), "nothing waits, so no first-use line either");
+    return first;
+  });
+
+  // ------------------------------------------------------------ ticking off and the record
+  await step("e8. Ticks and the record: Ben's assistant adds four rows (they come first, not ticked off); Ana ticks until the second; Tick off all + Undo; a backdated row shows further down; Ben voiding a ticked row brings it back; a visitor ticks too; sealing in Group writes its one event and ticks everything off", async () => {
+    const ben = s.c.benMcp;
+    const signs = (await ana.passkeys()).signCount;
+    // a clean start: everything Ana has so far ticked off (her own tap)
+    await ana.goto(a.dash);
+    must((await dashboardReady(ana)).ok, "the dashboard verifies");
+    const net = await recordRequests(ana);
+    if (await ana.eval<boolean>("!!document.querySelector('.tick-all')")) await ana.tap(".tick-all");
+    await ana.waitFor("!document.querySelector('.history-sec .trow > .tick') || null", "every row to be ticked off");
+    const four: number[] = [];
+    for (const [desc, total] of [["Bus to the park", "8000"], ["Lunch at the lake", "21000"], ["Ferry to the glacier", "30000"], ["Museum entry", "6000"]] as const) {
+      four.push((await write(ben, "chit_add_expense", { desc, kind: "other", currency: "ARS", total, paid_by: "Ben", split_equally: ["Ana", "Ben", "Cy"] })).done.data.seq as number);
+    }
+    const [bus, lunch, ferry, museum] = four as [number, number, number, number];
+    await ana.goto(a.dash);
+    must((await dashboardReady(ana)).ok, "the dashboard verifies with Ben's rows");
+    await ana.eval("window.scrollTo(0, 0)");
+    const top = (await tickRows(ana)).slice(0, 5);
+    check(same(top.map((r) => r.seq).slice(0, 4), [museum, ferry, lunch, bus]) && top.slice(0, 4).every((r) => !r.ticked) && top[4]?.ticked, "Ben's four rows come first, newest first, not ticked off; the rest stay ticked", top);
+    const bar = await ana.eval<Json>(`(() => { const l = document.querySelector('.history-sec .seen-line'); const above = l ? [...document.querySelectorAll('.history-sec .slips .trow')].filter((r) => r.compareDocumentPosition(l) & Node.DOCUMENT_POSITION_FOLLOWING).length : null; return { all: document.querySelector('.tick-all')?.textContent.trim(), further: document.querySelector('.tick-further .further')?.textContent.trim() ?? null, above }; })()`);
+    const ferryLine = await ana.eval<Json>(`(() => { const m = document.querySelector('#e${ferry} .ent-face .meta'); const tn = [...m.childNodes].filter((n) => n.nodeType === 3 && n.textContent.trim()).pop(); const r = document.createRange(); r.selectNodeContents(tn); const tops = new Set([...r.getClientRects()].map((x) => Math.round(x.top))); return { text: tn.textContent.trim(), tag: m.querySelector('.owe-tag')?.textContent ?? '', lines: tops.size, amount: document.querySelector('#e${ferry} .ent-amt .amt').textContent.trim() }; })()`);
+    check(/^\d{1,2} [A-Z][a-z]{2} · Ben paid$/.test(ferryLine.text) && ferryLine.lines === 1 && ferryLine.amount === "30,000.00 ARS", "at 390 px the row's line ('<day> · Ben paid', no 'other') fits on one line beside a 5-digit amount", ferryLine);
+    check(ferryLine.tag === "your share 10,000.00", "Ben's row says 'your share 10,000.00' (Ana's part), not a debt", ferryLine);
+    check(bar.all === "Tick off all 4" && bar.further === null && bar.above === 4, "over the list: 'Tick off all 4', nothing further down; 'You've seen up to here' under the four", bar);
+    // the picture: the new rows over the pencil line, the ticked ones under it
+    await ana.eval("(() => { const l = document.querySelector('.history-sec .seen-line'); window.scrollTo(0, l.getBoundingClientRect().top + window.scrollY - innerHeight * 0.62); return true; })()");
+    await sleep(300);
+    await tickShot(ana, "a-new-rows");
+    await ana.eval("window.scrollTo(0, 0)");
+    await reviewShot(ana, "four-new");
+    // two tabs of Ana's browser: tab 1 ticks Bus, tab 2 then ticks Lunch; tab 1's Undo takes back only its own tick
+    // (Lunch stays ticked, in both tabs); tab 2's Undo then its own. Clicks go through the page: no waiting on frames.
+    {
+      const tab2 = await ana.secondTab();
+      try {
+        await tab2.goto(a.dash);
+        must((await dashboardReady(tab2)).ok, "a second tab of Ana's browser verifies");
+        const vis = { tab1: await ana.eval<string>("document.visibilityState"), tab2: await tab2.eval<string>("document.visibilityState") };
+        must(vis.tab1 === "visible" && vis.tab2 === "visible", "both tabs are on screen", vis);
+        const click = (p: Phone, sel: string) => p.eval<boolean>(`(() => { const b = document.querySelector(${JSON.stringify(sel)}); if (!b) return false; b.click(); return true; })()`);
+        const isTicked = (seq: number) => `document.querySelector('.trow[data-seq="${seq}"]')?.classList.contains('ticked')`;
+        const four2 = (p: Phone) => p.eval<boolean[]>(`[${[bus, lunch, ferry, museum].map(isTicked).join(", ")}]`);
+        must(await click(ana, `.trow[data-seq="${bus}"] > .tick`), "tab 1 has Bus's tick");
+        await tab2.waitFor(`${isTicked(bus)} || null`, "tab 2 to take over tab 1's tick");
+        must(await click(tab2, `.trow[data-seq="${lunch}"] > .tick`), "tab 2 has Lunch's tick");
+        await ana.waitFor(`${isTicked(lunch)} || null`, "tab 1 to take over tab 2's tick");
+        must(await click(ana, ".tick-toast:not([hidden]) .tt-undo"), "tab 1 still offers Undo");
+        await ana.waitFor(`!${isTicked(bus)} || null`, "tab 1's Undo");
+        await tab2.waitFor(`!${isTicked(bus)} || null`, "tab 2 to take over tab 1's Undo");
+        const afterA = { tab1: await four2(ana), tab2: await four2(tab2) };
+        check(same(afterA.tab1, [false, true, false, false]) && same(afterA.tab2, afterA.tab1), "tab 1's Undo un-ticks only Bus (its own tap); Lunch, ticked in tab 2 since, stays ticked in both tabs", afterA);
+        must(await click(tab2, ".tick-toast:not([hidden]) .tt-undo"), "tab 2 still offers Undo");
+        await ana.waitFor(`!${isTicked(lunch)} || null`, "tab 1 to take over tab 2's Undo");
+        const afterB = { tab1: await four2(ana), tab2: await four2(tab2) };
+        check(same(afterB.tab1, [false, false, false, false]) && same(afterB.tab2, afterB.tab1), "tab 2's Undo un-ticks Lunch; all four wait again, in both tabs", afterB);
+      } finally {
+        await tab2.close();
+      }
+      await ana.goto(a.dash);
+      must((await dashboardReady(ana)).ok, "the dashboard verifies again in one tab");
+      must((await ana.eval<string>("document.visibilityState")) === "visible", "Ana's page is on screen");
+      await ana.eval("window.scrollTo(0, 0)");
+    }
+    // tick until the second row: it and the two below it; the newest stays
+    await ana.tap(`.trow[data-seq="${ferry}"] > .tick`);
+    await ana.waitFor(`!!document.querySelector('.trow.ticked[data-seq="${ferry}"]') || null`, "Ferry to be ticked off");
+    const mid = Object.fromEntries((await tickRows(ana)).filter((r) => four.includes(r.seq)).map((r) => [r.seq, r.ticked]));
+    check(!mid[museum] && mid[ferry] && mid[lunch] && mid[bus], "ticking 'Ferry to the glacier' ticks it and the rows below it; 'Museum entry' above stays", mid);
+    check((await tickSaid(ana)).focus === String(museum), "the keyboard moves to 'Museum entry', the row above still not ticked off", await tickSaid(ana));
+    await ana.goto(a.dash);
+    must((await dashboardReady(ana)).ok, "the dashboard verifies after a reload");
+    const kept = Object.fromEntries((await tickRows(ana)).filter((r) => four.includes(r.seq)).map((r) => [r.seq, r.ticked]));
+    check(same(kept, mid), "a reload keeps them", { kept, mid });
+    // Tick off all: the short note with Undo; Undo; again
+    await ana.eval("window.scrollTo(0, 0)");
+    await ana.tap(".tick-all");
+    await ana.waitFor(`!!document.querySelector('.trow.ticked[data-seq="${museum}"]') || null`, "Tick off all to tick Museum");
+    await sleep(450);
+    const all1 = await tickSaid(ana);
+    check(all1.toast === "Ticked off 1" && all1.focus === "undo", "Tick off all: 'Ticked off 1', the keyboard on Undo", all1);
+    await tickShot(ana, "b-tick-all-undo");
+    await ana.tap(".tick-toast .tt-undo");
+    await ana.waitFor(`!!document.querySelector('.trow[data-seq="${museum}"]:not(.ticked) > .tick') || null`, "Undo to bring Museum back");
+    check((await tickSaid(ana)).focus === "tick-all", "after Undo the keyboard is back on 'Tick off all'", await tickSaid(ana));
+    await ana.tap(".tick-all");
+    await ana.waitFor("!document.querySelector('.history-sec .trow > .tick') || null", "everything ticked off again");
+
+    // a backdated row (a day long ticked off): not ticked off, where its date puts it; the top says it is further down
+    const parking = (await write(ben, "chit_add_expense", { desc: "Parking at the trailhead", kind: "transport", date: "2026-12-06", currency: "ARS", total: "4500", paid_by: "Ben", split_equally: ["Ana", "Ben", "Cy"] })).done.data.seq as number;
+    await ana.goto(a.dash);
+    must((await dashboardReady(ana)).ok, "the dashboard verifies with the backdated row");
+    await ana.eval("window.scrollTo(0, 0)");
+    const rowsB = await tickRows(ana);
+    const at = rowsB.findIndex((r) => r.seq === parking);
+    check(at > 4 && !rowsB[at]!.ticked && rowsB.filter((r) => !r.ticked).length === 1 && rowsB[at - 1]!.ticked && rowsB[at + 1]?.ticked !== false, "the backdated row sits under its own day among ticked rows, the only one not ticked off", { at, rows: rowsB.slice(Math.max(0, at - 2), at + 3) });
+    const barB = await ana.eval<Json>("({ all: document.querySelector('.tick-all')?.textContent.trim(), further: document.querySelector('.tick-further .further')?.textContent.trim() ?? null, line: !!document.querySelector('.history-sec .seen-line') })");
+    check(barB.all === "Tick off all 1" && barB.further === "It's further down" && !barB.line, "over the list: 'Tick off all 1 · It's further down'", barB);
+    await ana.tap(".tick-further .further");
+    await sleep(900);
+    const jumped = await ana.eval<Json>(`(() => { const e = document.getElementById('e${parking}'); const r = e.getBoundingClientRect(); return { focus: document.activeElement?.closest('.trow')?.dataset.seq, top: Math.round(r.top), bottom: Math.round(r.bottom), screen: innerHeight }; })()`);
+    check(jumped.focus === String(parking) && jumped.top >= 0 && jumped.bottom <= jumped.screen, "'It's further down' scrolls to it and puts the keyboard on its tick", jumped);
+    await tickShot(ana, "c-backdated");
+    const ticked0 = rowsB.filter((r) => r.ticked).length;
+    await ana.tap(`.trow[data-seq="${parking}"] > .tick`);
+    await ana.waitFor(`!!document.querySelector('.trow.ticked[data-seq="${parking}"]') || null`, "the backdated row to be ticked off");
+    check((await tickRows(ana)).filter((r) => r.ticked).length === ticked0 + 1, "its tick ticked just that row");
+
+    // someone else changes a row Ana ticked off: it comes back, struck through
+    await write(ben, "chit_void", { seq: lunch, reason: "Cy paid it" });
+    await ana.goto(a.dash);
+    must((await dashboardReady(ana)).ok, "the dashboard verifies after Ben's void");
+    const back = await ana.eval<Json>(`(() => { const e = document.getElementById('e${lunch}'); return { ticked: !!e.closest('.trow.ticked'), voided: e.classList.contains('voided'), open: [...document.querySelectorAll('.history-sec .trow > .tick')].length }; })()`);
+    check(back && !back.ticked && back.voided && back.open === 1, "Ben voided 'Lunch at the lake', which Ana had ticked off: it is back, not ticked off, struck through", back);
+    net.stop();
+    check((await ana.passkeys()).signCount === signs, "no passkey for any of the ticks", { before: signs, after: (await ana.passkeys()).signCount });
+    const writes = net.list.filter((r) => r.method !== "GET");
+    check(writes.length === 0, "ticking sent nothing to the server", writes);
+
+    // a visitor (no passkey on this phone) ticks just the same
+    const visitor = e6first;
+    await visitor.goto(a.dash);
+    must((await dashboardReady(visitor)).ok, "the dashboard verifies for the visitor");
+    const vis0 = await tickRows(visitor);
+    check(vis0.filter((r) => !r.ticked).length >= 5, "the visitor sees Ben's rows not ticked off", vis0.slice(0, 6));
+    // (this page sits in the background of the headless browser: no animation frames, so a click, not a tap)
+    await visitor.eval("(() => { document.querySelector('.tick-all').click(); return true; })()");
+    await visitor.waitFor("!document.querySelector('.history-sec .trow > .tick') || null", "the visitor's Tick off all");
+    check((await tickSaid(visitor)).toast !== null, "the visitor gets the same short note", await tickSaid(visitor));
+    check(!(await visitor.eval<boolean>("!!document.querySelector('.history-sec.untouched')")), "the visitor's first tick turns the grey on");
+
+    // sealing: folded away under My links, an optional extra; one passkey signature writes the same record as before
+    // (type confirm) and ticks History off too
+    const head0 = (await ok(anaMcp2, "chit_group")).data.head_seq as number;
+    const fold = await ana.eval<Json>(`(() => { ${PAGE_HELPERS} showTab(document.querySelector('.seal-card')); const d = document.querySelector('.seal-card'); return d ? { open: d.open, sum: d.querySelector('summary').textContent.replace(/\\s+/g, ' ').trim(), inMine: !!d.closest('.sec')?.querySelector(':scope > h3')?.textContent.includes('My links') } : null; })()`);
+    check(fold && !fold.open && /^Seal with your passkey\s*optional$/.test(fold.sum) && fold.inMine, "Group > My links: 'Seal with your passkey' (optional), folded away", fold);
+    await ana.eval(`(() => { const d = document.querySelector('.seal-card'); const s = d.closest('.sec'); window.scrollTo(0, d.getBoundingClientRect().top + window.scrollY - 220); return true; })()`);
+    await tickShot(ana, "d-seal-folded");
+    await ana.tap(".seal-card > summary");
+    await ana.waitFor("document.querySelector('.seal-card[open]') || null", "the seal fold to open");
+    const sealText = await ana.eval<string>("document.querySelector('.seal-card').innerText.replace(/\\s+/g, ' ').trim()");
+    check(sealText.includes("Worth it now and then: it proves to the others that you stand behind what your assistant logged up to now.") && sealText.includes("Seal with my passkey"), "it says in one sentence when it is worth it", sealText);
+    await ana.eval(`(() => { const d = document.querySelector('.seal-card'); window.scrollTo(0, d.getBoundingClientRect().top + window.scrollY - 160); return true; })()`);
+    await tickShot(ana, "d-seal-open");
+    await ana.waitFor("document.querySelector('.history-sec .trow > .tick') || null", "a row not ticked off before sealing");
+    const sb = await ana.passkeys();
+    await ana.tap({ button: "Seal with my passkey" });
+    const res = await ana.waitFor<string>(`(() => { const st = document.querySelector('.seal-card .status'); const t = st?.textContent.trim() ?? ''; if (st?.classList.contains('error') && t) return 'ERROR: ' + t; return st?.classList.contains('ok') && t ? t : null; })()`, "the seal to go through", 30_000);
+    must(!res.startsWith("ERROR"), "sealing worked", res);
+    check(res === `Sealed: your passkey stands behind everything up to #${head0}. History is ticked off too.`, `it says 'Sealed: your passkey stands behind everything up to #${head0}. History is ticked off too.'`, res);
+    check((await ana.passkeys()).signCount === sb.signCount + 1, "one passkey signature");
+    const g = await ok(anaMcp2, "chit_group");
+    const m1 = (g.data.members as Json[]).find((m) => m.id === "m1");
+    check(m1?.confirmed_seq === head0 && g.data.head_seq === head0 + 1, `the record: one confirm event (#${head0 + 1}), Ana's confirmed_seq ${head0}`, { m1, head: g.data.head_seq });
+    const last = (await ok(anaMcp2, "chit_record", { after_seq: head0, limit: 5 })).data.events as Json[];
+    check(last.length === 1 && last[0].type === "confirm" && last[0].sig?.alg === "webauthn", "the event is the same 'confirm' as before, signed with the passkey", last.map((e) => ({ type: e.type, alg: e.sig?.alg })));
+    const marks = { dinner: await markOf(ana, d.dinnerSeq), cash: await markOf(ana, d.cashSeq), ben: await markOf(ana, museum) };
+    check(marks.dinner === "sealed by you" && marks.cash === "sealed by you" && marks.ben === "logged by assistant", "Ana's assistant's rows now say 'sealed by you'; Ben's still 'logged by assistant'", marks);
+    const members = await secText(ana, "Members");
+    check(new RegExp(`Ana\\s*YOU\\s*ADMIN\\s*joined · sealed up to #${head0}`, "i").test(members), `Members: Ana sealed up to #${head0}`, members);
+    check(!(await ana.eval<boolean>("!!document.querySelector('.history-sec .trow > .tick')")), "sealing ticked History off too");
+    await reviewShot(ana, "sealed");
   });
 
   // ------------------------------------------------------------ a connector link that runs out soon
@@ -2103,6 +2417,220 @@ async function stepD(ctx: Ctx, s: Seen): Promise<void> {
   });
 }
 
+// ---------------------------------------------------------------- market rates on (a second server, in this process)
+
+/**
+ * The public rate source for the rates-on run, faked: one fixed USD-based table for every day (1 USD = 950 CLP), the
+ * latest table the same. `stalled`: no answer at all; a request ends only when its own timeout aborts it. Nothing
+ * here reaches the network; the server under test gets it as its fetch (StartOptions.marketFetch), no env var.
+ */
+function fakeRateSource() {
+  const state = { stalled: false, asked: [] as string[] };
+  const usd: Record<string, number> = { usd: 1, clp: 950, eur: 0.95, ars: 1450 };
+  for (let i = 0; i < 100; i++) usd[`x${String.fromCharCode(97 + Math.floor(i / 26))}${String.fromCharCode(97 + (i % 26))}`] = 2 + i;
+  const fetchImpl = ((url: unknown, init?: RequestInit) => {
+    const u = String(url);
+    state.asked.push(u);
+    if (state.stalled) {
+      return new Promise<Response>((_, reject) => {
+        init?.signal?.addEventListener("abort", () => reject(init.signal!.reason), { once: true });
+      });
+    }
+    if (u === "https://open.er-api.com/v6/latest/USD") {
+      const rates = Object.fromEntries(Object.entries(usd).map(([k, v]) => [k.toUpperCase(), v]));
+      return Promise.resolve(new Response(JSON.stringify({ result: "success", base_code: "USD", time_last_update_unix: Math.floor(Date.now() / 1000), rates })));
+    }
+    const day = /currency-api@(\d{4}-\d{2}-\d{2})\//.exec(u)?.[1] ?? /^https:\/\/(\d{4}-\d{2}-\d{2})\.currency-api\.pages\.dev\//.exec(u)?.[1];
+    return Promise.resolve(day ? new Response(JSON.stringify({ date: day, usd })) : new Response("Not found", { status: 404 }));
+  }) as typeof fetch;
+  return { state, fetchImpl };
+}
+
+/** 1 CLP in USD at 950 CLP per USD, as the fx format writes it (12 significant digits). */
+const CLP_USD = "0.00105263157895";
+const DAY_SOURCE = "market rate (fawazahmed0 currency-api)";
+const LOCAL_DAY = "(() => { const d = new Date(); return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0'); })()";
+
+let ratesRunning: Running | null = null;
+
+/** Every request a phone makes (for "nothing leaves this server"), and CSP violations the page itself sees. */
+async function watchRequests(p: Phone): Promise<Array<{ url: string; referrerPolicy: string }>> {
+  const seen: Array<{ url: string; referrerPolicy: string }> = [];
+  p.cdp.on((msg) => {
+    if (msg.sessionId === p.sessionId && msg.method === "Network.requestWillBeSent") seen.push({ url: msg.params.request.url, referrerPolicy: msg.params.request.referrerPolicy ?? "" });
+  });
+  await p.send("Network.enable");
+  await p.send("Page.addScriptToEvaluateOnNewDocument", {
+    source: "window.__csp = []; document.addEventListener('securitypolicyviolation', (e) => window.__csp.push(e.violatedDirective + ' ' + e.blockedURI));",
+  });
+  return seen;
+}
+
+/** The dashboard is drawn and checked (no taps: the view stays as the page chose it). */
+function ratesReady(p: Phone): Promise<string> {
+  return p.waitFor<string>(
+    "(() => { const b = document.querySelector('.badge'); return b && !document.querySelector('#app > .loading') ? b.innerText.replace(/\\s+/g, ' ').trim() : null; })()",
+    "the dashboard to finish checking",
+    30_000,
+  );
+}
+
+async function ratesFlow(ctx: Ctx, tmp: string): Promise<void> {
+  const src = fakeRateSource();
+  const port = await freePort();
+  const origin = `http://localhost:${port}`;
+  const createKey = randomText(40);
+  ratesRunning = await step(`r0. a second server with market rates on (in this process, a fixed day table, no network) on ${origin}`, () =>
+    startInProcess({
+      port,
+      host: "127.0.0.1",
+      dbPath: join(tmp, "rates.sqlite"),
+      publicOrigin: origin,
+      createKey,
+      marketFetch: src.fetchImpl,
+      autoRate: true,
+      mainCurrencyWrites: true,
+      log: (l) => serverLog.push(JSON.stringify(l)),
+    }),
+  );
+  // the earlier steps' phones are done: closed first (with a dozen windows open, a new page's animation frames stop
+  // after a few, and a tap that waits for them hangs); what their consoles said is kept for the report
+  for (const p of ctx.phones) await ctx.cdp.send("Target.disposeBrowserContext", { browserContextId: p.contextId }).catch(() => {});
+  const ana = await openPhone(ctx, "Ana (rates on)");
+  const ben = await openPhone(ctx, "Ben (rates on)");
+  const seenAna = await watchRequests(ana);
+  const seenBen = await watchRequests(ben);
+  const offServer = () => [...seenAna, ...seenBen].map((r) => r.url).filter((u) => !u.startsWith(`${origin}/`) && !/^(about:|data:|blob:)/.test(u));
+  const quiet = async (what: string) => {
+    check(ana.errors.length === 0 && ben.errors.length === 0, `${what}: no console error or warning on either phone`, [...ana.errors, ...ben.errors]);
+    const csp = [...(await ana.eval<string[]>("window.__csp || []")), ...(await ben.eval<string[]>("window.__csp || []"))];
+    check(csp.length === 0, `${what}: no CSP violation`, csp);
+    check(offServer().length === 0, `${what}: no request to any host but this server`, offServer());
+  };
+
+  const r1 = await step("r1. Ana creates 'Valparaiso' with main currency USD on the rates-on server; Ben joins; both pages load with no console error, no CSP violation, no request off the server", async () => {
+    await ana.goto(`${origin}/new#${createKey}`);
+    await ana.waitFor("(() => { const i = document.getElementById('g-cur'); return !!document.querySelector('#g-name') && !!i && !i.closest('.field').hidden; })()", "the create form with 'Main currency'");
+    await ana.type("#g-name", "Valparaiso");
+    await ana.type("#me-name", "Ana");
+    await ana.type("#g-cur", "USD");
+    await ana.tap({ button: "Create group" });
+    const link = await ana.waitFor<string>(errorOr("#app", "document.querySelector('.welcome .linkbox')?.textContent.trim() || null"), "the connector link after Create group", 30_000);
+    must(!link.startsWith("ERROR"), "creating the group worked", link);
+    const dash = await ana.eval<string>("location.href");
+    check(/^VERIFIED 1 record\b/i.test(await ratesReady(ana)), "the dashboard verifies");
+    const join = await dashInvite(ana, "Ben");
+    await ben.goto(join);
+    await ben.waitFor(hasButton("Join"), "the Join button");
+    await ben.tap({ button: "Join" });
+    const benLink = await ben.waitFor<string>(errorOr("#app", "document.querySelector('.welcome .linkbox')?.textContent.trim() || null"), "Ben's connector link after Join", 30_000);
+    must(!benLink.startsWith("ERROR"), "Ben joined", benLink);
+    await ratesReady(ben);
+    const cfg = (await (await fetch(`${origin}/api/config`)).json()) as Json;
+    check(cfg.auto_rate === true && cfg.market === true, "/api/config: auto_rate and market on", cfg);
+    await quiet("after loading");
+    return { link, dash };
+  });
+
+  const anaMcp = await connect(ctx, r1.link);
+  const today = await ana.eval<string>(LOCAL_DAY);
+  const recorded = async (seq: number): Promise<Json> => ((await ok(anaMcp, "chit_record", { after_seq: seq - 1, limit: 5 })).data.events as Json[]).find((e) => e.seq === seq);
+
+  await step("r2. Ana's assistant adds 'Taxi 19,000 CLP, split with Ben': the server records today's market rate into USD, marked automatic, and says so", async () => {
+    const taxi = await ok(anaMcp, "chit_add_expense", { desc: "Taxi", currency: "CLP", total: "19000", paid_by: "me", split_equally: ["me", "Ben"], confirmed: true });
+    must(taxi.data?.status === "recorded", "saved", taxi.text);
+    const day = taxi.data.entry.date;
+    check(same(taxi.data.entry.fx, [{ to: "USD", rate: CLP_USD, source: `${DAY_SOURCE}, ${day}, automatic` }]), "the entry carries the automatic fx item", taxi.data.entry.fx);
+    check(/19,000 CLP = 20\.00 USD at today's market rate \(automatic; say what the bank charged to replace it\)/.test(taxi.text), "the answer says '19,000 CLP = 20.00 USD at today's market rate (automatic …)'", taxi.text);
+  });
+
+  await step("r3. Ana adds 'Dinner by hand, 38,000 CLP' in the add form: the quiet line '≈ 40.00 USD at today's market rate' shows before signing; the signed entry carries the automatic rate; its card says so; the header total is in USD and equals chit_balances", async () => {
+    await ana.goto(r1.dash);
+    await ratesReady(ana);
+    const before = (await ok(anaMcp, "chit_group")).data.head_seq as number;
+    await ana.tap(".fab"); // the page opens on History: the round + adds from there
+    await ana.waitFor("document.querySelector('.add-card[open]') || null", "the add form to open");
+    await ana.type("#add-desc", "Dinner by hand");
+    await ana.type("#add-amt", "38000");
+    const picked = await ana.eval<boolean>("(() => { const c = document.getElementById('add-cur'); if (![...c.options].some((o) => o.value === 'CLP')) return false; c.value = 'CLP'; c.dispatchEvent(new Event('change')); return true; })()");
+    must(picked, "the form offers CLP (in use in the group)");
+    const line = await ana.waitFor<string>("(() => { const e = document.getElementById('add-auto'); return e && !e.hidden && e.textContent.trim() ? e.textContent.trim() : null; })()", "the quiet line under the amount");
+    check(line === "≈ 40.00 USD at today's market rate", "the quiet line before signing: '≈ 40.00 USD at today's market rate'", line);
+    check((await ok(anaMcp, "chit_group")).data.head_seq === before, "nothing signed yet");
+    const signs = (await ana.passkeys()).signCount;
+    await ana.tap({ button: "Add with my passkey" });
+    const said = await ana.waitFor<string>(errorOr(".add-card", "(() => { const t = document.getElementById('add-status')?.textContent.trim() ?? ''; return /^Added/.test(t) ? t : null; })()"), "the add form to finish", 30_000);
+    check(said === "Added: Dinner by hand, 38,000 CLP (40.00 USD at that day's market rate, recorded as automatic). It's in History under Today.", "the form says what it recorded", said);
+    check((await ana.passkeys()).signCount === signs + 1, "one passkey signature");
+    const seq = before + 1;
+    const ev = await recorded(seq);
+    check(ev?.type === "expense" && ev.sig?.alg === "webauthn" && ev.body.currency === "CLP" && ev.body.total === 38000, `#${seq}: an expense in CLP signed with Ana's passkey`, ev && { type: ev.type, alg: ev.sig?.alg, body: ev.body });
+    // a signed event's keys are in canonical (sorted) order
+    check(same(ev?.body.fx, [{ rate: CLP_USD, source: `${DAY_SOURCE}, ${today}, automatic`, to: "USD" }]), "the event carries the automatic fx item (today's market rate into USD)", ev?.body.fx);
+    const card = await ana.eval<string>(`document.getElementById('e${seq}')?.querySelector('.fx-auto')?.textContent.replace(/\\s+/g, ' ').trim() ?? ''`);
+    check(card.includes(`market rate, ${dayText(today)}, automatic`), `the card shows 'market rate, ${dayText(today)}, automatic'`, card);
+    const hero = await ana.eval<string>("document.querySelector('.standing .st-amt')?.textContent.replace(/\\s+/g, ' ').trim() ?? ''");
+    const bal = await ok(anaMcp, "chit_balances");
+    const net = netMap(bal.data.converted?.net ?? []);
+    const conv = await readConverted(ana);
+    check(bal.data.converted?.currency === "USD" && / USD$/.test(hero), "the header total is in USD, as chit_balances", { hero, server: bal.data.converted?.currency });
+    check(Number(hero.replace(/[^0-9]/g, "")) === Math.abs(net.Ana ?? NaN) && net.Ana === 3000, "the header's number = Ana's total in chit_balances (30.00 USD)", { hero, net });
+    check(conv?.cur === "USD" && same(conv.net, net), "page USD balances = chit_balances", { page: conv?.net, server: net });
+  });
+
+  await step("r4. Ana taps 'Mark paid' on 'Ben → you' (28,500 CLP, Each currency): the row says '≈ 30.00 USD at today's market rate' before signing; the payment carries the automatic rate; everyone is even", async () => {
+    await ana.eval("(() => { document.querySelector('#show-in [data-cur=\"\"]').click(); return true; })()");
+    const row = await ana.waitFor<Json>(
+      `(() => { ${PAGE_HELPERS} const li = [...document.querySelectorAll('ul.transfers > li.transfer.markable')].find((l) => l.dataset.cur === 'CLP'); if (!li) return null; li.querySelector('.t-mark').setAttribute('data-e2e', 'mark-paid-r'); return { text: li.querySelector(':scope > .amt').textContent.replace(/\\s+/g, ' ').trim(), amount: amt(li.querySelector(':scope > .amt').textContent) }; })()`,
+      "the CLP row in Settle up",
+    );
+    check(row.amount === 28500, "Ben owes Ana 28,500 CLP", row);
+    const before = (await ok(anaMcp, "chit_group")).data.head_seq as number;
+    await ana.tap('[data-e2e="mark-paid-r"]');
+    const line = await ana.waitFor<string>("document.querySelector('.transfer.paying .t-auto')?.textContent.trim() || null", "the quiet line in the confirm");
+    check(line === "≈ 30.00 USD at today's market rate", "the confirm shows '≈ 30.00 USD at today's market rate'", line);
+    await ana.tap({ button: "Save with my passkey", within: ".transfer.paying" });
+    const said = await ana.waitFor<string>(errorOr(".settle-sec", "document.querySelector('.settle-sec > .status.ok')?.textContent.trim() || null"), "the payment to be saved", 30_000);
+    check(said === `Saved: Ben paid you ${row.text}. It's in History under Today.`, "the line under Settle up", said);
+    const ev = await recorded(before + 1);
+    check(ev?.type === "payment" && ev.body.currency === "CLP" && ev.body.amount === 28500 && ev.body.from === "m2" && ev.body.to === "m1", "a payment Ben to Ana, 28,500 CLP", ev?.body);
+    check(same(ev?.body.fx, [{ rate: CLP_USD, source: `${DAY_SOURCE}, ${today}, automatic`, to: "USD" }]), "the payment carries the automatic fx item", ev?.body.fx);
+    const bal = await ok(anaMcp, "chit_balances");
+    const nets = [...((bal.data.converted?.net ?? []) as Json[]), ...((bal.data.currencies ?? []) as Json[]).flatMap((c) => c.net as Json[])];
+    check(nets.every((r) => r.amount === 0), "chit_balances: everyone even", { converted: bal.data.converted, currencies: bal.data.currencies });
+    const rates = [...seenAna, ...seenBen].filter((r) => r.url.startsWith(`${origin}/api/rates`));
+    check(rates.length > 0 && rates.every((r) => r.referrerPolicy === "no-referrer"), "the page asked its own server for the day's table, with no referrer", rates.slice(0, 4));
+    await quiet("after both writes");
+  });
+
+  await step("r5. The rate source stalls (never answers): an expense added by hand saves without a rate within about 3 s and says 'No market rate right now'; an assistant's write the same", async () => {
+    src.state.stalled = true;
+    const before = (await ok(anaMcp, "chit_group")).data.head_seq as number;
+    const day = new Date(Date.parse(`${today}T00:00:00Z`) - 4 * 86_400_000).toISOString().slice(0, 10); // a day nobody asked for yet
+    await ana.eval("(() => { const f = document.querySelector('.add-card'); if (!f.open) f.querySelector('summary').click(); return true; })()");
+    await ana.type("#add-desc", "Bus by hand");
+    await ana.type("#add-amt", "4750");
+    await ana.eval(`(() => { const c = document.getElementById('add-cur'); c.value = 'CLP'; c.dispatchEvent(new Event('change')); const d = document.getElementById('add-day'); d.value = ${JSON.stringify(day)}; d.dispatchEvent(new Event('change')); return true; })()`);
+    await ana.waitFor(hasButton("Add with my passkey"), "the add button to be ready again (it says 'Added' for a moment)");
+    const started = Date.now();
+    await ana.tap({ button: "Add with my passkey" });
+    const said = await ana.waitFor<string>(errorOr(".add-card", "(() => { const t = document.getElementById('add-status')?.textContent.trim() ?? ''; return /^Added/.test(t) ? t : null; })()"), "the add form to finish", 30_000);
+    const took = Date.now() - started;
+    check(/^Added: Bus by hand, 4,750 CLP\. It's in History under [^.]+\. No market rate right now: saved without a rate; it shows at that day's rate\.$/.test(said), "it says 'No market rate right now: saved without a rate; it shows at that day's rate.'", said);
+    check(took < 4000, `saved in ${took} ms (budget 2.5 s, then the passkey)`);
+    const ev = await recorded(before + 1);
+    check(ev?.type === "expense" && ev.body.date === day && ev.body.fx === undefined, "the entry has no fx: saved exactly as without the automatic rate", ev?.body);
+    const t0 = Date.now();
+    const mcpDay = new Date(Date.parse(`${today}T00:00:00Z`) - 6 * 86_400_000).toISOString().slice(0, 10);
+    const snack = await ok(anaMcp, "chit_add_expense", { desc: "Snacks", currency: "CLP", total: "3800", paid_by: "me", split_equally: ["me", "Ben"], date: mcpDay, confirmed: true });
+    const mcpTook = Date.now() - t0;
+    check(snack.data?.status === "recorded" && snack.data.entry.fx === undefined, "the assistant's write: saved with no fx", snack.data?.entry);
+    check(/No automatic rate: (the market rate source did not answer in time|no market rate is known for \d{4}-\d{2}-\d{2} yet); saved without a rate\./.test(snack.text), "its answer says it was saved without a rate", snack.text);
+    check(mcpTook < 4000, `the assistant's write took ${mcpTook} ms`);
+    line("INFO", `   page ${took} ms, assistant ${mcpTook} ms; console after the stall: ${ana.errors.length ? ana.errors.join(" | ") : "nothing"}`);
+  });
+}
+
 // ---------------------------------------------------------------- main
 
 async function main(): Promise<void> {
@@ -2121,6 +2649,7 @@ async function main(): Promise<void> {
       await stopProcess(chrome.proc, "SIGTERM", 3000);
     }
     await stopProcess(ctx?.server ?? server);
+    if (ratesRunning) await ratesRunning.close().catch(() => {});
     rmSync(tmp, { recursive: true, force: true });
   };
   const onSignal = () => {
@@ -2153,7 +2682,35 @@ async function main(): Promise<void> {
       return c;
     });
     ctx = { origin: env.origin, env, cdp: chrome.cdp, phones: [], clients: [], server };
-    await flow(ctx);
+    if (process.env.E2E_ONLY !== "tabs") {
+      await flow(ctx);
+      await ratesFlow(ctx, tmp);
+    }
+    const c = ctx;
+    // the earlier phones are done: closed first, as before step r0 (a new page's animation frames stop otherwise)
+    for (const p of c.phones) await c.cdp.send("Target.disposeBrowserContext", { browserContextId: p.contextId }).catch(() => {});
+    await tabsFlow(
+      {
+        step,
+        check,
+        must,
+        line,
+        openPhone: (name) => openPhone(c, name),
+        connect: (link) => connect(c, link),
+        tool,
+        ok,
+        startServer,
+        stopProcess: (child) => stopProcess(child),
+        freePort,
+        randomText,
+        sleep,
+        dashboardReady: (p: PhoneLike) => dashboardReady(p as Phone),
+        dashInvite: (p: PhoneLike, name: string) => dashInvite(p as Phone, name),
+        errorOr,
+        hasButton,
+      },
+      tmp,
+    );
   } catch (err) {
     if (!(err instanceof StepFailed)) {
       failures++;

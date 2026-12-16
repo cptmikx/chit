@@ -11,6 +11,13 @@ export interface GroupStore {
   /** the group fingerprint (who is in, with which key) this phone last saw, and the head seq it saw it at: when the
    * fingerprint differs on a later load, the dashboard says who joined, was invited or left since that seq */
   group_fp?: { fp: string; seq: number };
+  /** a tab (two people, no group): the other person's name, whether it was closed, and the closed tab it was started
+   * fresh from. Absent for a group. */
+  tab?: { with: string; closed?: boolean; from?: string };
+  /** what the home list shows before the record is loaded again: where this phone's person stands, as last drawn */
+  summary?: { text: string; seq: number };
+  /** hidden from home by hand, at this head seq: a newer entry brings it back */
+  hidden?: number;
 }
 
 const PREFIX = "chit:g:";
@@ -110,14 +117,19 @@ export function forgetLink(key: string, group: string): void {
 }
 
 export function listGroups(): Array<{ group: string; name: string; viewKey: string }> {
-  const out: Array<{ group: string; name: string; viewKey: string }> = [];
+  return listAll().map(({ group, name, viewKey }) => ({ group, name, viewKey }));
+}
+
+/** Every group and tab this phone knows, with what it remembers of each (sorted by name). */
+export function listAll(): Array<{ group: string; name: string; viewKey: string; store: GroupStore }> {
+  const out: Array<{ group: string; name: string; viewKey: string; store: GroupStore }> = [];
   try {
     for (let i = 0; i < localStorage.length; i++) {
       const k = localStorage.key(i);
       if (!k || !k.startsWith(PREFIX)) continue;
       const group = k.slice(PREFIX.length);
       const g = loadGroup(group);
-      if (g) out.push({ group, name: g.name ?? "A group", viewKey: g.view_key });
+      if (g) out.push({ group, name: g.tab?.with ?? g.name ?? "A group", viewKey: g.view_key, store: g });
     }
   } catch {
     // ignore
@@ -186,5 +198,46 @@ export function keepMarket(m: KeptMarket): void {
     localStorage.setItem(MARKET, JSON.stringify(m));
   } catch {
     // private mode: the next load waits for /api/rates
+  }
+}
+
+// ---------------------------------------------------------------- each day's market rates (views, the automatic rate)
+
+const DAY_PREFIX = "chit:rates:";
+/** Past days' tables kept on this phone (a past day's table never changes); the oldest-fetched go first past this. */
+export const MARKET_KEPT_DAYS = 60;
+
+/** A past day's table this phone kept, or null. Only a real table of exactly that day counts. */
+export function keptDay(day: string): KeptMarket | null {
+  try {
+    const m = JSON.parse(localStorage.getItem(DAY_PREFIX + day) ?? "null") as (Partial<KeptMarket> & { at?: number }) | null;
+    if (!m || m.day !== day || typeof m.source !== "string" || typeof m.rates !== "object" || m.rates === null || Array.isArray(m.rates)) return null;
+    return { day: m.day, source: m.source, rates: m.rates };
+  } catch {
+    return null;
+  }
+}
+
+/** Keep a PAST day's table (today's may still change: never kept). At most MARKET_KEPT_DAYS days are kept. */
+export function keepDay(m: KeptMarket, now: number = Date.now()): void {
+  try {
+    if (m.day >= new Date(now).toISOString().slice(0, 10)) return;
+    const kept: Array<{ key: string; at: number }> = [];
+    for (let i = 0; i < localStorage.length; i++) {
+      const key = localStorage.key(i);
+      if (!key?.startsWith(DAY_PREFIX) || key === DAY_PREFIX + m.day) continue;
+      let at = 0;
+      try {
+        at = Number((JSON.parse(localStorage.getItem(key) ?? "{}") as { at?: unknown }).at) || 0;
+      } catch {
+        // unreadable: first to go
+      }
+      kept.push({ key, at });
+    }
+    kept.sort((a, b) => a.at - b.at);
+    for (const k of kept.slice(0, Math.max(0, kept.length - (MARKET_KEPT_DAYS - 1)))) localStorage.removeItem(k.key);
+    localStorage.setItem(DAY_PREFIX + m.day, JSON.stringify({ ...m, at: now }));
+  } catch {
+    // private mode or full: the next load asks the server again
   }
 }

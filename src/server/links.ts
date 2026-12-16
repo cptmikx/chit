@@ -37,6 +37,11 @@ export function dashboardLink(origin: string, group: string, viewKey: string): s
   return `${origin}/g/${group}#${viewKey}`;
 }
 
+/** The dashboard opened at its Notify me card (phone notifications); the view key stays in the fragment. */
+export function notifyLinkOf(origin: string, group: string, viewKey: string): string {
+  return `${origin}/g/${group}?notify=1#${viewKey}`;
+}
+
 /** `PUBLIC_ORIGIN` as given, without a trailing slash; must be an http(s) origin with no path. */
 export function normaliseOrigin(value: string): string {
   const url = new URL(value);

@@ -89,6 +89,47 @@ export function icon(name: keyof typeof PATHS | string, cls = "icon"): SVGSVGEle
   return svg;
 }
 
+// ------------------------------------------------------------------ the pencil: ticking off History (web/ticks.ts)
+
+/** A tick as a pencil makes it: a short dip, a long stroke up and away. */
+const PENCIL_TICK = "M4.6 12.9c1.4.8 2.7 2.2 3.8 4.2C10.8 11.6 14.6 7.4 19.8 4.6";
+
+function svgEl<K extends keyof SVGElementTagNameMap>(tag: K, attrs: Record<string, string>): SVGElementTagNameMap[K] {
+  const el = document.createElementNS(SVG, tag);
+  for (const [k, v] of Object.entries(attrs)) el.setAttribute(k, v);
+  return el;
+}
+
+/** The person's own mark: a pencil tick (pathLength 1, so CSS can draw it in). */
+export function pencilTick(cls: string): SVGSVGElement {
+  const svg = svgEl("svg", { viewBox: "0 0 24 24", "aria-hidden": "true", focusable: "false", class: cls });
+  svg.appendChild(svgEl("path", { d: PENCIL_TICK, pathLength: "1" }));
+  return svg;
+}
+
+/** The quiet round target on a row not ticked off yet; the tick waits inside it, shown on hover and focus. */
+export function tickTarget(): SVGSVGElement {
+  const svg = svgEl("svg", { viewBox: "0 0 24 24", "aria-hidden": "true", focusable: "false", class: "tick-svg" });
+  // a halo of the card's paper keeps the ring apart from the kind tile it sits on
+  svg.append(
+    svgEl("circle", { cx: "12", cy: "12", r: "11.5", class: "tick-halo" }),
+    svgEl("circle", { cx: "12", cy: "12", r: "8.25", class: "tick-ring" }),
+    svgEl("path", { d: PENCIL_TICK, pathLength: "1", class: "tick-ghost", transform: "translate(3.6 3.6) scale(0.7)" }),
+  );
+  return svg;
+}
+
+/** "You've seen up to here": a pencil line drawn by hand across the list (stretched to any width, stroke unscaled). */
+export function pencilLine(): SVGSVGElement {
+  const svg = svgEl("svg", { viewBox: "0 0 240 8", preserveAspectRatio: "none", "aria-hidden": "true", focusable: "false", class: "seen-stroke" });
+  // the stroke, and a fainter second pass of the same hand (graphite never draws one clean line)
+  svg.append(
+    svgEl("path", { d: "M1 4.6C28 3.2 52 5.4 86 4.1S150 3 184 4.4 226 5.1 239 3.6", "vector-effect": "non-scaling-stroke" }),
+    svgEl("path", { d: "M4 5.4C40 4.5 72 3.7 112 4.8S192 5.3 236 4.1", "vector-effect": "non-scaling-stroke", class: "grain" }),
+  );
+  return svg;
+}
+
 // ------------------------------------------------------------------ brand
 
 /** The cobalt header band: icon + "Chit" wordmark, an optional control on the right, optional content below. */

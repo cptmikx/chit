@@ -3,8 +3,9 @@
  * integers, rates taken as given / derived from a bank charge / derived from the payer's cash sources. Every bad
  * input throws InputError with a sentence that says what to fix. Nothing here writes.
  */
-import { rateText } from "../core/show.ts";
+import { dayText, rateText } from "../core/show.ts";
 import { findMember } from "../core/chain.ts";
+import { autoFx, autoRateDay, autoTarget, isAutoRate, reservedSource, type DayTables } from "../core/convert.ts";
 import { BAD_TEXT_RE, canonical, nameKey } from "../core/codec.ts";
 import { ChainError } from "../core/errors.ts";
 import { liveLotSeq } from "../core/ledger.ts";
@@ -310,6 +311,8 @@ export interface When {
   timeIsNow: boolean;
   /** no date was given: the date is today where the person is */
   dateIsToday: boolean;
+  /** today's date where the person is (the zone given, else the group's last one, else UTC) */
+  today: string;
   /** preview lines: the day assumed when no time zone is known, and what could not be read */
   lines: string[];
   /** needs a look: a relative day ("yesterday") counted in UTC because no time zone is known */
@@ -381,7 +384,7 @@ export function whenOf(
     }
   }
   if (leftovers.length) lines.push(`Kept in the note as given (could not read it): ${leftovers.join("; ")}.`);
-  const out: When = { date, timeIsNow, dateIsToday, lines, warn, leftovers };
+  const out: When = { date, timeIsNow, dateIsToday, today: now.date, lines, warn, leftovers };
   if (time) out.time = time;
   if (end) out.end_date = end;
   if (tz) out.tz = tz;
@@ -638,6 +641,8 @@ export interface Notes {
   rate: string[];
   other: string[];
   warn: string[];
+  /** the automatic rate this build recorded, as the result shows it after "Rate: " */
+  auto?: string;
 }
 
 export function newNotes(): Notes {
@@ -896,6 +901,8 @@ export interface ExpenseArgs {
   imported?: string;
   /** who is speaking, when not the link's owner (see voiceOf) */
   said_by?: string;
+  /** chit_amend only, on the person's word: record the automatic rate of the corrected entry's day */
+  pin_rate?: boolean;
   allow_duplicate?: boolean;
   confirmed?: boolean;
   confirm_token?: string;
@@ -917,6 +924,87 @@ export interface Built<B> {
   timeIsNow: boolean;
   /** no date was given: it is today (a saved result then leaves the date out) */
   dateIsToday: boolean;
+  /** the day whose market table the automatic rate asked for (the entry's date); set whenever the rule applied */
+  autoDay?: string;
+  /** the currency the automatic rate was tried into in THIS build (whether or not a table was there) */
+  autoTo?: Currency;
+  /** the fx item THIS build computed from a market table: the only thing the confirm token and the double-send guard
+   * treat as automatic (never a source text, which a caller could write) */
+  auto?: Fx;
+}
+
+/** The automatic rate for one build: the market tables known for this call (AUTO_RATE on and a market present). */
+export interface AutoRates {
+  tables: DayTables;
+  /** the rate source did not answer within the write's budget: the entry is saved without a rate, and says so */
+  slow?: boolean;
+}
+
+/** What applyAuto did: the day and currency it tried, and the item it added (none without a table). */
+interface AutoDone {
+  day: string;
+  to: Currency;
+  fx?: Fx;
+}
+
+/** A rate the caller sends may not carry the automatic rate's label: only the server writes "…, automatic". */
+function refuseReserved(list: FxArg[] | undefined): void {
+  for (const [i, f] of (list ?? []).entries()) {
+    if (typeof f.source === "string" && reservedSource(f.source)) {
+      throw new InputError(`fx[${i}].source: that source text is reserved for the server's automatic rate; say where this rate came from (e.g. "Google Finance", "the bank's app").`);
+    }
+  }
+}
+
+/**
+ * The automatic rate (docs/DESIGN.md "The automatic rate"): an entry in another currency than the group's main
+ * currency, with no rate of its own after the other ways (what the bank charged, cash, a rate the person gave) and not
+ * imported history, records the market rate of ITS day into the main currency: {to, rate, source "market rate
+ * (<provider>), <day>, automatic"}. With no table for that day (none known yet, the source down) nothing is added and
+ * the result says so; with a currency missing from the table, nothing (as before). `forced`: chit_amend pin_rate, the
+ * person asked: anything that stops it is an error. Returns what it tried (undefined: the rule does not apply).
+ */
+function applyAuto(
+  state: State,
+  body: ExpenseBody | PaymentBody,
+  amount: Minor,
+  today: string,
+  auto: AutoRates,
+  notes: Notes,
+  forced: string | undefined,
+): AutoDone | undefined {
+  const to = autoTarget(state, body);
+  if (to === undefined) {
+    if (forced === undefined) return undefined;
+    if (body.imported !== undefined) throw new InputError(`${forced} is imported history; it keeps its record as it came (give fx to set a rate by hand).`);
+    if (body.fx?.length) throw new InputError(`${forced} already has a rate of its own (${rateText(body.currency, body.fx[0]!.rate, body.fx[0]!.to)}); nothing to pin.`);
+    throw new InputError(`${forced} is in the group's main currency (or there is none yet); nothing to pin.`);
+  }
+  const day = body.date;
+  const table = auto.tables(day);
+  const got = autoFx(table, body.currency, to, amount, day);
+  if (!got) {
+    const why = table
+      ? `the market table of ${day} has no ${body.currency} or ${to} rate`
+      : auto.slow
+        ? "the market rate source did not answer in time"
+        : `no market rate is known for ${day} yet`;
+    if (forced !== undefined) throw new InputError(`${forced}: nothing pinned: ${why}.`);
+    // a table missing a currency adds nothing, as before; a day with no table (or no answer in time) is said
+    if (!table) notes.other.push(`No automatic rate: ${why}; saved without a rate. Give a rate if the person has one; views show it at that day's market rate once it is known.`);
+    return { day, to };
+  }
+  body.fx = [got.fx];
+  const when = day === today ? "today's market rate" : `the market rate of ${dayText(day)}`;
+  const line = `${rateText(body.currency, got.fx.rate, to)} (${got.fx.source}); ${money(amount, body.currency)} = ${money(got.converted, to)} at ${when} (automatic; say what the bank charged to replace it)`;
+  notes.rate.push(`Rate: ${line}`);
+  notes.auto = line;
+  return { day, to, fx: got.fx };
+}
+
+/** Built's automatic-rate fields from what applyAuto did. */
+function autoFields(done: AutoDone | undefined): Pick<Built<unknown>, "autoDay" | "autoTo" | "auto"> {
+  return done ? { autoDay: done.day, autoTo: done.to, ...(done.fx ? { auto: done.fx } : {}) } : {};
 }
 
 function sum(list: Share[]): Minor {
@@ -1024,6 +1112,7 @@ function keptFx(
   cur: Currency,
   paid: Share[],
   notes: Notes,
+  date: string,
 ): Fx[] | undefined {
   if (!old.fx?.length) return undefined;
   if (cur !== old.currency) {
@@ -1039,7 +1128,21 @@ function keptFx(
   );
   const out: Fx[] = [];
   for (const f of old.fx) {
-    if (f.lots?.length || f.charged !== undefined) {
+    if (isAutoRate(f) && autoRateDay(f) !== date) {
+      // the entry moved to another day: its automatic rate was that other day's; the new day's is looked up afresh
+      notes.other.push(`Note: the automatic rate of #${n} was the market rate of ${dayText(autoRateDay(f) ?? "")}; the date moved, so it is not carried over.`);
+    } else if (isAutoRate(f)) {
+      // the automatic rate stays exactly as recorded: a fix that says nothing about rates never re-prices an entry at
+      // a newer market rate (it is the rate of the entry's day, not of the day it is fixed)
+      let converted: Minor;
+      try {
+        converted = convertMinor(amount, cur, f.to, f.rate);
+      } catch {
+        throw new InputError(`the automatic rate of #${n} (${rateText(cur, f.rate, f.to)}) makes ${money(amount, cur)} too large in ${f.to}; send fx for this correction.`);
+      }
+      out.push({ to: f.to, rate: f.rate, source: f.source });
+      notes.rate.push(`Rate: ${rateText(cur, f.rate, f.to)}, the automatic market rate of ${dayText(autoRateDay(f) ?? "")} kept from #${n}: ${money(amount, cur)} = ${money(converted, f.to)}.`);
+    } else if (f.lots?.length || f.charged !== undefined) {
       const what = f.lots?.length ? "cash" : "what was charged";
       if (samePayers(oldPaid, paid)) {
         out.push(JSON.parse(JSON.stringify(f)) as Fx);
@@ -1067,7 +1170,7 @@ function keptFx(
  * send none; a total that changes without being given needs a look), and its split (when the total is unchanged; a
  * new total re-splits a split the equal split wrote among the same people, anything else needs a split).
  */
-export function buildExpense(state: State, actor: MemberId, args: ExpenseArgs, nowMs: number): Built<ExpenseBody> {
+export function buildExpense(state: State, actor: MemberId, args: ExpenseArgs, nowMs: number, auto?: AutoRates): Built<ExpenseBody> {
   const notes = newNotes();
   const n = args.replaces;
   const oldEntry = n !== undefined ? (liveEntry(state, n, "expense") as Extract<Entry, { kind: "expense" }>) : undefined;
@@ -1232,7 +1335,10 @@ export function buildExpense(state: State, actor: MemberId, args: ExpenseArgs, n
   if (when.tz) body.tz = when.tz;
   if (items) body.items = items;
   const payers = paid.map((p) => p.m);
-  const fx = old && args.fx === undefined ? keptFx(state, old, old.paid, n!, cur, paid, notes) : resolveFx(state, args.fx, cur, total, payers, n, notes);
+  if (args.pin_rate && args.fx !== undefined) throw new InputError("give either fx (a rate of your own) or pin_rate (the market rate of the entry's day), not both.");
+  if (args.pin_rate && old?.imported !== undefined) throw new InputError(`#${n} is imported history; it keeps its record as it came (give fx to set a rate by hand).`);
+  refuseReserved(args.fx);
+  const fx = old && args.fx === undefined ? keptFx(state, old, old.paid, n!, cur, paid, notes, when.date) : resolveFx(state, args.fx, cur, total, payers, n, notes);
   if (fx) body.fx = fx;
   const note = noteOf(args.note !== undefined ? args.note : old?.note, when.leftovers);
   if (note) body.note = note;
@@ -1240,7 +1346,25 @@ export function buildExpense(state: State, actor: MemberId, args: ExpenseArgs, n
   const imported = importedOf(args.imported);
   if (imported) body.imported = imported;
   if (voice.said_by) body.said_by = voice.said_by;
-  return { body, notes, timeIsNow: when.timeIsNow, dateIsToday: when.dateIsToday };
+  const done = auto && autoApplies(args, old, cur, when.date) ? applyAuto(state, body, total, when.today, auto, notes, args.pin_rate ? `#${n}` : undefined) : undefined;
+  return { body, notes, timeIsNow: when.timeIsNow, dateIsToday: when.dateIsToday, ...autoFields(done) };
+}
+
+/**
+ * Whether the automatic rate is tried: a new entry that sends no rate (fx left out or empty); a correction only when
+ * it sends no fx and moves the entry into another currency (the old rate, of the other currency, is dropped) or moves
+ * an entry with an automatic rate to another day (that rate was the other day's), or when the person asked to pin it
+ * (pin_rate). A correction that says nothing about rates otherwise keeps the rates it had, and one that sends fx (even
+ * []) has said what it wants.
+ */
+function autoApplies(args: { fx?: FxArg[]; pin_rate?: boolean }, old: { currency: Currency; fx?: Fx[]; imported?: string } | undefined, cur: Currency, date: string): boolean {
+  if (args.pin_rate) return args.fx === undefined;
+  if (!old) return args.fx === undefined || args.fx.length === 0;
+  if (args.fx !== undefined) return false;
+  // imported history never gets one, also through a correction (which, as before this rule, does not keep `imported`)
+  if (old.imported !== undefined) return false;
+  // a new currency, or an automatic rate of another day than the entry's (the date moved): looked up afresh
+  return cur !== old.currency || !!old.fx?.some((f) => isAutoRate(f) && autoRateDay(f) !== date);
 }
 
 /**
@@ -1270,6 +1394,8 @@ export interface PaymentArgs {
   imported?: string;
   /** who is speaking, when not the link's owner (see voiceOf) */
   said_by?: string;
+  /** chit_amend only, on the person's word: record the automatic rate of the corrected payment's day */
+  pin_rate?: boolean;
   allow_duplicate?: boolean;
   confirmed?: boolean;
   confirm_token?: string;
@@ -1280,7 +1406,7 @@ export interface PaymentArgs {
  * currency, amount (same currency), date, time, note, its looked-up rate (one from what was charged or from cash
  * only when the amount is unchanged).
  */
-export function buildPayment(state: State, actor: MemberId, args: PaymentArgs, nowMs: number): Built<PaymentBody> {
+export function buildPayment(state: State, actor: MemberId, args: PaymentArgs, nowMs: number, auto?: AutoRates): Built<PaymentBody> {
   const notes = newNotes();
   const n = args.replaces;
   const oldEntry = n !== undefined ? liveEntry(state, n, "payment") : undefined;
@@ -1309,9 +1435,12 @@ export function buildPayment(state: State, actor: MemberId, args: PaymentArgs, n
   notes.warn.push(...when.warn, ...unreadWarn(when.leftovers));
   const body: PaymentBody = { from, to, currency: cur, amount, date: when.date };
   if (when.time) body.time = when.time;
+  if (args.pin_rate && args.fx !== undefined) throw new InputError("give either fx (a rate of your own) or pin_rate (the market rate of the payment's day), not both.");
+  if (args.pin_rate && old?.imported !== undefined) throw new InputError(`#${n} is imported history; it keeps its record as it came (give fx to set a rate by hand).`);
+  refuseReserved(args.fx);
   const fx =
     old && args.fx === undefined
-      ? keptFx(state, old, [{ m: old.from, amt: old.amount }], n!, cur, [{ m: from, amt: amount }], notes)
+      ? keptFx(state, old, [{ m: old.from, amt: old.amount }], n!, cur, [{ m: from, amt: amount }], notes, when.date)
       : resolveFx(state, args.fx, cur, amount, [from], n, notes);
   if (fx) body.fx = fx;
   const note = noteOf(args.note !== undefined ? args.note : old?.note, when.leftovers);
@@ -1320,7 +1449,8 @@ export function buildPayment(state: State, actor: MemberId, args: PaymentArgs, n
   const imported = importedOf(args.imported);
   if (imported) body.imported = imported;
   if (voice.said_by) body.said_by = voice.said_by;
-  return { body, notes, timeIsNow: when.timeIsNow, dateIsToday: when.dateIsToday };
+  const done = auto && autoApplies(args, old, cur, when.date) ? applyAuto(state, body, amount, when.today, auto, notes, args.pin_rate ? `#${n}` : undefined) : undefined;
+  return { body, notes, timeIsNow: when.timeIsNow, dateIsToday: when.dateIsToday, ...autoFields(done) };
 }
 
 export interface CashArgs {
@@ -1393,9 +1523,25 @@ function sameShares(a: Share[], b: Share[]): boolean {
 
 /** Each rate as the currency it converts to and its kind (cash, charged, looked up), sorted (the order they were sent
  * in says nothing): a draw on cash is priced by what was drawn before it, so the rate itself can differ for the same
- * expense sent twice. */
-function fxKinds(fx: Fx[] | undefined): string[] {
-  return (fx ?? []).map((f) => `${f.to}:${f.lots?.length ? "cash" : f.charged !== undefined ? "charged" : "rate"}`).sort();
+ * expense sent twice. `autoInto`: the build tried the automatic rate into that currency (Built.autoTo, known from the
+ * build itself, never from a source text): a plain rate into it counts for nothing on either side, since the same call
+ * sent again a little later may meet a refreshed table (another rate) or none at all; it is the same entry either way. */
+function fxKinds(fx: Fx[] | undefined, autoInto?: Currency): string[] {
+  return (fx ?? [])
+    .map((f) => `${f.to}:${f.lots?.length ? "cash" : f.charged !== undefined ? "charged" : "rate"}`)
+    .filter((k) => k !== `${autoInto}:rate`)
+    .sort();
+}
+
+/**
+ * What a confirm_token hashes for an entry: its body, a time of "now" left out (a minute passing refuses nothing), and
+ * the automatic rate THIS build computed (`auto`, by identity) as its target only: the table may refresh between the
+ * preview and the yes; the rate the record gets is still that day's market rate, said in the result. Every other fx
+ * item, whatever its source says, is hashed with all its values.
+ */
+export function tokenBody(body: ExpenseBody | PaymentBody, timeIsNow: boolean, auto?: Fx): unknown {
+  const fx = body.fx?.map((f) => (auto !== undefined && f === auto ? { to: f.to, automatic: true } : f));
+  return { ...body, ...(timeIsNow ? { time: undefined } : {}), ...(fx ? { fx } : {}) };
 }
 
 /**
@@ -1403,8 +1549,8 @@ function fxKinds(fx: Fx[] | undefined): string[] {
  * what, when, how much. Note, time, category, place and where it came from aside. `guard` (a double send from one
  * chat) also compares the kinds of rate and what it corrects.
  */
-function matchKey(kind: Entry["kind"], body: ExpenseBody | PaymentBody, guard: boolean): string {
-  const extra = guard ? [fxKinds(body.fx), body.replaces ?? 0] : [];
+function matchKey(kind: Entry["kind"], body: ExpenseBody | PaymentBody, guard: boolean, autoInto?: Currency): string {
+  const extra = guard ? [fxKinds(body.fx, autoInto), body.replaces ?? 0] : [];
   if (kind === "expense") {
     const b = body as ExpenseBody;
     const paid = [...b.paid].sort((x, y) => (x.m < y.m ? -1 : x.m > y.m ? 1 : 0)).map((s) => [s.m, s.amt]);
@@ -1422,11 +1568,18 @@ function sameEntry(kind: Entry["kind"], a: ExpenseBody | PaymentBody, b: Expense
  * A double send: a live entry of the same kind, by the same actor, logged in the last 10 minutes, that is the same
  * expense or payment (matchKey with the guard's fields, then the shares).
  */
-export function duplicateOf(state: State, actor: MemberId, kind: Entry["kind"], body: ExpenseBody | PaymentBody, nowMs: number): Entry | undefined {
-  const key = matchKey(kind, body, true);
+export function duplicateOf(
+  state: State,
+  actor: MemberId,
+  kind: Entry["kind"],
+  body: ExpenseBody | PaymentBody,
+  nowMs: number,
+  autoInto?: Currency,
+): Entry | undefined {
+  const key = matchKey(kind, body, true, autoInto);
   const since = new Date(nowMs - DUPLICATE_WINDOW_MS).toISOString();
   return state.entries.find(
-    (e) => e.kind === kind && e.actor === actor && !e.voided && e.ts >= since && matchKey(e.kind, e.body, true) === key && sameEntry(kind, e.body, body),
+    (e) => e.kind === kind && e.actor === actor && !e.voided && e.ts >= since && matchKey(e.kind, e.body, true, autoInto) === key && sameEntry(kind, e.body, body),
   );
 }
 

@@ -39,12 +39,12 @@ function fail(code: Code, message: string): never {
   throw new ChainError(code, message);
 }
 
-const TYPES = ["genesis", "invite", "join", "delegate", "revoke", "remove_member", "expense", "payment", "void", "assumption", "cash", "confirm", "box", "unbox"];
+const TYPES = ["genesis", "invite", "join", "delegate", "revoke", "remove_member", "expense", "payment", "void", "assumption", "cash", "confirm", "box", "unbox", "close"];
 const EVENT_KEYS = ["v", "group", "seq", "prev", "ts", "actor", "type", "body", "sig"];
 /** Signed by the person's passkey, never by a session key: who is in the group and with which key, which session
  * keys and device boxes exist, and confirmations. So whoever holds the store (or a connector link) cannot change
  * membership, or add a key that receives the group's read keys. */
-const PASSKEY_ONLY = new Set(["genesis", "join", "delegate", "invite", "remove_member", "confirm", "box"]);
+const PASSKEY_ONLY = new Set(["genesis", "join", "delegate", "invite", "remove_member", "confirm", "box", "close"]);
 /** Live device boxes one member may have at a time (bounds the size of a key rotation). */
 const MAX_LIVE_BOXES = 16;
 const MEMBER_RE = /^m[1-9][0-9]*$/;
@@ -232,7 +232,7 @@ function checkOrigin(origin: unknown, rpId: unknown): void {
 function checkBody(type: string, body: unknown, ts: string): void {
   switch (type) {
     case "genesis": {
-      const o = fields(body, ["name", "origin", "rp_id", "admin_name", "passkey", "view_hash"], ["session", "main_currency"], "genesis");
+      const o = fields(body, ["name", "origin", "rp_id", "admin_name", "passkey", "view_hash"], ["session", "main_currency", "tab"], "genesis");
       name(o.name, "name");
       name(o.admin_name, "admin_name");
       checkOrigin(o.origin, o.rp_id);
@@ -240,6 +240,19 @@ function checkBody(type: string, body: unknown, ts: string): void {
       bytes(o.view_hash, "view_hash", 32);
       if (o.session !== undefined) grant(o.session, ts, "session");
       if (o.main_currency !== undefined) mainCurrencyCode(o.main_currency);
+      if (o.tab !== undefined) {
+        // a tab: the other person, invited by the genesis itself
+        const t = fields(o.tab, ["name", "invite_key"], ["from"], "tab");
+        name(t.name, "tab.name");
+        bytes(t.invite_key, "tab.invite_key", 32);
+        if (t.from !== undefined) {
+          // a fresh start: the closed tab it continues, and that tab's head at the close
+          const f = fields(t.from, ["group", "head"], [], "tab.from");
+          if (typeof f.group !== "string" || !GROUP_RE.test(f.group)) fail("bad_shape", "tab.from.group must be a group id");
+          bytes(f.head, "tab.from.head", 32);
+        }
+        if (nameKey(t.name as string) === nameKey(o.admin_name as string)) fail("duplicate", "tab.name must not be the creator's own name");
+      }
       return;
     }
     case "invite": {
@@ -301,6 +314,9 @@ function checkBody(type: string, body: unknown, ts: string): void {
       return;
     case "confirm":
       fields(body, [], [], "confirm"); // empty: the signature commits to `prev`, i.e. everything before
+      return;
+    case "close":
+      fields(body, [], [], "close"); // empty: the signature commits to `prev`, the whole tab as it stands
       return;
     case "box": {
       const o = fields(body, ["key", "label"], [], "box");
@@ -499,7 +515,13 @@ async function applyGenesis(e: SignedEvent): Promise<State> {
   if (!GROUP_RE.test(e.group)) fail("bad_shape", "group id must be 16..32 characters of A-Z a-z 0-9 _ -");
   const b = e.body;
   await checkSig(e, [], b.passkey, b.origin, b.rp_id);
+  if (b.tab && b.session && b.session.key === b.tab.invite_key) fail("duplicate", "the invite key is the session key");
+  if (b.tab?.from && b.tab.from.group === e.group) fail("bad_target", "a tab cannot start fresh from itself");
   const hash = await hashOf(e);
+  // a tab invites the other person at once: m2, invited by the genesis (seq 1), not joined yet
+  const other: Member[] = b.tab
+    ? [{ id: "m2", name: b.tab.name, admin: false, passkey: null, pkh: null, invited_seq: 1, joined_seq: null, removed_seq: null, confirmed_seq: null }]
+    : [];
   return {
     group: e.group,
     name: b.name,
@@ -519,15 +541,19 @@ async function applyGenesis(e: SignedEvent): Promise<State> {
         removed_seq: null,
         confirmed_seq: 1, // the passkey signed the genesis itself
       },
+      ...other,
     ],
     sessions: b.session ? [{ ...b.session, member: "m1", granted_seq: 1, revoked_seq: null }] : [],
-    invites: [],
+    invites: b.tab ? [{ member: "m2", invite_key: b.tab.invite_key, seq: 1, used_seq: null }] : [],
     entries: [],
     cash: [],
     assumptions: [],
     together: [],
     // the creator's choice, when they made one; absent otherwise, so older groups fold to the same state
     ...(b.main_currency !== undefined ? { mainCurrency: b.main_currency } : {}),
+    // likewise: only a tab has the key
+    ...(b.tab ? { tab: true as const } : {}),
+    ...(b.tab?.from ? { tab_from: { group: b.tab.from.group, head: b.tab.from.head } } : {}),
   };
 }
 
@@ -539,6 +565,8 @@ export async function applyEvent(state: State | null, input: SignedEvent): Promi
 
   if (e.type === "genesis") fail("bad_seq", "genesis can only be the first event");
   if (e.group !== state.group) fail("bad_shape", `event is for group ${q(e.group)}, not this group`);
+  // a closed tab takes nothing more, ever: it stays readable as it is
+  if (state.closed) fail("not_authorised", `this tab was closed at #${state.closed.seq}: nothing more can be added`);
   // MAX_EVENTS bounds every sum of amounts below 2^53 (see money.ts MAX_MINOR); with the next check, seq <= MAX_EVENTS
   if (state.head.seq >= MAX_EVENTS) fail("bad_seq", `this group is full (${MAX_EVENTS} events): start a new one`);
   if (e.seq !== state.head.seq + 1) fail("bad_seq", `seq must be ${state.head.seq + 1}, got ${e.seq}`);
@@ -578,6 +606,8 @@ export async function applyEvent(state: State | null, input: SignedEvent): Promi
         next.invites = [...old, invite];
         break;
       }
+      // a tab stays two people: its genesis invited the other one; only that invite can be issued again (above)
+      if (state.tab) fail("not_authorised", "a tab is for two people: nobody else can be invited");
       const want = `m${state.members.length + 1}`;
       if (b.member !== want) fail("bad_shape", `the new member's id must be ${want}, got ${b.member}`);
       const key = nameKey(b.name);
@@ -637,6 +667,8 @@ export async function applyEvent(state: State | null, input: SignedEvent): Promi
       const s = state.sessions.find((x) => x.key === e.body.key);
       if (!s) fail("bad_target", "no session with that key");
       if (s.revoked_seq !== null) fail("bad_target", `that session was already revoked at #${s.revoked_seq}`);
+      // in a tab nobody has power over the other person's links: only their owner revokes them
+      if (s.member !== e.actor && state.tab) fail("not_authorised", "in a tab, only the link's owner can revoke it");
       if (s.member !== e.actor && !actor.admin) fail("not_authorised", "only the session's owner or the admin can revoke it");
       next.sessions = replaceWhere(state.sessions, (x) => x === s, (x) => ({ ...x, revoked_seq: e.seq }));
       break;
@@ -649,6 +681,8 @@ export async function applyEvent(state: State | null, input: SignedEvent): Promi
       if (!m) fail("unknown_member", `no member ${id}`);
       if (m.removed_seq !== null) fail("bad_target", `${id} was already removed`);
       if (id === "m1") fail("not_authorised", "the admin (m1) cannot be removed");
+      // a tab: the creator may cancel the invite before the other person joins; after that, nobody leaves
+      if (state.tab && m.joined_seq !== null) fail("not_authorised", "in a tab, nobody can be removed once they joined");
       next.members = replaceWhere(
         state.members,
         (x) => x.id === id,
@@ -751,6 +785,7 @@ export async function applyEvent(state: State | null, input: SignedEvent): Promi
       if (!owner) fail("bad_target", "no device box with that key");
       const box = owner.boxes!.find((b) => b.key === key)!;
       if (box.removed_seq !== null) fail("bad_target", `that box was already dropped at #${box.removed_seq}`);
+      if (owner.id !== e.actor && state.tab) fail("not_authorised", "in a tab, only the box's owner can drop it");
       if (owner.id !== e.actor && !actor.admin) fail("not_authorised", "only the box's owner or the admin can drop it");
       next.members = replaceWhere(
         state.members,
@@ -759,6 +794,12 @@ export async function applyEvent(state: State | null, input: SignedEvent): Promi
       );
       break;
     }
+
+    case "close":
+      // passkey-only (checkSig); the actor is joined and not removed (above): either person of the tab
+      if (!state.tab) fail("bad_target", "only a tab can be closed");
+      next.closed = { seq: e.seq, actor: e.actor, ts: e.ts };
+      break;
 
     case "assumption": {
       const b = e.body;
@@ -894,8 +935,11 @@ export function findMember(state: State, idOrName: string): Member {
   fail("unknown_member", `more than one member is called ${q(query)}; use the id`);
 }
 
-/** The session with this key if it is usable at `at`: not revoked, at < expires, its member not removed. */
+/** The session with this key if it is usable at `at`: not revoked, at < expires, its member not removed, the ledger
+ * not a closed tab. */
 export function activeSession(state: State, key: string, at: string): Session | null {
+  // a closed tab: no connector link works there any more
+  if (state.closed) return null;
   const s = state.sessions.find((x) => x.key === key);
   if (!s || s.revoked_seq !== null || !(at < s.expires)) return null;
   const m = state.members.find((x) => x.id === s.member);

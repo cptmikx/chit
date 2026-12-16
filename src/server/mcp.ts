@@ -25,7 +25,7 @@ import { b64, canonical, nameKey, sha256, utf8 } from "../core/codec.ts";
 import { signEventWithSeed } from "../core/crypto.ts";
 import { ChainError } from "../core/errors.ts";
 import { balances, cashLots, mainCurrencyOf, mergeNet, simplify, type MainCurrency } from "../core/ledger.ts";
-import { entryNet, rateFrom } from "../core/money.ts";
+import { convertMinor, entryNet, rateFrom } from "../core/money.ts";
 import type {
   AssumptionBody,
   B64,
@@ -43,6 +43,7 @@ import type {
   State,
   UnsignedEvent,
   VoidBody,
+  Voided,
 } from "../core/types.ts";
 import {
   alreadyRecorded,
@@ -68,9 +69,11 @@ import {
   voiceOf,
   type Built,
   type CashArgs,
+  type AutoRates,
   type ExpenseArgs,
   type Notes,
   type PaymentArgs,
+  tokenBody,
 } from "./build.ts";
 import {
   cashLotData,
@@ -98,10 +101,11 @@ import {
   whenText,
 } from "./format.ts";
 import { DUPLICATE_WINDOW_MS, IMPORTS_PER_HOUR, MAX_AMEND_CHANGES, MAX_IMPORT_ENTRIES, type WriteLimiter } from "./limits.ts";
-import { dashboardLink } from "./links.ts";
+import { dashboardLink, notifyLinkOf } from "./links.ts";
 import { StaleError, type Store } from "./store.ts";
-import type { RateTable } from "./rates.ts";
-import { allConverted, entryIn, marketRates, notConverted, nothingConverts, shareIn, viewIn, viewRatesLine, type ViewRates } from "./convert.ts";
+import { DAYS_PER_CALL, WRITE_BUDGET_MS, type Market, type RateTable } from "./rates.ts";
+import { allConverted, entryIn, marketDays, notConverted, nothingConverts, shareIn, viewIn, viewRatesLine, type DayTables, type ViewRates } from "./convert.ts";
+import { dayRange } from "../core/show.ts";
 
 export { InputError } from "./build.ts";
 
@@ -123,6 +127,18 @@ function andList(xs: string[]): string {
 const MULTI_BULLET =
   "\n- One connector link can be in several of the person's groups. chit_group then lists them, and every tool takes group (the group's name). On a link in several groups, always pass group on writes; if it is not clear which group the person means, ask once per chat. A write with no group goes to the default and always comes back as a preview first.";
 
+/** The same bullet once writes always name their ledger (TAB_WRITES on, or the link reaches a tab): no default write. */
+const MULTI_BULLET_STRICT =
+  "\n- One connector link can be in several of the person's ledgers: groups, and tabs (just the person and one friend). chit_group then lists them, and every tool takes group (a group's name, or for a tab the friend's name). On a link in several, every write must pass group: a write without it is refused and saves nothing. If it is not clear which one the person means, ask once per chat.";
+
+/** The bullet for tabs: which ledger an entry with one friend goes to (when the link reaches a tab, or TAB_WRITES is on). */
+const TAB_BULLET =
+  "\n- A tab is just the person and one friend, no group. An entry with anyone besides the two of them is never a tab entry. An entry with only that friend goes to their tab, unless they also share a group and the chat does not say which: then ask once.";
+
+/** The bullet for starting a tab (TAB_WRITES and MEMBER_TABS on). */
+const START_TAB_BULLET =
+  "\n- To log something with one friend the person has no tab with yet, call chit_start_tab with the friend's name: it gives a link for the person to open. Say, in one line: \"No tab with Dana yet. One Face ID: <link>. Say done and I'll log the lunch.\" (their friend, their thing). When they say done, log it with group set to the friend's name. Never start one on your own, and never for anyone who is not the friend they named.";
+
 /** The bullet for an assistant account several people share (only with SAID_BY_WRITES on). */
 const SHARED_BULLET =
   '\n- Shared assistant account: when the person says several people use this assistant account, or chit_group says the link is shared, work out who is typing from the chat itself (their name, how they speak of the others, what they said earlier) and pass said_by with that person\'s name when it is someone other than the link\'s owner; "I paid" and "my share" then mean that person. Never ask who is typing unless the entry would change who owes what between the people sharing the account AND they do not settle as one (chit_group lists parties in force); when unsure and it does not matter, leave said_by out.';
@@ -131,13 +147,26 @@ const SHARED_BULLET =
 const MAIN_BULLET =
   "\n- The main currency (what totals are shown in) is the group's choice: when the person says which currency they want totals in from now on, save it with chit_note main_currency (text in their words); never set or change it on your own.";
 
+/** Step (4) of the currency bullet: with the automatic rate on (AUTO_RATE), the server pins the day's market rate. */
+const NO_RATE_AUTO =
+  "(4) nothing: leave fx out; the server pins that day's market rate into the group's main currency by itself and says so. Never invent, estimate or remember a rate. Entries saved earlier with no rate are pinned only when the person asks for it: chit_amend with pin_rate: true per entry, never on your own initiative.";
+const NO_RATE_OFF = "(4) none. Never invent, estimate or remember a rate.";
+
+/** The bullet for phone notifications (only when the server has a VAPID key). */
+const NOTIFY_BULLET =
+  "\n- Phone notifications: only if the person asks to be told about new entries, point them to the Notify me card on the dashboard (notify_link from chit_group); one tap there turns them on for their phone. Never bring it up unasked.";
+
 /** The MCP `instructions` for one link: the shared-account bullet only when the tools take said_by; the
  * several-groups bullet when the server allows links in several groups or this link already is in several; the
- * main-currency bullet only when chit_note takes main_currency. */
-export function instructionsFor(o: { saidBy: boolean; multi: boolean; mainCurrency?: boolean }): string {
-  return INSTRUCTIONS_TEXT.replace("{{MULTI}}", o.multi ? MULTI_BULLET : "")
+ * main-currency bullet only when chit_note takes main_currency; step (4) of the currency bullet by AUTO_RATE. */
+export function instructionsFor(o: { saidBy: boolean; multi: boolean; mainCurrency?: boolean; autoRate?: boolean; tabs?: boolean; startTab?: boolean; notify?: boolean }): string {
+  // tabs (TAB_WRITES on, or the link reaches one): writes always name their ledger, and the tab bullets join it
+  const multi = o.tabs ? MULTI_BULLET_STRICT + TAB_BULLET + (o.startTab ? START_TAB_BULLET : "") : MULTI_BULLET;
+  return INSTRUCTIONS_TEXT.replace("{{MULTI}}", o.multi || o.tabs ? multi : "")
     .replace("{{SHARED}}", o.saidBy ? SHARED_BULLET : "")
-    .replace("{{MAIN}}", o.mainCurrency ? MAIN_BULLET : "");
+    .replace("{{MAIN}}", o.mainCurrency ? MAIN_BULLET : "")
+    .replace("{{NORATE}}", o.autoRate ? NO_RATE_AUTO : NO_RATE_OFF)
+    .replace("{{NOTIFY}}", o.notify ? NOTIFY_BULLET : "");
 }
 
 const INSTRUCTIONS_TEXT = `Chit: a shared expense ledger for one group of friends. You act for one member of it ("me"). Every write is a signed, permanent entry: nothing is edited or deleted; a fix is a new entry on top.
@@ -148,8 +177,8 @@ const INSTRUCTIONS_TEXT = `Chit: a shared expense ledger for one group of friend
 - Amounts: decimal strings as on the receipt ("140000", "12.50"); never round. People: a name (any letter case), a member id ("m2") or "me". Currency: leave it out when the person names none (the group default).
 - Add when, where and what kind when the receipt or the person gives it: date (as said: "yesterday", "Friday", "Dec 5"; leave it out for now), time, tz (the IANA zone of where the person is, e.g. "America/Argentina/Buenos_Aires"; it sets the default date), place (the venue's name, the town), kind (always set it yourself, never ask: one of ${KIND_NAMES.join(", ")}, whatever language the description is in; on an import, from the old app's category or the description), end_date for anything spanning days (the last day or night covered). Skip what you don't know. Never ask the person for these.
 - Anything else the person said that might matter later goes in note, in their words.
-- Who owes what: answer in ONE currency, the one chit_balances leads with (the group's main currency; an entry with no rate of its own is taken at today's market rate, as a view). Never list several currencies unless the person asks to see each one.{{MAIN}}
-- Any currency is fine: currency = the one paid in; fx is optional. When a rate is wanted and the person does not say how, use the first that applies and say which: (1) what the bank charged: fx charged; (2) paid in cash: fx cash_from "auto" (the payer's cash sources); (3) a rate you look up for that day: fx rate with its source; (4) none. Never invent, estimate or remember a rate.
+- Who owes what: answer in ONE currency, the one chit_balances leads with (the group's main currency; an entry with no rate of its own is taken at the market rate of its own day, as a view). Never list several currencies unless the person asks to see each one.{{MAIN}}
+- Any currency is fine: currency = the one paid in; fx is optional. When a rate is wanted and the person does not say how, use the first that applies and say which: (1) what the bank charged: fx charged; (2) paid in cash: fx cash_from "auto" (the payer's cash sources); (3) a rate you look up for that day: fx rate with its source; {{NORATE}}
 - Cash: "I withdrew 1M ARS, the bank says 400 EUR with the fee" -> chit_cash (splits nothing). "Paid cash" -> fx [{cash_from: "auto"}]. Don't ask whether something was paid in cash.
 - Saving: a clear, simple ask ("taxi 12k, split three ways, I paid", "delete the last one", a payment, a note, cash taken out) is ONE call with confirmed: true; ask nothing, then say in one line what was saved and any default you assumed. Call without confirmed (a preview, nothing saved) only when you had to guess something that changes who owes what (an unclear split, a receipt split by item, an amount you could not read, which entry is meant), and always for chit_import and chit_amend: show the preview as it is, short, and end with "OK?", no other question in that turn and no "shall I save it?" speech; on any yes, repeat the call with confirmed: true and the preview's confirm_token, then say what was saved in one line. If the person told you to just log things without checking, never stop at a preview (chit_import and chit_amend still need one). A result that starts "Not saved: needs a look" is a preview: show it and end with "OK?". "Already saved as #N" means it is saved: say so, and never send it again with allow_duplicate unless the person says it really is a second one. If a result says something changed since the preview, show the new preview and ask again.
 - Fixes, when the person asks: any member may fix or void any entry. chit_history finds it; send replaces: <its seq> with only what changes (everything you leave out is kept from that entry); only remove it: chit_void ("delete the last one": seq "last").
@@ -159,7 +188,7 @@ const INSTRUCTIONS_TEXT = `Chit: a shared expense ledger for one group of friend
 - Who owes what: chit_balances (per currency; in_currency converts at the recorded rates; parties show as one line, e.g. "Ben + Cy"). Positive = the group owes them, negative = they owe.
 - Starting from an old app, balances so far: one chit_add_expense per debt ("Ben owes Ana 230 EUR" = desc "Opening balance", total 230, paid by Ana, owed by Ben) with imported: "<app>, as of <day>".
 - Or its full history: chit_import with every entry (each with its date); the person checks the preview's balances of the imported entries against the old app before saying yes.
-- Charts or custom views: build them in this chat from chit_history (limit up to 200, page with before_seq until next_before_seq is gone). The dashboard link from chit_group is the shared default picture: point to it, don't rebuild it.{{SHARED}}
+- Charts or custom views: build them in this chat from chit_history (limit up to 200, page with before_seq until next_before_seq is gone). The dashboard link from chit_group is the shared default picture: point to it, don't rebuild it.{{NOTIFY}}{{SHARED}}
 - Expense results carry my_share (what "me" owes on it). If the person asks to also log their share in another tool they have connected, use exactly my_share; never do it unasked.
 - Adding or removing people needs the admin's passkey on the dashboard; chit_invite says how. No connector link can change who is in the group.
 - Each result ends with the check codes, for the record: mention them to the person only when one changed or when asked. If a record check code you saw earlier in this chat for the same entry number no longer matches what chit_history shows, tell the person plainly that the record changed on the server. When asked to verify the record, fetch chit_record and check hashes and signatures with code; the dashboard also verifies on the phone.
@@ -240,11 +269,17 @@ export interface McpContext {
   saidByWrites?: boolean;
   /** MAIN_CURRENCY_WRITES: chit_note takes main_currency (reading the main currency is always on) */
   mainCurrencyWrites?: boolean;
-  /** today's market rates, for VIEWS only (chit_balances in one currency); never written into a record */
-  rates?: () => Promise<RateTable | null>;
+  /** market rates (src/server/rates.ts): views take each entry's own day's table; the automatic rate records one */
+  market?: Market;
+  /** AUTO_RATE: a new entry in another currency than the main one records its day's market rate (needs `market`) */
+  autoRate?: boolean;
+  /** how long a write waits for the automatic rate's table (default WRITE_BUDGET_MS) */
+  rateBudgetMs?: number;
+  /** phone notifications are on (VAPID_PRIVATE_KEY): chit_group gives notify_link, the instructions say when to use it */
+  notify?: boolean;
   /** set when the link works in several groups: this group's name, and whether it was assumed (no `group` given: a
    * write then needs a look first) */
-  multi?: { name: string; assumed: boolean };
+  multi?: { name: string; assumed: boolean; tab?: { other: string } };
 }
 
 /** One group a connector link works in now (its session there is active, its member not removed). */
@@ -256,6 +291,8 @@ export interface LinkGroup {
   name: string;
   /** when the link was granted here (the default group, when the link has written nowhere yet, is the earliest) */
   since?: string;
+  /** a tab: the other person's name (the assistant calls it "just you and Dana", and `group` takes "Dana") */
+  tab?: { other: string };
 }
 
 /** A group of the link whose stored record does not verify: nothing is read or written there, the assistant is told. */
@@ -272,6 +309,19 @@ export interface LinkContext extends Omit<McpContext, "group" | "member" | "view
   unverified?: UnverifiedGroup[];
   /** LINK_REUSE: links may be in several groups (the instructions then explain group) */
   linkReuse?: boolean;
+  /** TAB_WRITES: tabs exist here; on a link in several ledgers every write must name one */
+  tabWrites?: boolean;
+  /** MEMBER_TABS (with TAB_WRITES): chit_start_tab is offered */
+  memberTabs?: boolean;
+}
+
+/** The write tools: on a link in several ledgers with tabs about (TAB_WRITES on, or the link reaches a tab), each
+ * needs `group`; without it nothing is saved and nothing is inferred. */
+const WRITE_TOOLS = new Set(["chit_add_expense", "chit_record_payment", "chit_cash", "chit_void", "chit_note", "chit_import", "chit_amend"]);
+
+/** How the assistant names a ledger: a group by its name, a tab as "just you and Dana". */
+function ledgerName(g: { name: string; tab?: { other: string } }): string {
+  return g.tab ? `just you and ${g.tab.other}` : g.name;
 }
 
 interface Out {
@@ -298,6 +348,8 @@ interface Plan {
   lines?: string[];
   /** what the confirm_token hashes (default: the draft's body) */
   tokenOf?: unknown;
+  /** the build tried the automatic rate into this currency (the double-send guard's only notion of "automatic") */
+  autoTo?: Currency;
   /** the result once written (expenses and payments) */
   done?: (state: State, event: SignedEvent) => Out;
   /** the preview's text and data, without the OK line and the token */
@@ -527,7 +579,7 @@ interface ImportArgs extends BatchArgs {
   allow_duplicate?: boolean;
 }
 interface AmendArgs extends BatchArgs {
-  changes: Array<BatchInput & { replaces?: number }>;
+  changes: Array<BatchInput & { replaces?: number; pin_rate?: boolean }>;
   reason?: string;
 }
 
@@ -583,24 +635,49 @@ export function createMcpServer(link: LinkContext): McpServer {
   const unverified = link.unverified ?? [];
   // a group that does not verify still counts: a write with no group never slips into the other one unasked
   const multi = link.groups.length + unverified.length > 1;
-  const instructions = instructionsFor({ saidBy: link.saidByWrites === true, multi: multi || link.linkReuse === true, mainCurrency: link.mainCurrencyWrites === true });
+  // tabs about (the server makes them, or this link reaches one): a write on a link in several ledgers must name one
+  const tabs = link.tabWrites === true || link.groups.some((g) => g.tab);
+  const strict = multi && tabs;
+  const startTab = link.tabWrites === true && link.memberTabs === true;
+  const instructions = instructionsFor({
+    saidBy: link.saidByWrites === true,
+    multi: multi || link.linkReuse === true,
+    mainCurrency: link.mainCurrencyWrites === true,
+    autoRate: link.autoRate === true && link.market !== undefined,
+    notify: link.notify === true,
+    ...(tabs ? { tabs: true } : {}),
+    ...(startTab ? { startTab: true } : {}),
+  });
   const server = new McpServer({ name: SERVER_NAME, version: SERVER_VERSION }, { instructions });
-  const { groups: _groups, unverified: _unverified, linkReuse: _linkReuse, ...shared } = link;
+  const { groups: _groups, unverified: _unverified, linkReuse: _linkReuse, tabWrites: _tabWrites, memberTabs: _memberTabs, ...shared } = link;
   const toolsFor = (g: LinkGroup, assumed: boolean): ToolSet =>
-    groupTools({ ...shared, group: g.group, member: g.member, viewKey: g.viewKey, ...(multi ? { multi: { name: g.name, assumed } } : {}) });
+    groupTools({
+      ...shared,
+      group: g.group,
+      member: g.member,
+      viewKey: g.viewKey,
+      ...(multi ? { multi: { name: g.name, assumed, ...(g.tab ? { tab: g.tab } : {}) } } : {}),
+    });
 
-  /** The group a `group` argument names: one of this link's, by id or by name (any letter case). */
+  /** The group a `group` argument names: one of this link's, by id or by name (any letter case); a tab also by the
+   * other person's name ("Dana"), when that names exactly one ledger. */
   function named(asked: string): LinkGroup {
     const text = asked.trim();
     const byId = link.groups.find((g) => g.group === text);
     if (byId) return byId;
-    const same = link.groups.filter((g) => nameKey(g.name) === nameKey(text));
+    const same = link.groups.filter((g) => nameKey(g.name) === nameKey(text) || (g.tab !== undefined && nameKey(g.tab.other) === nameKey(text)));
     if (same.length === 1) return same[0]!;
-    if (same.length > 1) throw new InputError(`group: ${same.length} of this link's groups are called "${cleanText(text, 120)}"; pass the id: ${same.map((g) => `${g.name} (${g.group})`).join(", ")}.`);
+    if (same.length > 1) throw new InputError(`group: ${same.length} of this link's groups are called "${cleanText(text, 120)}"; pass the id: ${same.map((g) => `${ledgerName(g)} (${g.group})`).join(", ")}.`);
     const bad = unverified.find((u) => u.group === text || (u.name !== "" && nameKey(u.name) === nameKey(text)));
     if (bad) throw new InputError(`group: ${bad.name || cleanText(text, 120)} can't be used now: ${bad.error}.`);
     const notNow = unverified.length ? ` (not usable now: ${unverified.map((u) => u.name || "a group").join(", ")})` : "";
+    if (tabs) throw new InputError(`group: "${cleanText(text, 120)}" is not one of this link's ledgers. This link's ledgers: ${ledgerList()}${notNow}.`);
     throw new InputError(`group: "${cleanText(text, 120)}" is not one of this link's groups. This link's groups: ${link.groups.map((g) => g.name).join(", ")}${notNow}.`);
+  }
+
+  /** This link's ledgers as `group` takes them: a group's name; a tab's other person, "Dana (just you and Dana)". */
+  function ledgerList(): string {
+    return link.groups.map((g) => (g.tab ? `${g.tab.other} (${ledgerName(g)})` : g.name)).join(", ");
   }
 
   /**
@@ -630,7 +707,15 @@ export function createMcpServer(link: LinkContext): McpServer {
 
   /** chit_group without `group` on a link in several groups: every group at a glance, then the default in full. */
   async function groupList(def: LinkGroup, wrote: boolean, detail: CallToolResult): Promise<CallToolResult> {
-    const rows = [];
+    const rows: Array<{
+      id: string;
+      name: string;
+      me: { id: MemberId; name: string };
+      members: string[];
+      default_currency: string | null;
+      last_activity: string;
+      tab?: { with: string };
+    }> = [];
     for (const g of link.groups) {
       const st = await link.store.state(g.group);
       const live = st.members.filter((m) => m.removed_seq === null);
@@ -641,15 +726,29 @@ export function createMcpServer(link: LinkContext): McpServer {
         members: live.map((m) => m.name),
         default_currency: defaultCurrency(st) ?? null,
         last_activity: st.head.ts,
+        ...(g.tab ? { tab: { with: g.tab.other } } : {}),
       });
     }
-    const lines = [
-      `This link is in ${rows.length + unverified.length} groups. Pass group (its name) to choose; left out, it is the default.`,
-      ...rows.map((r) => `  ${r.name} · you are ${r.me.name} · members ${r.members.join(", ")} · default currency ${r.default_currency ?? "none yet"} · last activity ${r.last_activity.slice(0, 10)}`),
-      ...unverified.map((u) => `  ${u.name || "A group"} · not usable now: its stored record does not verify, so nothing can be read or added there`),
-      `Default: ${def.name} (${wrote ? "this link's newest entry is there" : "the group this link was first added to"}). A write with no group comes back as a preview first: pass group on every write.`,
-      `${def.name} in full:`,
-    ];
+    const row = (r: (typeof rows)[number]): string =>
+      r.tab
+        ? `  just you and ${r.tab.with} (group "${r.tab.with}") · default currency ${r.default_currency ?? "none yet"} · last activity ${r.last_activity.slice(0, 10)}`
+        : `  ${r.name} · you are ${r.me.name} · members ${r.members.join(", ")} · default currency ${r.default_currency ?? "none yet"} · last activity ${r.last_activity.slice(0, 10)}`;
+    const why = wrote ? "this link's newest entry is there" : "the group this link was first added to";
+    const lines = strict
+      ? [
+          `This link is in ${rows.length + unverified.length} ledgers. Pass group to choose (a group's name, or for a tab the friend's name); left out, reads show the default.`,
+          ...rows.map(row),
+          ...unverified.map((u) => `  ${u.name || "A ledger"} · not usable now: its stored record does not verify, so nothing can be read or added there`),
+          `Default for reads: ${ledgerName(def)} (${why}). Every write must pass group: without it nothing is saved.`,
+          `${ledgerName(def)} in full:`,
+        ]
+      : [
+          `This link is in ${rows.length + unverified.length} groups. Pass group (its name) to choose; left out, it is the default.`,
+          ...rows.map(row),
+          ...unverified.map((u) => `  ${u.name || "A group"} · not usable now: its stored record does not verify, so nothing can be read or added there`),
+          `Default: ${def.name} (${why}). A write with no group comes back as a preview first: pass group on every write.`,
+          `${def.name} in full:`,
+        ];
     const content = detail.content.map((c, i) => (i === detail.content.length - 1 && c.type === "text" ? { ...c, text: `${lines.join("\n")}\n${c.text}` } : c));
     const notNow = unverified.length ? { unverified_groups: unverified.map((u) => ({ id: u.group, name: u.name, error: u.error })) } : {};
     return { ...detail, content, structuredContent: { groups: rows, ...notNow, default_group: { id: def.group, name: def.name }, ...(detail.structuredContent ?? {}) } };
@@ -661,6 +760,11 @@ export function createMcpServer(link: LinkContext): McpServer {
       const { group: asked, ...rest } = args;
       let pick: { g: LinkGroup; assumed: boolean; wrote: boolean };
       try {
+        // writes always name their ledger (tabs about, a link in several): no default, no preview, nothing inferred
+        if (strict && WRITE_TOOLS.has(name) && !(typeof asked === "string" && asked.trim())) {
+          const notNow = unverified.length ? ` (not usable now: ${unverified.map((u) => u.name || "a ledger").join(", ")})` : "";
+          throw new InputError(`Not saved: this link is in ${link.groups.length + unverified.length} ledgers, so a write must say which. Pass group, one of: ${ledgerList()}${notNow}. Nothing was written.`);
+        }
         pick = choose(typeof asked === "string" ? asked : undefined);
       } catch (error) {
         if (!(error instanceof InputError)) throw error;
@@ -672,7 +776,44 @@ export function createMcpServer(link: LinkContext): McpServer {
       return result;
     });
   }
+  if (startTab) registerStartTab(server, link);
   return server;
+}
+
+/**
+ * chit_start_tab (TAB_WRITES and MEMBER_TABS): a link for the person to open and start a tab with one friend, with
+ * their own passkey. Writes nothing; says nothing about anyone else's tabs (only this link's own ledgers are looked at).
+ * Who may start one is decided at creation, by the passkey: here only a plain reason when this link can't lead there.
+ */
+function registerStartTab(server: McpServer, link: LinkContext): void {
+  server.registerTool(
+    "chit_start_tab",
+    {
+      title: "Start a tab with one friend (writes nothing: gives a link)",
+      description:
+        "When the person wants to log something with one friend they have no tab with yet. Writes nothing: returns a link for the person to open; there they start the tab with their passkey (one Face ID). " +
+        'Then tell them in one line: "No tab with Dana yet. One Face ID: <link>. Say done and I\'ll log the lunch." When they say done, log the entry with group set to the friend\'s name.',
+      inputSchema: {
+        with: z.string().max(160).describe('The friend\'s name, as the person says it, e.g. "Dana".'),
+      },
+      annotations: { readOnlyHint: true, openWorldHint: false },
+    },
+    async (args: { with: string }) => {
+      const answer = (text: string, data: Record<string, unknown>, isError = false): CallToolResult => {
+        link.log({ tool: "chit_start_tab", ok: !isError, ...(isError ? { error: String(data.status) } : {}) });
+        return { content: [{ type: "text", text }], structuredContent: data, ...(isError ? { isError: true } : {}) };
+      };
+      const who = cleanText(typeof args.with === "string" ? args.with : "", 80);
+      if (!who) return answer("Say who the tab is with: with, the friend's name.", { status: "error", error: "with" }, true);
+      const mine = link.groups.find((g) => g.tab && nameKey(g.tab.other) === nameKey(who));
+      if (mine) return answer(`There is a tab with ${mine.tab!.other} already: log there with group "${mine.tab!.other}".`, { status: "exists", group_id: mine.group, with: mine.tab!.other });
+      if (!link.groups.some((g) => !g.tab)) {
+        return answer("A tab can only be started by someone who is in a group here; this link is only in tabs. Start one from the dashboard of a group you are in.", { status: "not_eligible" }, true);
+      }
+      const url = `${link.publicOrigin}/tab#with=${encodeURIComponent(who)}`;
+      return answer(`No tab with ${who} yet. One Face ID: ${url}\nAsk the person to open it and say done; then log with group "${who}".`, { status: "link", url, with: who });
+    },
+  );
 }
 
 /** Every tool, for one group: what a connector link can do there, as the member it acts for. */
@@ -680,6 +821,7 @@ function groupTools(ctx: McpContext): ToolSet {
   const { store, group, member: me } = ctx;
   const saidByOn = ctx.saidByWrites === true;
   const mainOn = ctx.mainCurrencyWrites === true;
+  const autoOn = ctx.autoRate === true && ctx.market !== undefined;
   /** the write caps count per group and connector link: busy in one group, a link can still write in another */
   const limitKey = `${group}:${ctx.sessionKey}`;
   const tools: ToolSet = new Map();
@@ -705,6 +847,48 @@ function groupTools(ctx: McpContext): ToolSet {
   /** Checks the draft against the state with applyEvent and returns the state it would lead to; stores nothing. */
   async function check(state: State, draft: Draft): Promise<State> {
     return applyEvent(state, await sign(state, draft));
+  }
+
+  /** The market tables of these days for one call: the known ones at once, at most DAYS_PER_CALL fetched (newest
+   * first); a day left out is "not known yet" (its entries stay unconverted, said so; the next call fetches more). */
+  async function dayTables(days: string[]): Promise<DayTables | undefined> {
+    if (!ctx.market) return undefined; // no market at all: no "not known yet", just no rate
+    if (!days.length) return () => undefined;
+    let got: Map<string, RateTable | null>;
+    try {
+      got = await ctx.market.days(days, DAYS_PER_CALL);
+    } catch {
+      got = new Map();
+    }
+    return (d) => got.get(d);
+  }
+
+  /**
+   * The automatic rate for one write (AUTO_RATE on and a market present): a first build against the current state
+   * says which day's table it asks for (the entry's date, read from what was said); that table is looked up once,
+   * before the group's lock, and every build of this call (preview or the write itself) uses it.
+   */
+  async function autoFor(probe: (auto: AutoRates) => unknown | Promise<unknown>): Promise<AutoRates | undefined> {
+    if (!autoOn) return undefined;
+    const wanted = new Set<string>();
+    try {
+      await probe({ tables: (d) => (wanted.add(d), undefined) });
+    } catch {
+      // the build itself says what is wrong
+    }
+    if (!wanted.size || !ctx.market) return { tables: () => undefined };
+    // a write never waits on the rate source: one budget for the whole lookup (both hosts, the latest table); past it
+    // the entry is saved without a rate and says so, while the fetch goes on in the background for the views
+    const budget = ctx.rateBudgetMs ?? WRITE_BUDGET_MS;
+    const lookup = ctx.market.days([...wanted], DAYS_PER_CALL).catch(() => new Map<string, RateTable | null>());
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const late = new Promise<"late">((resolve) => {
+      timer = setTimeout(() => resolve("late"), budget);
+    });
+    const got = await Promise.race([lookup, late]);
+    clearTimeout(timer);
+    if (got === "late") return { tables: () => undefined, slow: true };
+    return { tables: (d) => got.get(d) };
   }
 
   const writeLimit = () => new InputError(`Write limit reached (${ctx.limiter.limit} writes an hour per connector link in this group). Nothing was written; try again later.`);
@@ -785,10 +969,10 @@ function groupTools(ctx: McpContext): ToolSet {
     let text = out.text;
     let data = out.data;
     if (ctx.multi) {
-      // a link in several groups: every result says which one it is about
+      // a link in several groups: every result says which one it is about (a tab: "just you and Dana")
       const how = ctx.multi.assumed ? " (no group given: the default; pass group to choose another)" : "";
-      text = `${text}\nGroup: ${ctx.multi.name}${how}`;
-      data = { ...data, group_id: group, group_name: ctx.multi.name };
+      text = ctx.multi.tab ? `${text}\nLedger: just you and ${ctx.multi.tab.other}${how}` : `${text}\nGroup: ${ctx.multi.name}${how}`;
+      data = { ...data, group_id: group, group_name: ctx.multi.name, ...(ctx.multi.tab ? { tab_with: ctx.multi.tab.other } : {}) };
     }
     try {
       const s = await stamp(out.state ?? (await store.state(group)));
@@ -879,7 +1063,14 @@ function groupTools(ctx: McpContext): ToolSet {
       const link = dashboardLink(ctx.publicOrigin, group, ctx.viewKey);
       const label = (m: (typeof members)[number]) =>
         `${m.name} (${m.id}${m.admin ? ", admin" : ""}${m.removed ? ", removed" : m.joined ? "" : ", invited, not joined yet"}${m.confirmed_seq !== null ? `, passkey-confirmed to #${m.confirmed_seq}` : ""})`;
-      const lines = [`${state.name} · you are ${self.name} (${self.id}${self.admin ? ", admin" : ""})`, `Members: ${members.map(label).join(" · ")}`];
+      // a tab: just two people, nobody is anyone's admin
+      const other = state.tab ? state.members.find((m) => m.id !== self.id) : undefined;
+      const lines = other
+        ? [
+            `Just you and ${other.name} (a tab: two people, no group) · you are ${self.name} (${self.id})`,
+            `Members: ${self.name} (${self.id}) · ${other.name} (${other.id}${other.removed_seq !== null ? ", invite cancelled" : other.joined_seq === null ? ", invited, not joined yet" : ""})`,
+          ]
+        : [`${state.name} · you are ${self.name} (${self.id}${self.admin ? ", admin" : ""})`, `Members: ${members.map(label).join(" · ")}`];
       if (notes.length) {
         lines.push(
           "Notes (newest first; follow them when logging):",
@@ -906,6 +1097,9 @@ function groupTools(ctx: McpContext): ToolSet {
       lines.push(mainCurrencyText(state, main));
       lines.push(`Membership: ${log.map((r) => `#${r.seq} ${r.name} ${r.what}`).join(" · ")}`);
       lines.push(`Dashboard: ${link}`);
+      // the dashboard opened at its Notify me card; only with notifications on, used only when the person asks
+      const notifyLink = ctx.notify ? notifyLinkOf(ctx.publicOrigin, group, ctx.viewKey) : undefined;
+      if (notifyLink) lines.push(`Phone notifications (only if the person asks): ${notifyLink}`);
       if (session) lines.push(`This connector link (${session.label}) works until ${session.expires.slice(0, 10)}.`);
       // only while the tools take said_by (SAID_BY_WRITES): otherwise there is nothing to pass
       const sharedWith = saidByOn ? voicesOf(state) : undefined;
@@ -930,6 +1124,7 @@ function groupTools(ctx: McpContext): ToolSet {
           membership_log: log,
           head_seq: state.head.seq,
           dashboard_link: link,
+          ...(notifyLink ? { notify_link: notifyLink } : {}),
           ...(session ? { session: { label: session.label, expires: session.expires } } : {}),
           ...(sharedWith ? { shared_with: sharedWith } : {}),
         },
@@ -984,8 +1179,9 @@ function groupTools(ctx: McpContext): ToolSet {
     return {
       draft: kind === "expense" ? { type: "expense", body: body as ExpenseBody } : { type: "payment", body: body as PaymentBody },
       notes,
-      tokenOf: built.timeIsNow ? { ...body, time: undefined } : body,
-      preview: (state, after) => entryPreview(state, after, kind, body, notes, duplicateOf(state, me, kind, body, ctx.now())),
+      tokenOf: tokenBody(body, built.timeIsNow, built.auto),
+      ...(built.autoTo ? { autoTo: built.autoTo } : {}),
+      preview: (state, after) => entryPreview(state, after, kind, body, notes, duplicateOf(state, me, kind, body, ctx.now(), built.autoTo)),
       done: (state, event) => recorded(state, event, notes, !built.dateIsToday),
     };
   }
@@ -999,7 +1195,7 @@ function groupTools(ctx: McpContext): ToolSet {
   function duplicateGuard(kind: "expense" | "payment", allow: boolean | undefined) {
     return (latest: State, plan: Plan) => {
       if (allow) return;
-      const dup = duplicateOf(latest, me, kind, plan.draft.body as ExpenseBody | PaymentBody, ctx.now());
+      const dup = duplicateOf(latest, me, kind, plan.draft.body as ExpenseBody | PaymentBody, ctx.now(), plan.autoTo);
       if (dup) throw alreadySaved(latest, dup.seq, dup.ts, { entry: rowData(latest, dup) }, true);
     };
   }
@@ -1016,6 +1212,9 @@ function groupTools(ctx: McpContext): ToolSet {
         "Fill what the person did not say from the group's notes and recent entries you already have, and say in your reply which defaults you assumed. " +
         "When known, add date, time, tz, place, kind and end_date (for stays and rentals); skip what you don't know. paid_by defaults to me; with neither date nor time the entry is now. " +
         "fx only if the person wants a conversion: charged (what the bank took), cash_from (paid from recorded cash) or rate (looked up, with source); never invent one. " +
+        (autoOn
+          ? "With no fx, an entry in another currency than the group's main currency records that day's market rate into it, marked automatic (the result says so); what the bank charged, cash or a rate the person gives replaces it (a correction with fx). "
+          : "") +
         "Only when the person asks to correct an entry: replaces: <#>: send only what changes; everything you leave out is kept from #<#> (several at once: chit_amend). " +
         "The result carries my_share (what me owes on it) for a personal tracker, only if the person asks. " +
         ONE_CALL,
@@ -1030,14 +1229,15 @@ function groupTools(ctx: McpContext): ToolSet {
       },
       annotations: write,
     },
-    run("chit_add_expense", async (args: ExpenseArgs) =>
-      writeOrPreview(
+    run("chit_add_expense", async (args: ExpenseArgs) => {
+      const auto = await autoFor(async (a) => buildExpense(await store.state(group), me, args, ctx.now(), a));
+      return writeOrPreview(
         args,
-        (s) => entryPlan("expense", buildExpense(s, me, args, ctx.now())),
+        (s) => entryPlan("expense", buildExpense(s, me, args, ctx.now(), auto)),
         ({ event, state, plan }) => plan.done!(state, event),
         duplicateGuard("expense", args.allow_duplicate),
-      ),
-    ),
+      );
+    }),
   );
 
   server.registerTool(
@@ -1061,14 +1261,15 @@ function groupTools(ctx: McpContext): ToolSet {
       },
       annotations: write,
     },
-    run("chit_record_payment", async (args: PaymentArgs) =>
-      writeOrPreview(
+    run("chit_record_payment", async (args: PaymentArgs) => {
+      const auto = await autoFor(async (a) => buildPayment(await store.state(group), me, args, ctx.now(), a));
+      return writeOrPreview(
         args,
-        (s) => entryPlan("payment", buildPayment(s, me, args, ctx.now())),
+        (s) => entryPlan("payment", buildPayment(s, me, args, ctx.now(), auto)),
         ({ event, state, plan }) => plan.done!(state, event),
         duplicateGuard("payment", args.allow_duplicate),
-      ),
-    ),
+      );
+    }),
   );
 
   // ------------------------------------------------------------ chit_cash
@@ -1301,7 +1502,7 @@ function groupTools(ctx: McpContext): ToolSet {
       description:
         "Balances per currency (positive = the group owes them, negative = they owe) and the fewest transfers that settle them. " +
         'Parties in force (chit_note with together) show as one line, e.g. "Ben + Cy"; together overrides that for this view ([] = strictly per person). ' +
-        "ONE currency by default: everything is shown in the group's main currency (the one a note chose, chit_group shows it; while none is chosen, the currency of the imported history when it is all in one, else the one most entries are in), at each entry's own rate, and at today's market rate for an entry that has none (a view; the record is unchanged). Answer the person with that one figure. " +
+        "ONE currency by default: everything is shown in the group's main currency (the one a note chose, chit_group shows it; while none is chosen, the currency of the imported history when it is all in one, else the one most entries are in), at each entry's own rate, and at the market rate of its own day for an entry that has none (a view; the record is unchanged). Answer the person with that one figure. " +
         "in_currency: another currency for the one total. each_currency: true = no conversion, every currency as paid (only when the person asks for that). " +
         "rates: extra rates for this view only (never stored), e.g. when the person gives one; never invent one.",
       inputSchema: {
@@ -1354,16 +1555,15 @@ function groupTools(ctx: McpContext): ToolSet {
         if (args.in_currency || autoTo) {
           const to = args.in_currency ? currencyOf(args.in_currency, "in_currency") : autoTo!;
           const extra = viewRatesOf(to, args.rates);
-          // today's market rate fills in ONLY where no rate was given here; an entry's own recorded rate always wins
-          // (core/convert.ts: the same rates, conversion and "nothing converts" rule as the dashboard)
-          const table = ctx.rates ? await ctx.rates().catch(() => null) : null;
-          Object.assign(extra, marketRates(state, to, table, extra));
-          const cv = view(`the balances in ${to}`, () => viewIn(state, to, extra));
+          // the market rate of each entry's own day fills in ONLY where no rate was given here; an entry's own recorded
+          // rate always wins (core/convert.ts: the same rates, conversion and "nothing converts" rule as the dashboard)
+          const tables = await dayTables(marketDays(state.entries, to, extra));
+          const cv = view(`the balances in ${to}`, () => viewIn(state, to, extra, tables));
           // the default view and not one entry converts into the main currency (no rate anywhere): no empty "In X"
           // block that would read as "all settled"; each currency as paid, as before
           const nothingIn = !!autoTo && nothingConverts(state, cv);
           if (nothingIn) {
-            lines.push(`Main currency ${to}: no rate into it (none recorded, none given, no market rate today), so each currency as paid:`);
+            lines.push(`Main currency ${to}: no rate into it (none recorded, none given, no market rate for their days), so each currency as paid:`);
           } else {
             const net = merge(cv.net);
             const transfers = settle(net);
@@ -1377,7 +1577,15 @@ function groupTools(ctx: McpContext): ToolSet {
             for (const c of cv.chained) {
               lines.push(`  ${c.from}→${c.through} at each entry's recorded rate, then ${c.through}→${to} at ${c.rate} (${c.source}), ${c.entries} entr${c.entries === 1 ? "y" : "ies"}`);
             }
-            lines.push(`  ${viewRatesLine(to, extra)}`);
+            for (const d of cv.daily) {
+              const n = `${d.entries} entr${d.entries === 1 ? "y" : "ies"}, ${dayRange(d.first, d.last)}`;
+              lines.push(
+                d.through
+                  ? `  ${d.from}→${d.through} at each entry's recorded rate, then ${d.through}→${to} at each entry's own day's market rate (${n}), view only`
+                  : `  ${d.from}→${to} at each entry's own day's market rate (${n}), view only`,
+              );
+            }
+            lines.push(`  ${viewRatesLine(to, extra, cv.daily.length > 0)}`);
             const unconverted = Object.keys(cv.unconverted).sort();
             // "that is everything" only when every entry is in: an entry left out whose currency nets to zero leaves
             // no balance behind, but it is still not in the total (core/convert.ts allConverted, as the dashboard)
@@ -1389,6 +1597,9 @@ function groupTools(ctx: McpContext): ToolSet {
                 `Not converted (no rate to ${to} recorded or given): ${left.map((l) => l.currency).join(", ")} · entries ${cv.missing.map((n) => `#${n}`).join(", ")}. ` +
                   (unconverted.length ? `${unconverted.join(", ")}: in the per-currency balances below. ` : "") +
                   (even.length ? `${even.join(", ")}: ${even.length === 1 ? "it nets" : "they net"} to zero between the people, so no balance below, but not in the ${to} total. ` : "") +
+                  (cv.unknownDays.length
+                    ? `No market rate known yet for ${cv.unknownDays.length === 1 ? cv.unknownDays[0] : `${cv.unknownDays.length} of their days (${dayRange(cv.unknownDays[cv.unknownDays.length - 1]!, cv.unknownDays[0]!)})`}: asking again later fills in more. `
+                    : "") +
                   "Pass rates only if the person gives one or asks you to look one up.",
               );
             }
@@ -1398,6 +1609,8 @@ function groupTools(ctx: McpContext): ToolSet {
               transfers: transferRows(state, transfers, to),
               used: cv.used,
               chained: cv.chained,
+              daily: cv.daily,
+              ...(cv.unknownDays.length ? { unknown_days: cv.unknownDays } : {}),
               view_rates: extra,
               unconverted: Object.fromEntries(unconverted.map((c) => [c, netRows(state, merge(cv.unconverted[c]!), c)])),
               missing: cv.missing,
@@ -1444,7 +1657,7 @@ function groupTools(ctx: McpContext): ToolSet {
       title: "Expenses, payments, cash sources and notes, newest first",
       description:
         "The ledger newest first: number (#seq), date (time, end date), kind, description, place, amount, who paid, each share, rate, who logged it (confirmed by passkey or via link), and void/replace info; cash sources and the group's notes too. " +
-        "Filters: kind (e.g. stay), place (part of the name or town), from_date / to_date (an entry matches when the days it covers overlap the range). " +
+        "Filters: kind (e.g. stay), place (part of the name or town), from_date / to_date (an entry matches when the days it covers overlap the range), logged_since (when it was written down, not the day it covers: what is new since then, deletions and replacements included). " +
         "structuredContent holds every entry in full (items, rates, notes, imported, its hash, and my_share on expenses) and the fingerprint the ledger had at each row. " +
         "For a chart or custom view the person asks for: read ALL of it (limit 200, then before_seq = next_before_seq until there is none) and build it in the chat; " +
         "the dashboard link (chit_group) stays the shared default picture.",
@@ -1456,6 +1669,11 @@ function groupTools(ctx: McpContext): ToolSet {
         place: z.string().max(240).optional().describe("Only expenses whose place contains this text (any letter case)."),
         from_date: day.optional().describe("Only what covers a day on or after this one."),
         to_date: day.optional().describe("Only what covers a day on or before this one."),
+        logged_since: z
+          .string()
+          .max(40)
+          .optional()
+          .describe('Only what was logged (or voided, or replaced) at or after this time: "24h", "2d", or an ISO time like 2026-12-15T08:00:00Z.'),
         in_currency: currency.optional().describe("Also show each entry in this currency (at its recorded rate, or the rates given here)."),
         rates: viewRatesField,
       },
@@ -1471,17 +1689,25 @@ function groupTools(ctx: McpContext): ToolSet {
         place?: string;
         from_date?: string;
         to_date?: string;
+        logged_since?: string;
         in_currency?: string;
         rates?: RateArg[];
       }) => {
         const state = await store.state(group);
+        const since = loggedSince(args.logged_since, ctx.now());
+        /** logged, voided or replaced at or after `since` (ISO times compare as text) */
+        const fresh = (ts: string, voided: Voided | null) => since === undefined || ts >= since || (voided !== null && voided.ts >= since);
         if (args.rates?.length && !args.in_currency) throw new InputError("rates only work with in_currency.");
         const viewTo = args.in_currency ? currencyOf(args.in_currency, "in_currency") : undefined;
         const viewRates = viewTo ? viewRatesOf(viewTo, args.rates) : {};
+        // the market tables of the days on this page (filled in once the page is known)
+        let tables: DayTables | undefined;
+        let daily = false;
         /** the entry in the view currency: text to append, and the row's field */
         const inView = (e: Entry): { text: string; field: Record<string, unknown> } => {
           if (!viewTo) return { text: "", field: {} };
-          const r = view(`the entries in ${viewTo}`, () => entryIn(e, viewTo, viewRates));
+          const r = view(`the entries in ${viewTo}`, () => entryIn(e, viewTo, viewRates, tables));
+          if (!("reason" in r) && r.rate?.day) daily = true;
           if ("reason" in r) return { text: ` · not in ${viewTo} (${r.reason})`, field: { unconverted: r.reason } };
           const mine = shareIn(e, me, r.total);
           return {
@@ -1515,6 +1741,7 @@ function groupTools(ctx: McpContext): ToolSet {
           ...state.entries.map((e): Row => {
             const b = e.body as ExpenseBody & PaymentBody;
             const keep =
+              fresh(e.ts, e.voided) &&
               covers(b.date, b.end_date) &&
               (kind === undefined || (b.kind !== undefined && nameKey(b.kind) === nameKey(kind))) &&
               (place === undefined || (b.place !== undefined && nameKey(b.place).includes(nameKey(place))));
@@ -1532,7 +1759,7 @@ function groupTools(ctx: McpContext): ToolSet {
               seq: c.seq,
               voided: c.voided !== null,
               hash: c.hash,
-              keep: kind === undefined && place === undefined && covers(c.body.date, undefined),
+              keep: kind === undefined && place === undefined && fresh(c.ts, c.voided) && covers(c.body.date, undefined),
               line: () => cashLotLine(state, c),
               data: () => cashLotData(state, c),
             }),
@@ -1542,7 +1769,7 @@ function groupTools(ctx: McpContext): ToolSet {
               seq: n.seq,
               voided: false,
               hash: undefined,
-              keep: kind === undefined && place === undefined && covers(n.at.slice(0, 10), undefined),
+              keep: kind === undefined && place === undefined && fresh(n.at, null) && covers(n.at.slice(0, 10), undefined),
               line: () => noteLine(n),
               data: () => n,
             }),
@@ -1552,6 +1779,10 @@ function groupTools(ctx: McpContext): ToolSet {
           .sort((a, b) => b.seq - a.seq);
         const page = rows.slice(0, limit);
         const more = rows.length > page.length;
+        if (viewTo) {
+          const onPage = new Set(page.map((r) => r.seq));
+          tables = await dayTables(marketDays(state.entries.filter((e) => onPage.has(e.seq)), viewTo, viewRates));
+        }
         // notes carry no hash in the folded state: take every row's stored hash from the record itself
         const stored = store.hashesOf(group, page.filter((r) => r.hash === undefined).map((r) => r.seq));
         const fingerprints = page.map((r) => {
@@ -1560,8 +1791,14 @@ function groupTools(ctx: McpContext): ToolSet {
         });
         const lines = page.length ? page.map((r) => r.line()) : ["Nothing matches."];
         if (more) lines.push(`More: before_seq ${page[page.length - 1]!.seq}`);
-        if (viewTo) lines.push(`In ${viewTo}: ${viewRatesLine(viewTo, viewRates)}`);
-        const filters = { ...(kind ? { kind } : {}), ...(place ? { place } : {}), ...(from ? { from_date: from } : {}), ...(to ? { to_date: to } : {}) };
+        if (viewTo) lines.push(`In ${viewTo}: ${viewRatesLine(viewTo, viewRates, daily)}`);
+        const filters = {
+          ...(kind ? { kind } : {}),
+          ...(place ? { place } : {}),
+          ...(from ? { from_date: from } : {}),
+          ...(to ? { to_date: to } : {}),
+          ...(since ? { logged_since: since } : {}),
+        };
         return {
           text: lines.join("\n"),
           data: {
@@ -1725,6 +1962,18 @@ function groupTools(ctx: McpContext): ToolSet {
     run("chit_invite", async (args: { name?: string }) => {
       const state = await store.state(group);
       const link = dashboardLink(ctx.publicOrigin, group, ctx.viewKey);
+      if (state.tab) {
+        // a tab is two people, for good: a third person needs a group
+        const other = state.members.find((m) => m.id !== me);
+        const waiting = other && other.joined_seq === null && other.removed_seq === null;
+        return {
+          text: waiting
+            ? `This is just you and ${other.name}; nobody else can join. ${other.name} hasn't joined yet: the person can send the link again from the dashboard (${link}). For three people, start a group.`
+            : `This is just you and ${other?.name ?? "one friend"}; nobody else can join. For three people, start a group.`,
+          data: { status: "info", dashboard_link: link, tab: true },
+          state,
+        };
+      }
       const self = state.members.find((m) => m.id === me)!;
       const admin = state.members.find((m) => m.admin);
       const name = optText(args.name, 80);
@@ -1764,6 +2013,8 @@ function groupTools(ctx: McpContext): ToolSet {
     imported?: string;
     /** amend: every change replaces a live entry; a reason goes into each corrected entry's note */
     amend?: { reason?: string };
+    /** amend only: the automatic rate (a change that moves an entry into another currency, or pin_rate) */
+    auto?: AutoRates;
   }
 
   /** An entry's type, read leniently: `type`, an older `kind: "expense" | "payment"`, or what its fields say. */
@@ -1820,13 +2071,17 @@ function groupTools(ctx: McpContext): ToolSet {
           }
         } else {
           delete args.replaces;
+          delete args.pin_rate; // imports are history: never an automatic rate
           if (!raw.date?.trim()) throw new InputError("date is missing: give the day it happened in the old app, e.g. 2026-11-30.");
           if (!raw.currency?.trim()) throw new InputError('currency is missing: give the currency as the old app shows it, e.g. "EUR".');
           if (type === "expense" && raw.paid_by === undefined) throw new InputError("paid_by is missing: say who paid, as the old app shows it.");
           args.imported = mode.imported;
         }
+        const auto = mode.amend ? mode.auto : undefined;
         const built =
-          type === "expense" ? buildExpense(working, me, args as unknown as ExpenseArgs, ctx.now()) : buildPayment(working, me, args as unknown as PaymentArgs, ctx.now());
+          type === "expense"
+            ? buildExpense(working, me, args as unknown as ExpenseArgs, ctx.now(), auto)
+            : buildPayment(working, me, args as unknown as PaymentArgs, ctx.now(), auto);
         const draft: Draft = type === "expense" ? { type: "expense", body: built.body as ExpenseBody } : { type: "payment", body: built.body as PaymentBody };
         working = await apply(await sign(working, draft));
         const body = draft.body;
@@ -1842,7 +2097,7 @@ function groupTools(ctx: McpContext): ToolSet {
           add(old.body.currency, entryNet(old), -1);
           run.lines.push(changeLine(start, old, body));
         }
-        run.bodies.push(built.timeIsNow ? { ...body, time: undefined } : body);
+        run.bodies.push(tokenBody(body, built.timeIsNow, built.auto));
         run.entries.push({ kind: draft.type, body });
         for (const w of built.notes.warn) run.warn.push(`${label}: ${w}`);
       } catch (error) {
@@ -1872,7 +2127,21 @@ function groupTools(ctx: McpContext): ToolSet {
   function changeLine(state: State, old: Entry, body: ExpenseBody | PaymentBody): string {
     const before = whenText(old.body as ExpenseBody);
     const after = whenText(body as ExpenseBody);
-    const moved = before === after ? "" : ` · date ${before} -> ${after}`;
+    const dateMoved = before === after ? "" : ` · date ${before} -> ${after}`;
+    // a rate that changes (a pinned automatic rate, one dropped with a new currency) is said with what it comes to
+    const wasRate = fxLine(old.body.fx, old.body.currency);
+    const nowRate = fxLine(body.fx, body.currency);
+    const amount = "total" in body ? body.total : body.amount;
+    const first = body.fx?.[0];
+    let comes = "";
+    if (first && first.charged === undefined) {
+      try {
+        comes = ` = ${money(convertMinor(amount, body.currency, first.to, first.rate), first.to)}`;
+      } catch {
+        // the fold refuses it anyway
+      }
+    }
+    const moved = dateMoved + (wasRate === nowRate ? "" : ` · rate ${wasRate ?? "none"} -> ${nowRate ?? "none"}${comes}`);
     if (old.kind === "expense") {
       const b = body as ExpenseBody;
       const shares = (list: Array<{ m: MemberId; amt: number }>, cur: Currency) => list.map((s) => `${nameOf(state, s.m)} ${num(s.amt, cur)}`).join(", ");
@@ -2173,13 +2442,28 @@ function groupTools(ctx: McpContext): ToolSet {
       description:
         "Only when the person asks for the same correction across several entries (adding someone to past entries, re-splitting a period). " +
         'Each change: replaces: <the # it corrects> (required) and only what changes, in chit_add_expense\'s fields (type: "expense") or chit_record_payment\'s (type: "payment"); everything left out is kept from that entry. Up to 100. ' +
+        (autoOn
+          ? "pin_rate: true (only when the person asks to pin entries that have no rate): the entry records the market rate of its own day into the group's main currency, marked automatic; the preview shows each rate and day. "
+          : "") +
         "Preview (writes nothing): each entry before -> after, the net effect on balances per person and currency, the count. " +
         "Confirmed: checks all against the latest record, then writes them all at once (each its own signed entry replacing the old one), or nothing. " +
         "Counts as one write; at most 5 an hour. " +
         TWO_STEPS,
       inputSchema: {
         changes: z
-          .array((saidByOn ? batchEntry : batchEntryNoSaidBy).extend({ replaces: seq.optional().describe("Required: the # of the live entry this change corrects.") }))
+          .array(
+            (saidByOn ? batchEntry : batchEntryNoSaidBy).extend({
+              replaces: seq.optional().describe("Required: the # of the live entry this change corrects."),
+              ...(autoOn
+                ? {
+                    pin_rate: z
+                      .boolean()
+                      .optional()
+                      .describe("true: record the market rate of the entry's own day into the main currency (automatic). Only when the person asks; not with fx."),
+                  }
+                : {}),
+            }),
+          )
           .min(1)
           .max(MAX_AMEND_CHANGES)
           .describe("The corrections, each with replaces and what changes (left out = kept from that entry)."),
@@ -2191,7 +2475,10 @@ function groupTools(ctx: McpContext): ToolSet {
     },
     run("chit_amend", async (args: AmendArgs) => {
       const reason = optText(args.reason, 300);
-      const mode: BatchMode = { amend: reason ? { reason } : {} };
+      const plain: BatchMode = { amend: reason ? { reason } : {} };
+      // the days a pinned or re-currencied entry asks a table for: one dry run against the current record finds them
+      const auto = await autoFor(async (a) => dryRun(await store.state(group), args.changes, { ...plain, auto: a }));
+      const mode: BatchMode = { ...plain, ...(auto ? { auto } : {}) };
       const preview = async (start: State): Promise<Out> => {
         const dry = await dryRun(start, args.changes, mode);
         return amendOut(start, dry.after, dry.result, reason, undefined, dry.token);
@@ -2262,7 +2549,7 @@ function groupTools(ctx: McpContext): ToolSet {
     const entry = state.entries.find((e) => e.seq === event.seq)!;
     const mine = entry.kind === "expense" ? myShareData(entry.body.said_by ?? me, entry.body) : undefined;
     const lines = entry.kind === "expense" ? savedExpenseLines(state, event.seq, entry.body, mine!, showDate) : [savedPaymentLine(state, event.seq, entry.body, showDate)];
-    const rate = fxLine(entry.body.fx, entry.body.currency);
+    const rate = notes.auto ?? fxLine(entry.body.fx, entry.body.currency);
     if (rate) lines.push(`Rate: ${rate}`);
     lines.push(...lotLines(state, entry.body.fx));
     lines.push(...notes.other);
@@ -2325,6 +2612,21 @@ function groupTools(ctx: McpContext): ToolSet {
 // ---------------------------------------------------------------- notes and kinds
 
 /** The group's notes (assumption events), newest first. */
+/** chit_history's logged_since: "24h", "2d", "90m" back from now, or an ISO time; the ISO instant it means. */
+function loggedSince(v: string | undefined, nowMs: number): string | undefined {
+  if (v === undefined || !v.trim()) return undefined;
+  const text = v.trim();
+  const rel = /^(\d{1,4})\s*(m|min|h|d)$/i.exec(text);
+  if (rel) {
+    const unit = rel[2]!.toLowerCase();
+    const ms = Number(rel[1]) * (unit === "d" ? DAY_MS : unit === "h" ? 3_600_000 : 60_000);
+    return new Date(nowMs - ms).toISOString();
+  }
+  const at = /^\d{4}-\d{2}-\d{2}(T\d{2}:\d{2}(:\d{2}(\.\d{1,3})?)?(Z|[+-]\d{2}:\d{2}))?$/.test(text) ? Date.parse(text.length === 10 ? `${text}T00:00:00Z` : text) : NaN;
+  if (Number.isNaN(at)) throw new InputError(`logged_since: "${cleanText(text, 40)}" is not a time I can read; use "24h", "2d" or one like 2026-12-15T08:00:00Z.`);
+  return new Date(at).toISOString();
+}
+
 function noteRows(state: State) {
   return [...state.assumptions]
     .sort((a, b) => b.seq - a.seq)

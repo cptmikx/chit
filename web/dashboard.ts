@@ -1,14 +1,15 @@
 // /g/<group>#<view key>: the verified dashboard.
 import { rateText } from "../src/core/show.ts";
-import type { Currency, EventBodyOf, MemberId, Net, SignedEvent, State, Transfer, UnsignedEvent } from "../src/core/types.ts";
+import type { Currency, EventBodyOf, MemberId, Net, SignedEvent, State, Transfer, UnsignedEvent, Voided } from "../src/core/types.ts";
 import { applyEvent, groupFingerprint, ledgerFingerprint, membershipLog } from "../src/core/chain.ts";
 import { b64, nameKey, unb64 } from "../src/core/codec.ts";
 import { ed25519PublicKey } from "../src/core/crypto.ts";
-import { allConverted, marketRates, notConverted, nothingConverts, viewIn, type ViewIn, type ViewRates } from "../src/core/convert.ts";
+import { allConverted, autoFx, autoTarget, marketDays, notConverted, nothingConverts, viewIn, type DayTables, type MarketTable, type ViewIn } from "../src/core/convert.ts";
+import { dayRange } from "../src/core/show.ts";
 import { balances, cashLots, mainCurrencyOf, mergeNet, simplify } from "../src/core/ledger.ts";
 import { apportion, parseAmount } from "../src/core/money.ts";
 import { KINDS } from "../src/core/kinds.ts";
-import { ApiError, StaleError, getConfig, getRates, linkInfo, postEvent } from "./api.ts";
+import { ApiError, StaleError, getConfig, getRates, getRatesWithin, linkInfo, postEvent } from "./api.ts";
 import {
   CONNECTOR_WARNING,
   type Kid,
@@ -21,12 +22,15 @@ import {
   h,
   nameText,
   icon,
+  pencilLine,
+  pencilTick,
   replaceKids,
   runBusy,
   secretPanel,
   setLabel,
   setStatus,
   statusLine,
+  tickTarget,
 } from "./dom.ts";
 import { GroupData, describeError } from "./groupdata.ts";
 import { addDays, cleanInput, connectorUrl, fileSlug, fmtBytes, fmtDate, fmtDay, fmtTime, joinUrl, laterIso, nextLinkLabel, nextParties, plural, revokeQuestion, seedFromConnectorLink, short } from "./links.ts";
@@ -62,7 +66,11 @@ import {
   type MoneyCard,
   type RowCtx,
 } from "./render.ts";
-import { forgetLink, forgetMe, keepMarket, keptMarket, listGroups, loadGroup, loadLinks, rememberMyCurrency, saveGroup, type KeptMarket } from "./store.ts";
+import { forgetLink, forgetMe, keepDay, keptDay, listGroups, loadGroup, loadLinks, rememberMyCurrency, saveGroup } from "./store.ts";
+import { notifyCard } from "./notify.ts";
+import { TabPanel, type TabHost } from "./tab.ts";
+import { SPLIT4, homeSummary, otherOf, split4, split4Label, standingText, tabMemo, type Split4 } from "./tab-view.ts";
+import { TICK_KEY, adoptTicks, compact, parseTicks, reconcile, seenLine, startTicks, tickAll, tickTargets, ticker, ticksText, undoTicks, withTicks, type TickRow, type Ticks } from "./ticks.ts";
 
 const HISTORY_PAGE = 30;
 /** a run of more than this many imported entries folds into one group */
@@ -111,6 +119,9 @@ function amountText(s: string): string {
 }
 
 /** A Date as the phone's own calendar day, "2026-12-09". */
+/** Said after a write that wanted the automatic rate but got no table in time (or none for that day). */
+const NO_RATE_NOW = "No market rate right now: saved without a rate; it shows at that day's rate.";
+
 function localDay(d: Date): string {
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
 }
@@ -128,8 +139,27 @@ function dayWord(day: string): string {
   return `${wd} ${fmtDay(day)}`;
 }
 
-/** One row of History: what it is, the day it goes under, how to draw it. */
-type HistRow = { seq: number; day: string; imported?: string; draw: () => HTMLElement };
+/** One row of History: what it is, the day it goes under, what the tick's label calls it, how to draw it. */
+type HistRow = { seq: number; day: string; imported?: string; name: string; draw: () => HTMLElement };
+
+/** How many History rows a unit is (a row, or a folded run of imported ones). */
+function unitSize(u: HistRow | HistRow[]): number {
+  return Array.isArray(u) ? u.length : 1;
+}
+
+/** "5 Dec → 9 Dec" for a run of rows over several days, else null. */
+function runSpan(run: HistRow[]): string | null {
+  const days = run.map((r) => r.day).sort();
+  return days[0] === days[days.length - 1] ? null : `${fmtDay(days[0]!)} → ${fmtDay(days[days.length - 1]!)}`;
+}
+
+/** Ticked rows grey out top to bottom, all of it within this (ms); each row's own fade is SETTLE_MS of it. */
+const SETTLE_TOTAL_MS = 380;
+const SETTLE_MS = 170;
+/** how long "Ticked off 5 · Undo" stays (longer while a finger or the focus is on it) */
+const TOAST_MS = 6000;
+/** this phone has ticked something off once (any group): the first-use line under History's title is gone for good */
+const TICKED_ONCE_KEY = "chit:ticked-once";
 
 /** The add form, built once per signed-in person; `refresh` brings its lists up to date without touching what is typed. */
 interface AddForm {
@@ -146,11 +176,13 @@ export interface DashOpts {
   welcome?: HTMLElement;
   /** data is already loaded (create/join just built it) */
   preloaded?: boolean;
+  /** a tab just started or joined: its steps on top (web/tab.ts tabSteps), made with the dashboard's signer */
+  tabWelcome?: (host: TabHost) => HTMLElement;
 }
 
 export async function mountDashboard(root: HTMLElement, o: DashOpts): Promise<void> {
   const d = new Dashboard(root, o.data);
-  await d.start(o.welcome, o.preloaded ?? false);
+  await d.start(o.welcome, o.preloaded ?? false, o.tabWelcome);
 }
 
 /** per group: the highest record number this browser has shown in History ("new since you last looked") */
@@ -223,26 +255,38 @@ class Dashboard {
   private readonly banner = h("div", "banners");
   /** One thing at a time: Balances (settle up, balances, cash), History (entries, notes), Group (people, links, the
    * record). Wide screens show Balances and History side by side under the first tab. */
-  private tab: "money" | "history" | "group" = "money";
+  private tab: "money" | "history" | "group" = "history";
   private readonly tabsEl = h("nav", { class: "tabs", attrs: { role: "tablist", "aria-label": "Sections" } });
   private setTab(t: "money" | "history" | "group"): void {
     this.tab = t;
     this.root.dataset.tab = t;
-    for (const b of this.tabsEl.querySelectorAll<HTMLElement>("button")) b.setAttribute("aria-selected", String(b.dataset.tab === t));
+    this.markTabs();
+    this.renderTabs(this.data.state);
   }
-  /** on the tab labels: how many rows are new in History ("History · 3"), a dot on Group when a link runs out soon */
+
+  /** Wide screens show History beside Balances, with no tab of its own: the one tab there ("Balances & History") is
+   * the picked one whenever either is open. The tab drawn as picked is always the one marked aria-selected, also when
+   * the window is resized across the line. */
+  private readonly wide = typeof window.matchMedia === "function" ? window.matchMedia("(min-width: 1000px)") : null;
+  private markTabs(): void {
+    const shown = this.wide?.matches && this.tab === "history" ? "money" : this.tab;
+    for (const b of this.tabsEl.querySelectorAll<HTMLElement>("button")) b.setAttribute("aria-selected", String(b.dataset.tab === shown));
+  }
+  /** on the tab labels: how many rows came in since History was last looked at ("History · 3", only while another
+   * tab is open), a dot on Group when a link runs out soon */
   private readonly tabBadge = { history: h("span", { class: "tab-n", attrs: { hidden: "" } }), group: h("span", { class: "tab-dot", attrs: { hidden: "" } }) };
 
-  // "new since you last looked": rows above `seenBase` that someone else added are marked for this page view; the tab
-  // count goes by `seenNow`, what is stored (it moves up once History has been on screen for SEEN_AFTER_MS)
+  // "new since you last looked" (chit:seen): what History last showed on this phone. It moves up once History has been
+  // on screen for SEEN_AFTER_MS; the History tab counts rows above it while another tab is open. The rows themselves
+  // say what is new by being not ticked off yet (web/ticks.ts), so a row never carries two signals.
   private seenBase: number | null = null;
+  /** chit:seen as this phone had it when the page opened (null: none), where a first tick state starts from */
+  private seenAtStart: number | null = null;
   private seenNow = 0;
   private histVisible = false;
   /** the head History was last on screen at; stored when the page goes away */
   private histViewedSeq = 0;
   private histTimer = 0;
-  /** this render's new rows: seq -> label */
-  private fresh = new Map<number, string>();
   /** the signed-in person's links all run out within LINK_WARN_DAYS */
   private linkSoon = false;
   /** the form's "New connector link" button, for the expiry note's own copy of it */
@@ -283,9 +327,40 @@ class Dashboard {
   private adminBuilt = false;
   /** join links made from Members ("New join link"): shown once, kept across re-renders */
   private readonly memberPanels = h("div", "panels");
-  /** "Confirm everything so far": one button + status near the top, one in My links; kept across re-renders */
-  private readonly confirmTop = { btn: button("Confirm everything so far", "btn primary small", "check"), status: statusLine() };
-  private readonly confirmMine = { btn: button("Confirm everything so far", "btn", "check"), status: statusLine() };
+  /** "Seal with your passkey" under Group › My links: folded away, built once (its open state and status survive
+   * re-renders); the record's `confirm` event in plain words */
+  private readonly seal = {
+    det: h("details", "fold card seal-card"),
+    info: h("div", "seal-info"),
+    btn: button("Seal with my passkey", "btn", "seal"),
+    status: statusLine(),
+  };
+
+  // ---------------------------------------------------------------- ticking off History (web/ticks.ts)
+
+  /** this phone's reading marks for the group (localStorage), read when the record is first drawn */
+  private ticks: Ticks | null = null;
+  /** History as last drawn: its rows in display order, which are ticked, the row the seen line sits above */
+  private hist: { rows: HistRow[]; ticked: boolean[]; line: number; index: Map<number, number> } | null = null;
+  /** the last tick, for Undo: the state before it, and the tick to put the focus back on */
+  /** the last tap's rows (Undo un-ticks exactly these, on the state as it is then) and where the keyboard goes back */
+  private tickUndo: { seqs: number[]; back: number | "all" } | null = null;
+  /** rows the last tap ticked: they settle (grey out, top to bottom) once, in the next drawing */
+  private settling: Set<number> | null = null;
+  /** where the keyboard focus goes once History is drawn again (the tapped tick is gone by then) */
+  private focusAfter: number | "all" | "undo" | null = null;
+  private toastTimer = 0;
+  private toastHeld = false;
+  /** said politely to screen readers: "Ticked off 5", "Undone" */
+  private readonly tickLive = h("p", { class: "sr", attrs: { role: "status", "aria-live": "polite" } });
+  private readonly toastText = h("p", "tt-main");
+  private readonly toastUndo = button("Undo", "btn tt-undo");
+  private readonly toast = h(
+    "div",
+    { class: "tick-toast", attrs: { hidden: "" } },
+    h("div", "tt-text", this.toastText, h("p", "tt-sub", "Only you see your ticks")),
+    this.toastUndo,
+  );
   /** the group check code for the head it was computed for (async: sha256) */
   private gfp: { head: string; fp: string } | null = null;
   private gfpFor: string | null = null;
@@ -301,41 +376,150 @@ class Dashboard {
   constructor(root: HTMLElement, data: GroupData) {
     this.root = root;
     this.data = data;
-    // the table this phone kept, for the first paint and offline (none if older than MARKET_MAX_DAYS); today's table
-    // replaces it the moment /api/rates answers, and the money is drawn again with it
-    this.market = keptMarket();
-    void getRates().then((m) => {
-      if (!m) return;
-      this.market = m;
-      keepMarket(m);
-      if (this.data.state) this.renderMoney(this.data.state);
-    });
     // what the server allows (LINK_REUSE: the "Use my existing link here too" card; MAIN_CURRENCY_WRITES: the main
-    // currency's Change button); off until it answers
+    // currency's Change button; AUTO_RATE: the add form and Mark paid record the day's market rate); off until it answers
     void getConfig().then((c) => {
-      if (c.link_reuse === this.linkReuseOn && c.main_currency === this.mainCurOn) return;
+      if (c.link_reuse === this.linkReuseOn && c.main_currency === this.mainCurOn && c.auto_rate === this.autoRateOn && c.market === this.marketOn && c.tabs === this.tabsOn) return;
+      this.tabsOn = c.tabs;
       this.linkReuseOn = c.link_reuse;
       this.mainCurOn = c.main_currency;
+      this.autoRateOn = c.auto_rate;
+      this.marketOn = c.market;
       if (this.data.state) this.render();
     });
   }
 
+  /** The server records the day's market rate on a new entry with none (AUTO_RATE): the page does the same. */
+  private autoRateOn = false;
+  /** The server has market rates at all (MARKET_RATES not off). Until /api/config answers: not asked for. */
+  private marketOn = false;
+
   /** The server lets a person add the connector link they already use to this group (LINK_REUSE). */
   private linkReuseOn = false;
+  /** TAB_WRITES: two people (a tab, or a group of two) get the add form's four plain choices */
+  private tabsOn = false;
+  /** a tab (two people, no group): its own parts (web/tab.ts); null for a group */
+  private tabUi: TabPanel | null = null;
+  /** a tab's own cards at the top of Settings, and its close card at the end */
+  private readonly tabSetEl = h("div", "tab-set");
+  private readonly tabEndEl = h("div", "tab-end");
+  /** `group` on a group's screens, `tab` on a tab's (the word "group" never shows on a tab) */
+  private w(group: string, tab: string): string {
+    return this.tabUi ? tab : group;
+  }
+  /** What a tab's cards need of the dashboard. */
+  private tabHost(): TabHost {
+    return {
+      data: this.data,
+      me: () => this.me(),
+      sign: (make, step) => this.sign(make, step),
+      openSettings: (focus) => {
+        this.setTab("group");
+        const el = focus ? document.getElementById(focus) : null;
+        (el ?? this.groupEl).scrollIntoView({ behavior: motion(), block: "start" });
+        el?.focus({ preventScroll: true });
+      },
+      redraw: () => this.render(),
+    };
+  }
   /** The server takes a note that sets the main currency (MAIN_CURRENCY_WRITES). Off: the Change button is hidden. */
   private mainCurOn = false;
 
-  /** Today's market rates (per 1 USD): a VIEW aid for entries with no rate of their own. Never written anywhere. */
-  private market: KeptMarket | null = null;
-  /** Today's market rates into `to` (core/convert.ts marketRates: the very same rates chit_balances uses). */
-  private marketInto(st: State, to: Currency): ViewRates {
-    return marketRates(st, to, this.market);
+  /** Each day's market table (per 1 USD) as this page knows it: past days kept on this phone (they never change),
+   * today's from the server this visit only. A view aid for entries with no rate of their own, and the automatic rate
+   * of a new entry. */
+  private dayTables = new Map<string, MarketTable>();
+  /** days the server has no table for (or could not be reached): not asked again until then */
+  private dayMissing = new Map<string, { until: number; none: boolean }>();
+  private dayAsking = new Set<string>();
+  /** The table of one day (core/convert.ts DayTables: the same lookup chit_balances makes on the server): a table,
+   * null (the server has none for that day), undefined (not known here yet: the entry stays out, and says so). */
+  private readonly dayLookup: DayTables = (day) => {
+    const t = this.dayTables.get(day) ?? keptDay(day);
+    if (t) {
+      this.dayTables.set(day, t);
+      return t;
+    }
+    const miss = this.dayMissing.get(day);
+    return miss && miss.until > Date.now() && miss.none ? null : undefined;
+  };
+
+  /**
+   * Asks the server for the day tables a view needs and this page does not have: at most 20 per round (newest first),
+   * 4 at a time; the money is drawn again when they are in, which asks for the next ones. Offline: those entries stay
+   * out of the total, listed, and are asked again a minute later.
+   */
+  private fetchDays(days: string[], after?: () => void): void {
+    if (!this.marketOn) return; // the server has none (or has not said yet): nothing to ask for
+    const now = Date.now();
+    const todo = days.filter((d) => this.dayLookup(d) === undefined && !this.dayAsking.has(d) && !((this.dayMissing.get(d)?.until ?? 0) > now)).slice(0, 20);
+    if (!todo.length) return;
+    for (const d of todo) this.dayAsking.add(d);
+    void (async () => {
+      let changed = false;
+      for (let i = 0; i < todo.length; i += 4) {
+        await Promise.all(
+          todo.slice(i, i + 4).map(async (d) => {
+            const t = await getRates(d);
+            this.dayAsking.delete(d);
+            if (t) {
+              this.dayTables.set(d, t);
+              this.dayMissing.delete(d);
+              if (t.final) keepDay(t); // a day the server has not corroborated yet is used for this visit only
+              changed = true;
+            } else {
+              // null: the server has none for that day (asked again in 10 minutes); undefined: unreachable (1 minute)
+              this.dayMissing.set(d, { until: Date.now() + (t === null ? 600_000 : 60_000), none: t === null });
+              if (t === null) changed = true;
+            }
+          }),
+        );
+      }
+      if (changed && this.data.state) this.renderMoney(this.data.state);
+      after?.();
+    })();
   }
 
-  async start(welcome: HTMLElement | undefined, preloaded: boolean): Promise<void> {
+  /**
+   * The automatic rate a new entry of the page would record (AUTO_RATE on): the market rate of its day into the group's
+   * main currency, when it is in another currency and the day's table is known (core/convert.ts autoTarget and autoFx,
+   * the same rule the server applies to the assistant's entries). `table`: that day's, else what the page knows.
+   */
+  private autoFor(st: State, currency: Currency, amount: number, day: string, table?: MarketTable | null): ReturnType<typeof autoFx> {
+    if (!this.autoRateOn || amount <= 0) return undefined;
+    const to = autoTarget(st, { currency });
+    if (!to) return undefined;
+    return autoFx(table === undefined ? this.dayLookup(day) : table, currency, to, amount, day);
+  }
+
+  /** The quiet line before signing: "≈ 32.11 USD at today's market rate". Asks for the day's table when not known. */
+  private autoLine(st: State, currency: Currency, amount: number | null, day: string, again?: () => void): string {
+    if (!this.autoRateOn || amount === null || amount <= 0 || !autoTarget(st, { currency })) return "";
+    if (this.dayLookup(day) === undefined) this.fetchDays([day], again);
+    const got = this.autoFor(st, currency, amount, day);
+    if (!got) return "";
+    return `≈ ${money(got.converted, got.fx.to)} at ${day === localDay(new Date()) ? "today's market rate" : `the market rate of ${fmtDay(day)}`}`;
+  }
+
+  /** The table of `day` for the automatic rate: asked fresh from the server (today's may have moved since the page
+   * loaded), within RATE_BUDGET_MS; a past day's kept one is used as it is. null: none, or no answer in time (the
+   * entry is then signed without a rate). */
+  private async tableFor(day: string): Promise<MarketTable | null> {
+    const today = localDay(new Date());
+    const kept = day < today ? (this.dayTables.get(day) ?? keptDay(day)) : null;
+    if (kept) return kept;
+    const t = await getRatesWithin(day);
+    if (t) {
+      this.dayTables.set(day, t);
+      if (t.final) keepDay(t);
+    }
+    return t ?? null;
+  }
+
+  async start(welcome: HTMLElement | undefined, preloaded: boolean, tabWelcome?: (host: TabHost) => HTMLElement): Promise<void> {
     this.root.classList.add("dash");
     document.body.classList.add("dash-body");
-    const progress = h("p", "loading", h("span", "spinner", ""), "Loading the group…");
+    const progress = h("p", "loading", h("span", "spinner", ""), loadGroup(this.data.group)?.tab ? "Loading…" : "Loading the group…");
     replaceKids(this.root, progress);
     if (!preloaded) {
       try {
@@ -354,19 +538,30 @@ class Dashboard {
         return;
       }
     }
+    if (this.data.state?.tab) {
+      this.tabUi ??= new TabPanel(this.tabHost());
+      this.root.classList.add("is-tab");
+    }
     if (welcome) this.welcomeEl.appendChild(welcome);
+    if (tabWelcome && this.tabUi) this.welcomeEl.appendChild(tabWelcome(this.tabHost()));
     // phone: one column in this order; wide screens: money on the left, history on the right (CSS grid areas)
-    replaceKids(this.groupEl, h("h2", null, "Group"), h("div", "group-grid", this.mainCurEl, this.membersEl, this.adminEl, this.mineEl, this.recordEl));
+    if (this.tabUi) replaceKids(this.groupEl, h("h2", null, "Settings"), h("div", "group-grid", this.tabSetEl, this.membersEl, this.mainCurEl, this.mineEl, this.recordEl, this.tabEndEl));
+    else replaceKids(this.groupEl, h("h2", null, "Group"), h("div", "group-grid", this.mainCurEl, this.membersEl, this.adminEl, this.mineEl, this.recordEl));
+    // phone notifications (web/notify.ts): shown only when the server has them; opens a tapped notification's entry
+    const toEntry = (seq: number) => void this.refresh().then(() => this.jump(seq));
+    this.mineEl.before(notifyCard({ group: this.data.group, viewKey: this.data.viewKey, state: () => this.data.state, place: "group", onMe: () => ((this.mineBuiltFor = null), this.render()), jump: toEntry, toGroup: () => this.setTab("group") }));
     for (const el of [this.settleEl, this.balancesEl, this.cashEl]) el.dataset.panel = "money";
     for (const el of [this.historyEl, this.notesEl]) el.dataset.panel = "history";
     this.groupEl.dataset.panel = "group";
     replaceKids(
       this.tabsEl,
-      ...([["money", "Balances"], ["history", "History"], ["group", "Group"]] as const).map(([t, label]) =>
+      // what people open Chit for first: the list of what was spent (the header keeps who owes whom one glance away)
+      ...([["history", "History"], ["money", "Balances"], ["group", this.tabUi ? "Settings" : "Group"]] as const).map(([t, label]) =>
         h(
           "button",
           { class: "tab", attrs: { type: "button", role: "tab", "data-tab": t }, onclick: () => this.setTab(t) },
           label,
+          t === "money" ? h("span", "tab-wide", " & History") : null,
           t === "history" ? this.tabBadge.history : t === "group" ? this.tabBadge.group : null,
         ),
       ),
@@ -383,11 +578,11 @@ class Dashboard {
       this.groupEl,
       this.footEl,
       this.fab,
+      this.toast,
+      this.tickLive,
     );
     this.fab.hidden = !this.addForm;
     this.root.addEventListener("chit:add", () => this.openAdd()); // the welcome's "Add your first expense" (welcome.ts OPEN_ADD)
-    this.confirmTop.btn.addEventListener("click", () => this.confirmNow(this.confirmTop.btn, this.confirmTop.status));
-    this.confirmMine.btn.addEventListener("click", () => this.confirmNow(this.confirmMine.btn, this.confirmMine.status));
     this.data.onCopy = () => this.renderFoot();
     if (this.data.state) this.loadSeen(this.data.state);
     this.render();
@@ -401,6 +596,28 @@ class Dashboard {
       this.histTick();
     });
     window.addEventListener("pagehide", () => this.leaveSeen());
+    // ticks made in another tab of this browser: take them over
+    window.addEventListener("storage", (e) => {
+      if (e.key !== this.tickKey()) return;
+      const t = parseTicks(e.newValue);
+      const st = this.data.state;
+      if (!t || !st) return;
+      this.ticks = this.ticks ? adoptTicks(t, this.ticks, this.tickRows(st).map((r) => r.seq)) : t;
+      this.renderHistory(st);
+    });
+    this.seal.btn.addEventListener("click", () => this.sealNow());
+    this.toastUndo.addEventListener("click", () => this.undoTick());
+    // the toast stays while the pointer is on it, or the keyboard (a focus that shows: not one the page moved there
+    // after a tap)
+    const hold = (on: boolean) => {
+      this.toastHeld = on;
+      if (!on && !this.toast.hidden) this.toastLater(2500);
+    };
+    this.toast.addEventListener("pointerenter", (e) => e.pointerType === "mouse" && hold(true));
+    this.toast.addEventListener("pointerleave", (e) => e.pointerType === "mouse" && hold(false));
+    this.toast.addEventListener("focusin", (e) => (e.target as HTMLElement).matches(":focus-visible") && hold(true));
+    this.toast.addEventListener("focusout", () => this.toastHeld && hold(false));
+    this.wide?.addEventListener("change", () => this.markTabs());
     this.watchHistory();
     this.wireFab();
   }
@@ -453,6 +670,7 @@ class Dashboard {
     } catch {
       v = null;
     }
+    this.seenAtStart = v;
     if (v === null) {
       this.storeSeen(st.head.seq);
       v = st.head.seq;
@@ -471,23 +689,12 @@ class Dashboard {
     }
   }
 
-  /** History rows above `base` that someone else added (anyone, when nobody is signed in here): seq -> the label. An
-   * expense where the viewer's share is more than they paid says what they owe. */
-  private freshRows(st: State, me: MemberId | null, base: number | null): Map<number, string> {
-    const out = new Map<number, string>();
-    if (base === null) return out;
-    for (const e of st.entries) {
-      if (e.seq <= base || e.actor === me) continue;
-      let label = "new";
-      if (me && e.kind === "expense" && !e.voided) {
-        const owe = (e.body.owed.find((s) => s.m === me)?.amt ?? 0) - e.body.paid.filter((p) => p.m === me).reduce((s, p) => s + p.amt, 0);
-        if (owe > 0) label = `new · you owe ${bare(owe, e.body.currency)}`;
-      }
-      out.set(e.seq, label);
-    }
-    for (const c of st.cash ?? []) if (c.seq > base && c.actor !== me) out.set(c.seq, "new");
-    for (const a of st.assumptions ?? []) if (a.seq > base && a.actor !== me) out.set(a.seq, "new");
-    return out;
+  /** How many History rows above `base` someone else added (anyone, when nobody is signed in here): the History tab's
+   * count while another tab is open. */
+  private freshCount(st: State, me: MemberId | null, base: number | null): number {
+    if (base === null) return 0;
+    const rows = [...st.entries, ...(st.cash ?? []), ...(st.assumptions ?? [])];
+    return rows.filter((r) => r.seq > base && r.actor !== me).length;
   }
 
   /** History is on screen when it is drawn (its tab, or the wide layout) and inside the viewport. */
@@ -521,7 +728,8 @@ class Dashboard {
 
   private renderTabs(st: State | null): void {
     const me = this.me()?.member ?? null;
-    const n = st ? this.freshRows(st, me, this.seenNow).size : 0;
+    // on History itself the rows say it (not ticked off yet): the count is for while the person is elsewhere
+    const n = st && this.tab !== "history" ? this.freshCount(st, me, this.seenNow) : 0;
     const hb = this.tabBadge.history;
     hb.hidden = !n;
     // read as "History · 3 new"; drawn as a small count
@@ -640,23 +848,25 @@ class Dashboard {
     this.renderMembers(st);
     this.renderMine(st);
     this.renderAdmin(st);
+    this.renderTabParts(st);
     this.renderRecord(st);
     this.renderFoot();
     this.renderTabs(st);
     this.histTick(); // new rows while History is on screen: looked at too, after the same pause
   }
 
-  // ---------------------------------------------------------------- confirmed / via link
+  // ---------------------------------------------------------------- sealed by / logged by assistant
 
-  /** "confirmed": the member who logged it has confirmed with their passkey up to (at least) this seq, or the event is
-   * signed by their passkey itself. "via link": signed by a connector link only, not confirmed since. */
+  /** "sealed": the event is signed by the passkey of the member who logged it, or that member sealed (the record's
+   * `confirm`) up to at least this seq. "assistant": signed by a connector link only, not sealed since. */
   private markOf(st: State, seq: number, actor: MemberId): Mark {
+    if (this.data.events[seq - 1]?.sig?.alg === "webauthn") return { kind: "sealed", by: actor, later: false };
     const m = st.members.find((x) => x.id === actor);
-    if (m && m.confirmed_seq !== null && seq <= m.confirmed_seq) return "confirmed";
-    return this.data.events[seq - 1]?.sig?.alg === "webauthn" ? "confirmed" : "via link";
+    if (m && m.confirmed_seq !== null && seq <= m.confirmed_seq) return { kind: "sealed", by: actor, later: true };
+    return { kind: "assistant", by: actor };
   }
 
-  /** My events signed by a connector link after my last confirm (entries, voids, cash, notes). */
+  /** My events signed by a connector link after my last seal (entries, voids, cash, notes). */
   private unconfirmedMine(st: State, me: MemberId): number {
     const m = st.members.find((x) => x.id === me);
     const from = m?.confirmed_seq ?? 0;
@@ -668,18 +878,29 @@ class Dashboard {
     return n;
   }
 
-  private confirmNow(btn: HTMLButtonElement, status: HTMLElement): void {
+  /** "Seal with my passkey": the record's `confirm` event (one passkey tap), the same as it always was. It also ticks
+   * everything off on this phone: the person just stood behind all of it. */
+  private sealNow(): void {
+    const { btn, status } = this.seal;
     void runBusy(
       btn,
       status,
       async (step) => {
         const ev = await this.sign(() => ({ type: "confirm", body: {} }), step);
-        const msg = `Confirmed: everything up to #${ev.seq - 1} is right, signed with your passkey.`;
-        setStatus(this.confirmMine.status, "ok", msg);
-        if (status !== this.confirmMine.status) setStatus(status, "ok", msg);
+        const st = this.data.state;
+        if (st && this.ticks) {
+          this.syncTicks(st);
+          this.ticks = tickAll(this.ticks, st.head.seq);
+          this.saveTicks(this.ticks);
+          this.tickedOnce();
+          this.tickUndo = null;
+          this.renderHistory(st);
+        }
+        setStatus(status, "ok", `Sealed: your passkey stands behind everything up to #${ev.seq - 1}. History is ticked off too.`);
+        setLabel(btn, "Seal with my passkey");
       },
       (err) => {
-        if (err instanceof StaleError) setLabel(btn, "Confirm again");
+        if (err instanceof StaleError) setLabel(btn, "Seal again");
         return describeError(err);
       },
     );
@@ -759,14 +980,14 @@ class Dashboard {
         else if (r.what === "removed") {
           removed = true;
           what = ` was removed by ${by(r.seq)}`;
-        } else what = " started the group";
+        } else what = this.w(" started the group", " started it");
         return h("li", null, h("b", null, r.name), what, when(r.seq), h("span", "chg-seq mono", ` #${r.seq}`));
       });
     const seenIt = () => {
       this.seeGroup(st, fp);
       this.renderTop();
     };
-    const code = h("p", "small", "Group check code now ", h("span", "mono", fp), ".");
+    const code = h("p", "small", this.w("Group check code now ", "People check code now "), h("span", "mono", fp), ".");
     if (removed || !rows.length) {
       // a real problem until the person says it was expected
       const ok = button("OK, seen", "btn small");
@@ -778,7 +999,7 @@ class Dashboard {
         h(
           "div",
           null,
-          h("p", null, h("b", null, removed ? "Someone was removed from the group" : "The group check code changed, but nobody joined or left")),
+          h("p", null, h("b", null, removed ? this.w("Someone was removed from the group", "Someone was removed") : this.w("The group check code changed, but nobody joined or left", "The people check code changed, but nobody joined"))),
           rows.length ? h("ul", "changes", ...rows) : h("p", null, "Since this phone last looked."),
           code,
           h("p", "small", "Not expected? Compare the check codes with the others before you trust these numbers."),
@@ -810,15 +1031,23 @@ class Dashboard {
         : h("p", "sync", `Updated ${fmtTime(new Date(d.lastPull || Date.now()).toISOString())}`);
     const badge =
       st && d.ok
-        ? verifiedBadge(d.events.length, ledgerFingerprint(st.head.seq, st.head.hash), this.groupCode(st), this.codesOpen, (o) => {
-            this.codesOpen = o;
-          })
+        ? verifiedBadge(
+            d.events.length,
+            ledgerFingerprint(st.head.seq, st.head.hash),
+            this.groupCode(st),
+            this.codesOpen,
+            (o) => {
+              this.codesOpen = o;
+            },
+            this.w("Group check code", "People check code"),
+          )
         : st && !d.failure && d.serverEvents
           ? h("div", { class: "badge bad", attrs: { role: "alert" } }, icon("warn", "icon seal"), h("div", null, h("p", "badge-main", "The server disagrees with this phone"), h("p", "badge-sub", `Showing this phone's copy: ${plural(d.events.length, "signed record", "signed records")}, checked here.`)))
           : h("div", { class: "badge bad", attrs: { role: "alert" } }, icon("warn", "icon seal"), h("div", null, h("p", "badge-main", "Check failed: don't trust these numbers"), h("p", "badge-sub", "See the red note below.")));
     const bar = brandBar(
       h("div", "top-tools", st ? this.faces(st) : null, refresh),
-      h("h1", "band-title", st?.name ?? "Group"),
+      h("h1", "band-title", st && this.tabUi ? this.tabUi.title(st) : (st?.name ?? "Group")),
+      st && this.tabUi ? this.tabUi.underTitle(st) : null,
       st ? this.heroEl : null,
       badge,
       h(
@@ -836,27 +1065,7 @@ class Dashboard {
     if (st && d.ok) {
       const change = this.groupChange(st);
       if (change) banners.push(change);
-      const me = this.me();
-      const n = me ? this.unconfirmedMine(st, me.member) : 0;
-      if (me && n > 0) {
-        banners.push(
-          h(
-            "div",
-            { class: "banner info confirm-strip", attrs: { role: "status" } },
-            icon("seal"),
-            h(
-              "div",
-              null,
-              h("p", null, `${plural(n, "entry", "entries")} logged through your assistant since you last confirmed. Look them over, then Confirm.`),
-              h("p", "small", "Tap one in History: it says “via link” until you confirm, then “confirmed”."),
-              this.confirmTop.btn,
-              this.confirmTop.status,
-            ),
-          ),
-        );
-      } else if (!this.confirmTop.btn.disabled) {
-        setStatus(this.confirmTop.status, "", ""); // nothing left to confirm: next time the strip starts clean
-      }
+      // nothing here asks anyone to look things over: History's own rows say what is new (not ticked off yet)
     }
     if (this.data.failure) {
       banners.push(
@@ -927,6 +1136,10 @@ class Dashboard {
     if (st && st.origin !== location.origin) {
       banners.push(h("div", "banner warn", icon("warn"), h("p", null, `This group belongs to ${st.origin}. Passkeys only sign there; open the group from that address.`)));
     }
+    const closed = st && this.tabUi ? this.tabUi.closedBanner(st) : null;
+    if (closed) banners.unshift(closed);
+    const carry = st && this.tabUi ? this.tabUi.carryBanner(st) : null;
+    if (carry) banners.unshift(carry);
     replaceKids(this.banner, ...banners);
   }
 
@@ -956,9 +1169,10 @@ class Dashboard {
     let error: string | undefined;
     if (this.showIn) {
       try {
-        // an entry's own rate always wins; today's market rate only fills in where an entry has none; one recorded hop
-        // then a market rate (ARS→EUR recorded, EUR→CZK today) counts too: viewIn, exactly as chit_balances
-        const cv = viewIn(st, this.showIn, this.marketInto(st, this.showIn));
+        // an entry's own rate always wins; the market rate of the entry's OWN day only fills in where an entry has none;
+        // one recorded hop then a market rate (ARS→EUR recorded, EUR→CZK that day) counts too: viewIn, as chit_balances
+        this.fetchDays(marketDays(st.entries, this.showIn));
+        const cv = viewIn(st, this.showIn, {}, this.dayLookup);
         const left = Object.keys(cv.unconverted).sort();
         // the page's own default, and not one entry is in it or converts into it (no rate anywhere): each currency
         // as paid rather than an empty card, as chit_balances does (the same rule)
@@ -988,14 +1202,13 @@ class Dashboard {
   private standing(st: State, v: MoneyView, me: MemberId | null): Standing {
     if (!st.entries.length) return { label: "Nothing logged yet", amount: null, sub: "Tell your assistant what you paid. It shows up here." };
     const lead = v.to ?? (this.mainCur(st) || v.cards[0]?.cur) ?? "";
-    const market = !!v.cv && (v.cv.used.some((u) => u.rates.some((r) => r.source.includes("view only"))) || v.cv.chained.some((c) => c.source.includes("view only")));
-    // "everything" only when every entry made it in (core/convert.ts allConverted, as chit_balances); a market rate
-    // names its table's day, which is not always today (the kept table, offline)
-    const day = this.market ? fmtDay(this.market.day) : "";
+    // "everything" only when every entry made it in (core/convert.ts allConverted, as chit_balances); an entry with no
+    // rate of its own went in at the market rate of its own day
+    const market = !!v.cv && v.cv.daily.length > 0;
     const everyIn = (c: MoneyCard): string | null => {
       if (!c.conv || v.cards.length !== 1 || !v.cv) return null;
       if (!allConverted(v.cv)) return `In ${c.cur}, except ${plural(v.cv.missing.length, "entry", "entries")} with no rate into it (below).`;
-      return `Everything in ${c.cur}, at ${market ? `the entries' rates, the market rate of ${day} where an entry has none` : "the rates in the entries"}.`;
+      return `Everything in ${c.cur}, at ${market ? "the entries' rates, each day's market rate where an entry has none" : "the rates in the entries"}.`;
     };
     if (me) {
       const mine = v.cards
@@ -1059,7 +1272,8 @@ class Dashboard {
   );
 
   private renderAdd(st: State): void {
-    const me = this.me()?.member ?? null;
+    // a closed tab takes nothing more: no form
+    const me = st.closed ? null : (this.me()?.member ?? null);
     if (me !== this.addFor) {
       this.addFor = me;
       this.addForm = me ? this.buildAdd(me) : null;
@@ -1081,11 +1295,12 @@ class Dashboard {
     return this.mainCur(st) || (this.currencies(st)[0] ?? "");
   }
 
-  /** Open the add form on Balances, bring it into view, the cursor in "What was it?". */
+  /** Open the add form where the person is (History or Balances; from Group, History), bring it into view, the cursor
+   * in "What was it?". */
   private openAdd(): void {
     const f = this.addForm;
     if (!f) return;
-    this.setTab("money");
+    if (this.tab === "group") this.setTab("history");
     f.det.open = true;
     f.desc.focus({ preventScroll: true });
     this.addEl.scrollIntoView({ behavior: motion(), block: "start" });
@@ -1112,8 +1327,51 @@ class Dashboard {
       }
     });
     const chips = h("div", { class: "chips", attrs: { id: "add-split", role: "group", "aria-labelledby": "add-split-l" } });
+    // two people (a tab; with TAB_WRITES, a group of two): four plain choices in place of "Paid by" and the chips
+    let choice: Split4 = "me-even";
+    let two: { other: MemberId; name: string } | null = null;
+    const seg4 = h("div", { class: "split4", attrs: { id: "add-split4", role: "radiogroup", "aria-label": "Who paid, and how it splits" } });
+    const drawSeg4 = () => {
+      replaceKids(
+        seg4,
+        ...SPLIT4.map((c) => {
+          const l = split4Label(c, two?.name ?? "");
+          const on = c === choice;
+          return h(
+            "button",
+            { class: "s4", attrs: { type: "button", role: "radio", "aria-checked": String(on), tabindex: on ? "0" : "-1", "data-c": c } },
+            h("span", "s4-paid", l.paid),
+            h("span", "s4-how", l.how),
+          );
+        }),
+      );
+    };
+    seg4.addEventListener("click", (ev) => {
+      const b = (ev.target as Element).closest<HTMLElement>(".s4");
+      if (!b) return;
+      choice = b.dataset.c as Split4;
+      drawSeg4();
+      seg4.querySelector<HTMLElement>(`[data-c="${choice}"]`)?.focus();
+      summarize();
+    });
+    seg4.addEventListener("keydown", (ev) => {
+      const i = SPLIT4.indexOf(choice);
+      const step = ev.key === "ArrowRight" || ev.key === "ArrowDown" ? 1 : ev.key === "ArrowLeft" || ev.key === "ArrowUp" ? -1 : 0;
+      if (!step) return;
+      ev.preventDefault();
+      choice = SPLIT4[(i + step + SPLIT4.length) % SPLIT4.length]!;
+      drawSeg4();
+      seg4.querySelector<HTMLElement>(`[data-c="${choice}"]`)?.focus();
+      summarize();
+    });
     const each = h("p", { class: "add-each", attrs: { "aria-live": "polite" } });
+    // AUTO_RATE: what it comes to in the main currency at the day's market rate, before signing
+    const autoEl = h("p", { class: "add-auto", attrs: { id: "add-auto", "aria-live": "polite" } });
     const moreSum = h("span", "more-sum");
+    const splitField = h("div", "field", h("span", { class: "field-l", attrs: { id: "add-split-l" } }, "Split with"), chips, each, h("p", "add-hint", "Uneven, or a receipt with items? Tell your assistant."));
+    const payerField = h("label", { class: "field", attrs: { for: "add-payer" } }, h("span", null, "Paid by"), h("span", "sel", payer));
+    // the four choices sit right under the amount (no fold to open); the split's line goes with them
+    const seg4Field = h("div", { class: "field split4-field", attrs: { hidden: "" } }, seg4);
     const more = h(
       "details",
       "add-more",
@@ -1127,7 +1385,7 @@ class Dashboard {
           h("label", { class: "field", attrs: { for: "add-day" } }, h("span", null, "Day"), dayBox),
           h("label", { class: "field", attrs: { for: "add-kind" } }, h("span", null, "Category"), h("span", "sel", kind)),
         ),
-        h("div", "field", h("span", { class: "field-l", attrs: { id: "add-split-l" } }, "Split with"), chips, each, h("p", "add-hint", "Uneven, or a receipt with items? Tell your assistant.")),
+        splitField,
       ),
     );
     const status = statusLine();
@@ -1159,6 +1417,22 @@ class Dashboard {
       dayFace.textContent = d;
       moreSum.textContent = `${d} · ${capital(kind.value)} · ${who}`;
       const total = amountOf();
+      if (two) {
+        moreSum.textContent = `${d} · ${capital(kind.value)}`;
+        if (total === null) replaceKids(each, choice.endsWith("even") ? "Half each." : choice === "me-all" ? `All of it is ${two.name}'s share.` : "All of it is your share.");
+        else {
+          const meId = me;
+          const sh = split4(choice, meId, two.other, total).owed;
+          const mine = sh.find((x) => x.m === meId)?.amt ?? 0;
+          const theirs = sh.find((x) => x.m === two!.other)?.amt ?? 0;
+          replaceKids(each, "Your share ", h("span", "amt-txt", money(mine, cur.value)), ` · ${two.name}'s `, h("span", "amt-txt", money(theirs, cur.value)));
+        }
+        const date2 = /^\d{4}-\d{2}-\d{2}$/.test(day.value) ? day.value : today();
+        const line2 = st ? this.autoLine(st, cur.value, total, date2, summarize) : "";
+        autoEl.textContent = line2;
+        autoEl.hidden = !line2;
+        return;
+      }
       // what each one's share comes to, as soon as there is an amount
       if (total !== null && ids.length > 1) {
         const hi = Math.max(...apportion(total, ids.map(() => 1)));
@@ -1168,6 +1442,10 @@ class Dashboard {
       } else {
         replaceKids(each, ids.length ? "Split evenly between the people picked." : "Pick at least one person.");
       }
+      const date = /^\d{4}-\d{2}-\d{2}$/.test(day.value) ? day.value : today();
+      const line = st ? this.autoLine(st, cur.value, total, date, summarize) : "";
+      autoEl.textContent = line;
+      autoEl.hidden = !line;
     };
     const clearBad = (el: Element) => {
       el.removeAttribute("aria-invalid");
@@ -1235,6 +1513,16 @@ class Dashboard {
       } else if (cur.value === curSet && lead !== curSet && curs.includes(lead)) {
         cur.value = curSet = lead; // nothing picked by hand: follow the group's leading currency
       }
+      const o = st.tab || (this.tabsOn && live.length === 2) ? live.find((m) => m.id !== me) : undefined;
+      const was = two ? `${two.other}:${two.name}` : "";
+      two = o ? { other: o.id, name: o.name } : null;
+      if ((two ? `${two.other}:${two.name}` : "") !== was) drawSeg4();
+      seg4Field.hidden = !two;
+      payerField.hidden = !!two;
+      splitField.hidden = !!two;
+      // the shares' line goes with whichever split is shown
+      if (two && each.parentElement !== seg4Field) seg4Field.append(each);
+      else if (!two && each.parentElement !== splitField) chips.after(each);
       summarize();
     };
 
@@ -1269,16 +1557,34 @@ class Dashboard {
           }
           if (total <= 0) throw new FieldProblem(amt, "The amount must be more than zero.");
           const picks = pickedIds();
-          if (!picks.length) throw new FieldProblem(chips, "Pick at least one person to split it with.");
+          if (!two && !picks.length) throw new FieldProblem(chips, "Pick at least one person to split it with.");
           const parts = apportion(total, picks.map(() => 1));
-          const owed = picks.map((m, i) => ({ m, amt: parts[i]! })).filter((s) => s.amt > 0);
+          const four = two ? split4(choice, me, two.other, total) : null;
+          const owed = four ? four.owed : picks.map((m, i) => ({ m, amt: parts[i]! })).filter((s) => s.amt > 0);
           const date = /^\d{4}-\d{2}-\d{2}$/.test(day.value) ? day.value : today();
-          const paidBy = payer.value;
-          await this.sign(() => ({ type: "expense", body: { desc: text, date, kind: kind.value, currency: c, total, paid: [{ m: paidBy, amt: total }], owed } }), step);
+          const paidBy = four ? four.paid[0]!.m : payer.value;
+          // AUTO_RATE: that day's table, asked fresh (never one kept from an earlier day's visit), before the passkey
+          const st0 = this.data.state;
+          let table: MarketTable | null = null;
+          const tried = !!st0 && this.autoRateOn && !!autoTarget(st0, { currency: c });
+          if (tried) {
+            step("Getting that day's market rate…");
+            table = await this.tableFor(date);
+          }
+          let auto: ReturnType<typeof autoFx>;
+          const added = await this.sign((st) => {
+            auto = this.autoFor(st, c, total, date, table);
+            const body = { desc: text, date, kind: kind.value, currency: c, total, paid: [{ m: paidBy, amt: total }], owed };
+            return { type: "expense", body: auto ? { ...body, fx: [auto.fx] } : body };
+          }, step);
           desc.value = "";
           amt.value = "";
           summarize();
-          setStatus(status, "ok", `Added: ${text}, ${money(total, c)}. It's in History under ${dayWord(date)}.`);
+          const conv = auto ? ` (${money(auto.converted, auto.fx.to)} at that day's market rate, recorded as automatic)` : "";
+          const noRate = tried && !auto ? ` ${NO_RATE_NOW}` : "";
+          setStatus(status, "ok", `Added: ${text}, ${money(total, c)}${conv}. It's in History under ${dayWord(date)}.${noRate}`);
+          // added from History: the person stays there and sees the new row (signed with their passkey: ticked already)
+          if (this.tab === "history") this.showRow(added.seq);
           // saved: the button says so in green for a moment, then is ready for the next one
           setLabel(btn, "Added");
           btn.classList.add("done");
@@ -1312,8 +1618,10 @@ class Dashboard {
           "div",
           "add-row add-money",
           h("div", "field", h("label", { class: "field-l", attrs: { for: "add-amt" } }, "Amount"), h("div", "amt-box", amt, h("span", "sel cur-sel", cur))),
-          h("label", { class: "field", attrs: { for: "add-payer" } }, h("span", null, "Paid by"), h("span", "sel", payer)),
+          payerField,
         ),
+        seg4Field,
+        autoEl,
         more,
         h("div", "add-actions", btn, status),
       ),
@@ -1337,7 +1645,7 @@ class Dashboard {
         h(
           "p",
           "st-me",
-          h("button", { class: "linkish", attrs: { type: "button" }, onclick: () => (this.setTab("group"), this.mineEl.scrollIntoView({ behavior: motion(), block: "start" })) }, "In the group? See your side with your passkey"),
+          h("button", { class: "linkish", attrs: { type: "button" }, onclick: () => (this.setTab("group"), this.mineEl.scrollIntoView({ behavior: motion(), block: "start" })) }, this.w("In the group? See your side with your passkey", "Is this yours? See your side with your passkey")),
         ),
       );
     }
@@ -1391,6 +1699,8 @@ class Dashboard {
     li.classList.add("paying");
     // the question names who is picked so far ("Ben + Cy paid you …" until one of them is); save waits for the picks
     const q = h("p", "t-q");
+    // AUTO_RATE: "≈ 32.11 USD at today's market rate", before signing
+    const autoText = this.autoLine(st, cur, t.amount, localDay(new Date()));
     const sync = () => {
       replaceKids(q, `${capital(sayName(st, p.pick.from ?? t.from, me))} paid ${sayName(st, p.pick.to ?? t.to, me)} `, h("span", "amt-txt", money(t.amount, cur)), " today?");
       if (!payBusy(p)) p.save.disabled = !p.pick.from || !p.pick.to;
@@ -1422,6 +1732,7 @@ class Dashboard {
       "div",
       { class: "t-confirm", attrs: { role: "group", "aria-label": "Mark this payment as paid" } },
       q,
+      autoText ? h("p", "t-auto", autoText) : null,
       who("from"),
       who("to"),
       h("div", "t-btns", p.save, p.cancel),
@@ -1479,18 +1790,34 @@ class Dashboard {
       p.save,
       p.status,
       async (step) => {
-        await this.sign(() => {
+        // AUTO_RATE: today's table, asked fresh, before the passkey
+        const st0 = this.data.state;
+        let table: MarketTable | null = null;
+        const tried = !!st0 && this.autoRateOn && !!autoTarget(st0, { currency: cur });
+        if (tried) {
+          step("Getting today's market rate…");
+          table = await this.tableFor(date);
+        }
+        let pinned = false;
+        await this.sign((st) => {
           // the latest entries came in just before signing and the row changed or went: never sign what it no longer says
           if (!p.li?.isConnected || !p.t || p.t.amount !== t.amount) throw new Error("The balances just changed. Look at Settle up again, then save.");
           // one payment between the two members, for the row's whole amount (a party's balance moves the same whoever of it is picked)
-          return { type: "payment", body: { from, to, currency: cur, amount: t.amount, date } };
+          const auto = this.autoFor(st, cur, t.amount, date, table);
+          pinned = !!auto;
+          const body = { from, to, currency: cur, amount: t.amount, date };
+          return { type: "payment", body: auto ? { ...body, fx: [auto.fx] } : body };
         }, step);
         const st = this.data.state!;
         const me = this.me()?.member ?? null;
         const ghost = p.li;
         this.pay = null;
         this.renderMoney(st);
-        setStatus(this.settleStatus, "ok", `Saved: ${capital(sayName(st, from, me))} paid ${sayName(st, to, me)} ${money(t.amount, cur)}. It's in History under ${dayWord(date)}.`);
+        setStatus(
+          this.settleStatus,
+          "ok",
+          `Saved: ${capital(sayName(st, from, me))} paid ${sayName(st, to, me)} ${money(t.amount, cur)}. It's in History under ${dayWord(date)}.${tried && !pinned ? ` ${NO_RATE_NOW}` : ""}`,
+        );
         this.leave(ghost, p.index, p.key);
       },
       (err) => {
@@ -1590,19 +1917,8 @@ class Dashboard {
   private renderBalances(st: State, v: MoneyView, me: MemberId | null): void {
     const kids: Kid[] = [h("h2", null, "Balances")];
     if (!st.entries.length) {
-      // signed in: one button opens the add form; either way, the assistant can log it too
-      const first = me ? button("Add your first expense", "btn primary", "plus") : null;
-      first?.addEventListener("click", () => this.openAdd());
-      kids.push(
-        h(
-          "div",
-          "card empty first-run",
-          h("span", { class: "ic k-receipt", attrs: { "aria-hidden": "true" } }, icon("receipt")),
-          h("p", "empty-title", "No expenses yet"),
-          first,
-          h("p", "empty-or", me ? "or tell your assistant what you paid" : "Tell your assistant what you paid."),
-        ),
-      );
+      // signed in: one button opens the add form; either way, the assistant can log it too (History says the same)
+      kids.push(this.firstRun(me));
       replaceKids(this.balancesEl, ...kids);
       return;
     }
@@ -1632,7 +1948,7 @@ class Dashboard {
   /** Under the tiles when one currency is picked: which rates were used, what had none. */
   private convNote(st: State, cv: ViewIn): HTMLElement {
     const box = h("div", "conv-note");
-    if (cv.used.length || cv.chained.length) {
+    if (cv.used.length || cv.chained.length || cv.daily.length) {
       const ul = h("ul", "rates");
       for (const u of cv.used) {
         for (const r of u.rates) {
@@ -1644,6 +1960,11 @@ class Dashboard {
         ul.appendChild(
           h("li", null, `${c.from} → ${c.through} at each entry's own rate, then `, h("span", "mono", rateText(c.through, c.rate, cv.currency)), ` · ${c.source} · ${plural(c.entries, "entry", "entries")}`),
         );
+      }
+      // no rate of its own: each entry at the market rate of its own day, "CLP → USD at each entry's day's market rate"
+      for (const d of cv.daily) {
+        const route = d.through ? `${d.from} → ${d.through} at each entry's own rate, then ${d.through} → ${cv.currency}` : `${d.from} → ${cv.currency}`;
+        ul.appendChild(h("li", null, `${route} at each entry's day's market rate · ${dayRange(d.first, d.last)} · ${plural(d.entries, "entry", "entries")} · view only`));
       }
       // one quiet line; the list of rates opens on a tap
       box.appendChild(h("details", "blk rates-fold", h("summary", null, `Rates used for ${cv.currency}`), ul));
@@ -1664,6 +1985,9 @@ class Dashboard {
           "blk unconv",
           h("p", "blk-h", "Not converted"),
           h("p", null, `No rate into ${cv.currency} was recorded for `, ...cv.missing.flatMap((s, i) => [i ? ", " : "", this.jumpLink(s)]), `.${why}`),
+          cv.unknownDays.length
+            ? h("p", "muted small", `No market rate known here yet for ${dayRange(cv.unknownDays[cv.unknownDays.length - 1]!, cv.unknownDays[0]!)}; they come in when the server has them.`)
+            : null,
           h("p", "muted small", "Ask your assistant to add a rate to those entries, or settle them in their own currency."),
         ),
       );
@@ -1711,7 +2035,7 @@ class Dashboard {
     const shown = live.slice(0, 4);
     const b = h(
       "button",
-      { class: "faces", attrs: { type: "button", "aria-label": `Group: ${live.map((m) => m.name).join(", ")}` } },
+      { class: "faces", attrs: { type: "button", "aria-label": this.tabUi ? live.map((m) => m.name).join(" and ") : `Group: ${live.map((m) => m.name).join(", ")}` } },
       ...shown.map((m) => {
         const a = avatar(st, m.id);
         if (m.joined_seq === null) a.classList.add("invited");
@@ -1721,6 +2045,16 @@ class Dashboard {
     );
     b.addEventListener("click", () => (this.setTab("group"), this.groupEl.scrollIntoView({ behavior: motion(), block: "start" })));
     return b;
+  }
+
+  /** Bring a History row into view (only as far as needed) and flash it once. */
+  private showRow(seq: number): void {
+    const el = document.getElementById(`e${seq}`);
+    if (!el) return;
+    el.scrollIntoView({ behavior: motion(), block: "nearest" });
+    el.classList.remove("flash");
+    void el.offsetWidth;
+    el.classList.add("flash");
   }
 
   private jumpLink(seq: number): HTMLElement {
@@ -1755,13 +2089,11 @@ class Dashboard {
     el.classList.add("flash");
   }
 
-  /** "N imported entries": one tap opens the run. Open state is kept by the run's newest seq. */
+  /** "N imported entries": one tap opens the run (each row in it with its own tick). Open state is kept by the run's
+   * newest seq. */
   private importGroup(run: HistRow[]): HTMLElement {
     const key = run[0]!.seq;
     const sources = [...new Set(run.map((r) => r.imported))];
-    const days = run.map((r) => r.day).sort();
-    const span = days[0] === days[days.length - 1] ? null : `${fmtDay(days[0]!)} → ${fmtDay(days[days.length - 1]!)}`;
-    const fresh = run.filter((r) => this.fresh.has(r.seq)).length;
     const det = h(
       "details",
       "slip-group",
@@ -1773,23 +2105,14 @@ class Dashboard {
           "span",
           "ent-main",
           h("span", "desc", `${run.length} imported entries`),
-          h(
-            "span",
-            "meta",
-            fresh ? h("span", "new-tag", `${fresh} new`) : null,
-            fresh ? " " : null,
-            importedTag(),
-            sources.length === 1 ? ` from ${sources[0]}` : null,
-            span ? ` · ${span}` : null,
-          ),
+          h("span", "meta", importedTag(), sources.length === 1 ? ` from ${sources[0]}` : null, runSpan(run) ? ` · ${runSpan(run)}` : null),
         ),
         h("span", "ent-amt", icon("chevron", "icon sm chev")),
       ),
     );
-    if (fresh) det.classList.add("is-new");
     const inner = h("div", "slips-inner");
     const fill = () => {
-      if (!inner.childElementCount) for (const r of run) inner.appendChild(r.draw());
+      if (!inner.childElementCount) for (const r of run) inner.appendChild(this.trow(r));
     };
     if (this.openGroups.has(key)) {
       det.open = true;
@@ -1810,18 +2133,105 @@ class Dashboard {
     return { state: st, meId: me, jump: (s: number) => this.jump(s), open: this.open, mark: (seq, actor) => this.markOf(st, seq, actor), showIn: this.showIn || undefined };
   }
 
+  // ---------------------------------------------------------------- History, ticked off by hand (web/ticks.ts)
+
+  private tickKey(): string {
+    return TICK_KEY + this.data.group;
+  }
+
+  private saveTicks(t: Ticks): void {
+    try {
+      localStorage.setItem(this.tickKey(), ticksText(t));
+    } catch {
+      /* private mode or storage full: the ticks hold for this visit */
+    }
+  }
+
+  /** This phone's ticks, read once. A phone with none starts from what it already knew: the old "seen" mark or the
+   * person's last passkey confirmation, whichever is later; with neither, everything so far counts as ticked. */
+  private loadTicks(st: State): Ticks {
+    if (this.ticks) return this.ticks;
+    let t: Ticks | null = null;
+    try {
+      t = parseTicks(localStorage.getItem(this.tickKey()));
+    } catch {
+      t = null;
+    }
+    if (!t) {
+      const me = this.me()?.member;
+      const sealed = me ? (st.members.find((m) => m.id === me)?.confirmed_seq ?? null) : null;
+      t = startTicks({ seen: this.seenAtStart, sealed, head: st.head.seq });
+      this.saveTicks(t);
+    }
+    this.ticks = t;
+    return t;
+  }
+
+  /** Every History row as the tick logic sees it: who logged it, whose key signed it, what voided or replaced it. */
+  private tickRows(st: State): TickRow[] {
+    const pk = (seq: number) => this.data.events[seq - 1]?.sig?.alg === "webauthn";
+    const change = (v: Voided | null) => (v ? { seq: v.by_seq, actor: v.actor, passkey: pk(v.by_seq) } : null);
+    return [
+      ...st.entries.map((e) => ({ seq: e.seq, actor: e.actor, passkey: pk(e.seq), change: change(e.voided) })),
+      ...(st.cash ?? []).map((c) => ({ seq: c.seq, actor: c.actor, passkey: pk(c.seq), change: change(c.voided) })),
+      ...(st.assumptions ?? []).map((a) => ({ seq: a.seq, actor: a.actor, passkey: pk(a.seq) })),
+    ];
+  }
+
+  /** Right before a tick or an Undo writes: what another tab of this browser stored meanwhile, taken over (its
+   * storage event may not have arrived yet), so the write builds on the latest state, never on an older copy. */
+  private syncTicks(st: State): void {
+    if (!this.ticks) return;
+    let theirs: Ticks | null = null;
+    try {
+      theirs = parseTicks(localStorage.getItem(this.tickKey()));
+    } catch {
+      return;
+    }
+    if (theirs && ticksText(theirs) !== ticksText(this.ticks)) this.ticks = adoptTicks(theirs, this.ticks, this.tickRows(st).map((r) => r.seq));
+  }
+
+  /** The ticks brought up to the record shown (what changed since is news), saved when that changed anything. */
+  private freshTicks(st: State, me: MemberId | null): Ticks {
+    this.loadTicks(st);
+    this.syncTicks(st); // another tab's newer ticks first: this render may save, and must not write over them
+    const before = this.loadTicks(st);
+    const t = reconcile(before, this.tickRows(st), me, st.head.seq);
+    if (t !== before) {
+      this.ticks = t;
+      this.saveTicks(t);
+    }
+    return t;
+  }
+
+  /** What a row's tick calls it: "Taxi", "Ben paid you", "Ana got cash", "note “Ben and Cy count as one”". */
+  private rowName(st: State, e: State["entries"][number], me: MemberId | null): string {
+    if (e.kind === "expense") return e.body.desc;
+    return `${capital(sayName(st, e.body.from, me))} paid ${sayName(st, e.body.to, me)}`;
+  }
+
   private renderHistory(st: State): void {
     const me = this.me()?.member ?? null;
-    this.fresh = this.freshRows(st, me, this.seenBase);
-    const fresh = this.fresh;
-    const ctx: RowCtx = { ...this.rowCtx(st, me), fresh: (seq) => fresh.get(seq) ?? null };
+    const is = ticker(this.freshTicks(st, me));
+    const entryOf = new Map(st.entries.map((e) => [e.seq, e]));
+    // one signal per row: not ticked off yet says "new to you"; on such an expense someone else added, the person's
+    // part of it: "your share 4,500.00", whoever paid (the row's line says who). Never what is left to pay or get
+    // back: one row is not a balance, and "you owe" or "you get back" on it would read as still open.
+    const owe = (seq: number): string | null => {
+      const e = entryOf.get(seq);
+      if (!me || !e || is(seq) || e.actor === me || e.kind !== "expense" || e.voided) return null;
+      const share = e.body.owed.find((x) => x.m === me)?.amt ?? 0;
+      return share > 0 ? `your share ${bare(share, e.body.currency)}` : null;
+    };
+    const ctx: RowCtx = { ...this.rowCtx(st, me), owe };
     // each row under the day it happened (its own date; a note has none, so the day it was written), newest day
     // first; within a day, newest logged first
     type Row = HistRow;
+    const clip = (t: string) => (t.length > 40 ? `${t.slice(0, 39)}…` : t);
     const rows: Row[] = [
-      ...st.entries.map((e): Row => ({ seq: e.seq, day: e.body.date, imported: e.body.imported, draw: () => entryRow(e, ctx) })),
-      ...(st.cash ?? []).map((c): Row => ({ seq: c.seq, day: c.body.date, draw: () => cashRow(c, ctx) })),
-      ...(st.assumptions ?? []).map((a): Row => ({ seq: a.seq, day: localDay(new Date(a.ts)), draw: () => noteRow(a, ctx) })),
+      ...st.entries.map((e): Row => ({ seq: e.seq, day: e.body.date, imported: e.body.imported, name: this.rowName(st, e, me), draw: () => entryRow(e, ctx) })),
+      ...(st.cash ?? []).map((c): Row => ({ seq: c.seq, day: c.body.date, name: `${capital(sayName(st, c.body.member, me))} got cash`, draw: () => cashRow(c, ctx) })),
+      ...(st.assumptions ?? []).map((a): Row => ({ seq: a.seq, day: localDay(new Date(a.ts)), name: `note “${clip(a.text)}”`, draw: () => noteRow(a, ctx) })),
     ].sort((a, b) => (a.day < b.day ? 1 : a.day > b.day ? -1 : b.seq - a.seq));
 
     // more than IMPORT_RUN imported entries in a row fold into one group (it sits under the day of its newest one)
@@ -1840,26 +2250,41 @@ class Dashboard {
         i++;
       }
     }
+    // which rows are ticked, and where "You've seen up to here" goes (between units, as a row index too)
+    const ticked = rows.map((r) => is(r.seq));
+    const line = seenLine(
+      units.map((u) => {
+        const rs = Array.isArray(u) ? u : [u];
+        const n = rs.filter((r) => is(r.seq)).length;
+        return { ticked: n, unticked: rs.length - n };
+      }),
+    );
+    let lineRow = 0;
+    for (let i = 0; i < line.at; i++) lineRow += unitSize(units[i]!);
+    this.hist = { rows, ticked, line: lineRow, index: new Map(rows.map((r, i) => [r.seq, i])) };
+
     const list = units;
     const shown = this.showAll ? list : list.slice(0, HISTORY_PAGE);
-    const kids: Node[] = [h("h2", null, "History", h("span", "h2-sub", "by day, newest first · tap one for the details"))];
-    if (!list.length) kids.push(h("div", "card empty", h("p", "muted", "Your expenses will appear here.")));
-    else {
+    const kids: Node[] = this.histHead(line);
+    // a new group: the same start as Balances had (add the first expense), never a blank list
+    if (!st.entries.length) kids.push(this.firstRun(me));
+    if (list.length) {
       const box = h("div", "slips");
       let rowsOf: HTMLElement | null = null;
       let dayOf = "";
-      for (const u of shown) {
+      const drawLine = line.at > 0 && line.at < units.length;
+      shown.forEach((u, i) => {
         const day = (Array.isArray(u) ? u[0]! : u).day;
+        const lineHere = drawLine && i === line.at;
         if (!rowsOf || day !== dayOf) {
+          // the line goes between days when the seen part starts a day: the day's label stays with its rows
+          if (lineHere) box.appendChild(this.seenLineEl());
           dayOf = day;
           rowsOf = h("div", "day-rows");
           box.appendChild(h("div", { class: "day", attrs: { "data-day": day } }, h("h3", "day-head", h("span", null, dayWord(day))), rowsOf));
-        }
-        rowsOf.appendChild(Array.isArray(u) ? this.importGroup(u) : u.draw());
-      }
-      // the first day with a new row says so on its divider (within a day the newest come first)
-      const first = box.querySelector(".is-new")?.closest(".day")?.querySelector(".day-head");
-      first?.appendChild(h("span", "day-new", "New since you last looked"));
+        } else if (lineHere) rowsOf.appendChild(this.seenLineEl());
+        rowsOf.appendChild(Array.isArray(u) ? this.groupRow(u) : this.trow(u));
+      });
       kids.push(box);
       if (shown.length < list.length) {
         const more = button(`Show all ${rows.length}`, "btn wide");
@@ -1871,6 +2296,256 @@ class Dashboard {
       }
     }
     replaceKids(this.historyEl, ...kids);
+    this.historyEl.classList.toggle("untouched", !this.hasTicked()); // no grey before the person's first tick
+    this.afterHistory();
+  }
+
+  /** "No expenses yet": the one thing to do in a new group (Balances shows it too). */
+  private firstRun(me: MemberId | null): HTMLElement {
+    const first = me ? button("Add your first expense", "btn primary", "plus") : null;
+    first?.addEventListener("click", () => this.openAdd());
+    return h(
+      "div",
+      "card empty first-run",
+      h("span", { class: "ic k-receipt", attrs: { "aria-hidden": "true" } }, icon("receipt")),
+      h("p", "empty-title", "No expenses yet"),
+      first,
+      h("p", "empty-or", me ? "or tell your assistant what you paid" : "Tell your assistant what you paid."),
+    );
+  }
+
+  /** A History row in its margin: the quiet round tick (not ticked off yet), or the pencil tick it got. */
+  private trow(r: HistRow): HTMLElement {
+    const i = this.hist?.index.get(r.seq);
+    const ticked = i !== undefined && !!this.hist!.ticked[i];
+    return this.tickWrap(r.draw(), ticked, r.seq, `${r.name}, ${fmtDay(r.day)}`, r.seq);
+  }
+
+  /** A folded run of imported rows: ticked when all of it is; its tick ticks from its first row not ticked yet. */
+  private groupRow(run: HistRow[]): HTMLElement {
+    const hst = this.hist!;
+    const open = run.find((r) => !hst.ticked[hst.index.get(r.seq)!]);
+    const span = runSpan(run);
+    return this.tickWrap(this.importGroup(run), !open, (open ?? run[0]!).seq, `${run.length} imported entries${span ? `, ${span}` : ""}`, run[0]!.seq);
+  }
+
+  private tickWrap(el: HTMLElement, ticked: boolean, from: number, label: string, seq: number): HTMLElement {
+    const w = h("div", { class: `trow${ticked ? " ticked" : ""}`, attrs: { "data-seq": String(seq) } });
+    // ticked: nothing of its own to show (grey, under the line, says it); screen readers still hear it
+    if (ticked) el.querySelector("summary")?.appendChild(h("span", "sr", " · ticked off"));
+    else {
+      const b = h(
+        "button",
+        { class: "tick", attrs: { type: "button", "aria-label": `Tick off until ${label}`, title: "Seen until here? Tick it off. Only on this phone, nobody else sees it." } },
+        tickTarget(),
+      );
+      b.addEventListener("click", () => this.tickFrom(from, seq));
+      w.appendChild(b);
+    }
+    w.appendChild(el);
+    return w;
+  }
+
+  /** "History", and on its line "Tick off all 7" while rows are not ticked off (it takes the place of the small
+   * reading hint on a phone); under it, when some of them sit further down (backdated, or changed by someone since),
+   * how many, with a jump to the first. */
+  private histHead(line: { above: number; below: number }): Node[] {
+    const n = line.above + line.below;
+    const title = h("h2", { attrs: { id: "history-h", tabindex: "-1" } }, "History", h("span", "h2-sub", "by day, newest first · tap one for the details"));
+    if (!n) return [h("div", "hist-head", title)];
+    const all = h("button", { class: "btn tick-all", attrs: { type: "button" } }, pencilTick("ta-tick"), h("span", "label", `Tick off all ${n}`));
+    all.addEventListener("click", () => this.tickAllNow());
+    const out: Node[] = [h("div", "hist-head has-ticks", title, all)];
+    // first use on this phone only: one quiet line, gone for good after the first tick
+    if (!this.hasTicked()) out.push(h("p", "tick-hint", "Tap a circle: seen from here down. Only you see it."));
+    if (line.below) {
+      const text = line.above ? `${line.below} of them further down` : line.below === 1 ? "It's further down" : "They're further down";
+      const further = h("button", { class: "linkish further", attrs: { type: "button" } }, h("span", null, text), icon("chevron", "icon sm"));
+      further.addEventListener("click", () => this.jumpFurther());
+      out.push(h("p", "tick-further", further));
+    }
+    return out;
+  }
+
+  private seenLineEl(): HTMLElement {
+    return h("p", "seen-line", pencilTick("seen-tick"), h("span", "seen-l", "You've seen up to here"), pencilLine());
+  }
+
+  private tickedOnceMem = false;
+  private hasTicked(): boolean {
+    if (this.tickedOnceMem) return true;
+    try {
+      this.tickedOnceMem = localStorage.getItem(TICKED_ONCE_KEY) === "1";
+    } catch {
+      /* no storage: the line shows until the first tick of this visit */
+    }
+    return this.tickedOnceMem;
+  }
+  private tickedOnce(): void {
+    this.tickedOnceMem = true;
+    this.historyEl.classList.remove("untouched");
+    try {
+      localStorage.setItem(TICKED_ONCE_KEY, "1");
+    } catch {
+      /* the visit remembers it */
+    }
+  }
+
+  /** A tap on a row's tick: it and what it covers (web/ticks.ts tickTargets). `back`: the row the tick sits on (Undo
+   * puts the keyboard back there). */
+  private tickFrom(seq: number, back = seq): void {
+    const hst = this.hist;
+    const k = hst?.index.get(seq);
+    if (!hst || k === undefined) return;
+    const idx = tickTargets(hst.ticked, hst.line, k);
+    if (!idx.length) return;
+    // the keyboard goes on to the nearest row above still not ticked off (else the top of the list)
+    let next: number | "all" = "all";
+    for (let i = k - 1; i >= 0; i--) {
+      if (!hst.ticked[i]) {
+        next = hst.rows[i]!.seq;
+        break;
+      }
+    }
+    this.applyTicks(idx.map((i) => hst.rows[i]!.seq), back, next, false);
+  }
+
+  private tickAllNow(): void {
+    const hst = this.hist;
+    if (!hst) return;
+    const seqs = hst.rows.filter((_, i) => !hst.ticked[i]).map((r) => r.seq);
+    if (seqs.length) this.applyTicks(seqs, "all", "undo", true);
+  }
+
+  /** Tick `seqs` (or everything), keep what was there for Undo, draw History again (the rows settle), say so. */
+  private applyTicks(seqs: number[], back: number | "all", focus: number | "all" | "undo", all: boolean): void {
+    const st = this.data.state;
+    if (!st) return;
+    const me = this.me()?.member ?? null;
+    this.syncTicks(st);
+    const prev = this.freshTicks(st, me);
+    const next = all ? tickAll(prev, st.head.seq) : withTicks(prev, seqs);
+    // stored small (a page behind another tab's ticks leaves them as they are)
+    this.ticks = prev.head <= st.head.seq ? compact(next, this.tickRows(st).map((r) => r.seq)) : next;
+    this.saveTicks(this.ticks);
+    this.tickUndo = { seqs, back };
+    this.tickedOnce();
+    this.settling = new Set(seqs);
+    this.focusAfter = focus;
+    this.showToast(`Ticked off ${seqs.length}`);
+    this.renderHistory(st);
+    this.say(`Ticked off ${plural(seqs.length, "row", "rows")}. Only on this phone.`);
+  }
+
+  private undoTick(): void {
+    const u = this.tickUndo;
+    const st = this.data.state;
+    if (!u || !st) return;
+    this.tickUndo = null;
+    // never an old snapshot back: another tab may have ticked since, and new records may have come in
+    this.syncTicks(st);
+    const now = this.freshTicks(st, this.me()?.member ?? null);
+    this.ticks = now.head <= st.head.seq ? compact(undoTicks(now, u.seqs), this.tickRows(st).map((r) => r.seq)) : undoTicks(now, u.seqs);
+    this.saveTicks(this.ticks);
+    this.hideToast();
+    this.settling = null;
+    this.focusAfter = u.back;
+    this.renderHistory(st);
+    this.say("Undone: those rows are not ticked off again.");
+  }
+
+  /** The first row not ticked off under the seen line: scrolled to, flashed, its tick focused. */
+  private jumpFurther(): void {
+    const hst = this.hist;
+    if (!hst) return;
+    let i = hst.line;
+    while (i < hst.rows.length && hst.ticked[i]) i++;
+    const row = hst.rows[i];
+    if (!row) return;
+    this.jump(row.seq);
+    const el = document.getElementById(`e${row.seq}`);
+    el?.closest(".trow")?.querySelector<HTMLElement>(":scope > .tick")?.focus({ preventScroll: true });
+  }
+
+  /** Right after History is drawn: the rows just ticked grey out top to bottom (on screen only, SETTLE_TOTAL_MS in all,
+   * none under reduced motion); the focus goes where the tap left it. */
+  private afterHistory(): void {
+    const settle = this.settling;
+    this.settling = null;
+    if (settle?.size && !window.matchMedia?.("(prefers-reduced-motion: reduce)").matches) {
+      const vh = window.innerHeight;
+      const on = [...this.historyEl.querySelectorAll<HTMLElement>(".trow.ticked")].filter((w) => {
+        if (!settle.has(Number(w.dataset.seq))) return false;
+        const r = w.getBoundingClientRect();
+        return r.height > 0 && r.bottom > 0 && r.top < vh;
+      });
+      const step = on.length > 1 ? Math.min(45, (SETTLE_TOTAL_MS - SETTLE_MS) / (on.length - 1)) : 0;
+      on.forEach((w, i) => {
+        w.style.setProperty("--settle-at", `${Math.round(i * step)}ms`);
+        w.classList.add("settle");
+      });
+      this.historyEl.querySelector(".seen-line")?.classList.add("draw");
+      window.setTimeout(() => {
+        for (const w of on) w.classList.remove("settle");
+      }, SETTLE_TOTAL_MS + 120);
+    }
+    const f = this.focusAfter;
+    this.focusAfter = null;
+    if (f === null) return;
+    let el: HTMLElement | null = null;
+    if (f === "undo") el = this.toast.hidden ? null : this.toastUndo;
+    else if (typeof f === "number") el = this.tickOf(f);
+    el ??= this.historyEl.querySelector<HTMLElement>(".tick-all");
+    el ??= this.historyEl.querySelector<HTMLElement>("#history-h");
+    el?.focus({ preventScroll: true });
+  }
+
+  /** The tick of the row `seq` (or of the folded run it is in). */
+  private tickOf(seq: number): HTMLElement | null {
+    const direct = this.historyEl.querySelector<HTMLElement>(`.trow[data-seq="${seq}"] > .tick`);
+    if (direct) return direct;
+    const run = [...this.historyEl.querySelectorAll<HTMLElement>(".trow > details.slip-group")].find((d) => (d.dataset.seqs ?? "").split(",").includes(String(seq)));
+    return run?.parentElement?.querySelector<HTMLElement>(":scope > .tick") ?? null;
+  }
+
+  // ---------------------------------------------------------------- "Ticked off 5 · Undo"
+
+  private showToast(text: string): void {
+    replaceKids(this.toastText, text);
+    this.toast.hidden = false;
+    this.root.classList.add("toasting");
+    this.toast.classList.remove("in");
+    void this.toast.offsetWidth;
+    this.toast.classList.add("in");
+    this.toastLater(TOAST_MS);
+  }
+
+  private toastLater(ms: number): void {
+    window.clearTimeout(this.toastTimer);
+    this.toastTimer = window.setTimeout(() => {
+      if (this.toastHeld) return;
+      this.hideToast();
+      this.tickUndo = null;
+    }, ms);
+  }
+
+  private hideToast(): void {
+    window.clearTimeout(this.toastTimer);
+    // the keyboard was on Undo: it goes to the top of History, never to nowhere
+    if (this.toast.contains(document.activeElement)) {
+      (this.historyEl.querySelector<HTMLElement>(".tick-all") ?? this.historyEl.querySelector<HTMLElement>("#history-h"))?.focus({ preventScroll: true });
+    }
+    this.toast.hidden = true;
+    this.toastHeld = false;
+    this.root.classList.remove("toasting");
+  }
+
+  /** Said once to screen readers (cleared first, so the same words are said again). */
+  private say(text: string): void {
+    this.tickLive.textContent = "";
+    window.setTimeout(() => {
+      this.tickLive.textContent = text;
+    }, 60);
   }
 
   // ---------------------------------------------------------------- the main currency
@@ -1894,11 +2569,11 @@ class Dashboard {
     let sub: Kid[];
     if (set) {
       const n = main.note;
-      title = "The group's choice for totals.";
+      title = this.w("The group's choice for totals.", "Your choice for totals, for you both.");
       // a note's choice, or (no note) the creator's when the group was made: the genesis, record #1
       sub = n
         ? [`Chosen by ${sayName(st, n.said_by ?? n.actor, me)} on ${fmtDay(localDay(new Date(n.ts)))}, note `, this.jumpLink(n.seq), "."]
-        : [`Chosen by ${sayName(st, "m1", me)} when the group was created.`];
+        : [`Chosen by ${sayName(st, "m1", me)} ${this.w("when the group was created", "when it was started")}.`];
     } else {
       title = "Not chosen yet.";
       sub = main
@@ -1979,7 +2654,7 @@ class Dashboard {
       { class: "mc-pick", attrs: { role: "group", "aria-label": "Choose the main currency" } },
       chips,
       h("label", { class: "field mc-field", attrs: { for: "mc-code" } }, h("span", null, curs.length ? "Or type a code" : "Currency code"), p.input),
-      h("p", { class: "hint", attrs: { id: "mc-hint" } }, "The currency you want totals in. It goes on record as a signed note; anyone in the group can change it later."),
+      h("p", { class: "hint", attrs: { id: "mc-hint" } }, `The currency you want totals in. It goes on record as a signed note; ${this.w("anyone in the group", "either of you")} can change it later.`),
       h("div", "mc-btns", p.save, p.cancel),
     );
   }
@@ -2017,7 +2692,7 @@ class Dashboard {
         this.showInPicked = false;
         setLabel(p.save, "Save with my passkey");
         this.render();
-        setStatus(p.status, "ok", `Saved. Totals show in ${cur} now, for everyone in the group.`);
+        setStatus(p.status, "ok", `Saved. Totals show in ${cur} now, for ${this.w("everyone in the group", "you both")}.`);
         this.mainCurEl.querySelector<HTMLElement>(".mc-change")?.focus();
       },
       (err) => {
@@ -2028,6 +2703,11 @@ class Dashboard {
   }
 
   private renderMembers(st: State): void {
+    // a tab: "You and Dana", no admin, nobody to invite or take out
+    if (this.tabUi) {
+      replaceKids(this.membersEl, ...this.tabUi.members(st).childNodes);
+      return;
+    }
     const me = this.me();
     const meMember = me ? st.members.find((m) => m.id === me.member) : undefined;
     const iAmAdmin = !!meMember?.admin && this.data.ok;
@@ -2168,38 +2848,54 @@ class Dashboard {
     const who = nameOf(st, me.member);
     const forget = h("button", { class: "linkish small", attrs: { type: "button" } }, "Not you? Unlink this phone");
     forget.addEventListener("click", () => {
-      if (!window.confirm(`Unlink ${who}'s passkey from this phone's view of the group? (The passkey itself stays.)`)) return;
+      if (!window.confirm(`Unlink ${who}'s passkey from this phone's view${this.w(" of the group", "")}? (The passkey itself stays.)`)) return;
       forgetMe(this.data.group);
       this.mineBuiltFor = null;
       this.render();
     });
     this.pruneLinks(st);
     const reuse = this.reuseCard(st, me);
-    const meM = st.members.find((m) => m.id === me.member);
-    const upTo = meM?.confirmed_seq ?? null;
-    const open = this.unconfirmedMine(st, me.member);
-    const confirm = h(
-      "div",
-      "card confirm-card",
-      h("p", "c-main", upTo !== null ? `Your passkey confirmed the record up to #${upTo} of #${st.head.seq}.` : "Your passkey hasn't confirmed the record yet."),
+    replaceKids(this.mineEl, h("h3", null, "My links", h("span", "h2-sub", who)), expiry, reuse, h("div", "card", this.mineList, this.mineActions), this.sealCard(st, me.member), forget);
+  }
+
+  /**
+   * "Seal with your passkey", folded away under My links: an optional extra, never asked for. One passkey tap signs the
+   * record's `confirm` event (as it always did): it proves to the others that the person stands behind what their
+   * assistant logged. Ticking off History is the everyday thing; this is for when it matters.
+   */
+  private sealCard(st: State, me: MemberId): HTMLElement {
+    const { det, info, btn, status } = this.seal;
+    if (!det.childElementCount) {
+      det.append(
+        h("summary", null, h("span", "seal-sum", icon("seal", "icon sm"), h("span", null, "Seal with your passkey"), h("span", "opt", "optional"))),
+        h("p", "seal-why", "Worth it now and then: it proves to the others that you stand behind what your assistant logged up to now."),
+        info,
+        btn,
+        status,
+      );
+    }
+    const m = st.members.find((x) => x.id === me);
+    const upTo = m?.confirmed_seq ?? null;
+    // joining (or making the group) counts as sealing up to there; only a seal since then is worth naming
+    const sealed = upTo !== null && upTo > (m?.joined_seq ?? 0);
+    const open = this.unconfirmedMine(st, me);
+    replaceKids(
+      info,
       h(
         "p",
         "muted small",
-        open
-          ? `Since then: ${plural(open, "entry", "entries")} through your assistant (marked “via link”).`
-          : "Nothing of yours is waiting. Confirming again also covers everyone else's entries up to now.",
+        sealed ? `Last sealed up to #${upTo} (the record is at #${st.head.seq}).` : "Not sealed since you joined.",
+        open ? ` Since then your assistant logged ${plural(open, "record", "records")} (they say “logged by assistant”).` : " Everything your assistant logged is sealed.",
       ),
-      this.confirmMine.btn,
-      h("p", "hint", "One passkey tap. It says: I've looked, and everything up to here is right."),
-      this.confirmMine.status,
     );
-    replaceKids(this.mineEl, h("h3", null, "My links", h("span", "h2-sub", who)), expiry, reuse, confirm, h("div", "card", this.mineList, this.mineActions), forget);
+    return det;
   }
 
   /** Offer "Use my existing link here too" when the server allows it and this phone knows the person is in another
    * group (a link it made or added there, or another group it opened). */
   private offerReuse(): boolean {
-    if (!this.linkReuseOn) return false;
+    // a tab takes the person's own Claude link by their passkey alone (web/tab.ts, "Let Claude log here too")
+    if (!this.linkReuseOn || this.tabUi) return false;
     return loadLinks().some((r) => r.group !== this.data.group) || listGroups().some((g) => g.group !== this.data.group);
   }
 
@@ -2326,7 +3022,7 @@ class Dashboard {
       this.notesList,
       notes.length
         ? h("div", "notes-box", notesList(notes, this.rowCtx(st, me?.member ?? null)))
-        : h("div", "card empty", h("p", "muted", "No notes yet. A note is any signed text the group should see: a rule, a plan, who counts as one.")),
+        : h("div", "card empty", h("p", "muted", `No notes yet. A note is any signed text ${this.w("the group", "you both")} should see: a rule, a plan, who counts as one.`)),
     );
     replaceKids(this.notesEl, h("h2", null, "Notes", h("span", "h2-sub", "newest first")), this.notesList, this.noteForm);
   }
@@ -2417,7 +3113,7 @@ class Dashboard {
     append(
       det,
       h("summary", null, "Write a note"),
-      h("p", "muted small", "Anything the group should see, in plain words: a rule, a plan, who counts as one. It goes on record, signed by you."),
+      h("p", "muted small", `Anything ${this.w("the group", "you both")} should see, in plain words: a rule, a plan, who counts as one. It goes on record, signed by you.`),
       h("label", { class: "field", attrs: { for: "note-text" } }, h("span", null, "The note"), ta, count),
       h("fieldset", "field fs", h("legend", null, "Count as one (optional, 2 or more)"), checks, clearRow),
       preview,
@@ -2443,7 +3139,7 @@ class Dashboard {
         }
         const cur = this.data.state ?? st;
         const m = cur.members.find((x) => x.passkey?.cred === cred && x.removed_seq === null);
-        if (!m) throw new Error("That passkey isn't a member of this group. Pick the one named after you and this group.");
+        if (!m) throw new Error(this.w("That passkey isn't a member of this group. Pick the one named after you and this group.", "That passkey isn't one of the two here. Pick the one with your name."));
         saveGroup(this.data.group, { view_key: this.data.viewKey, me: { member: m.id, cred } });
         this.mineBuiltFor = null;
         this.render();
@@ -2488,7 +3184,7 @@ class Dashboard {
           secretPanel({
             title: "Your new connector link",
             link: connectorUrl(location.origin, b64(k.seed)),
-            warning: CONNECTOR_WARNING,
+            warning: this.tabUi ? CONNECTOR_WARNING.map((w) => w.replace("Group › My links", "Settings › My links")) : CONNECTOR_WARNING,
             steps: connectorSteps(),
           }),
         );
@@ -2506,7 +3202,33 @@ class Dashboard {
     );
   }
 
+  /** A tab's own parts: Settings' cards (send the link, Claude, close), and what the home list shows of it. */
+  private renderTabParts(st: State): void {
+    if (!this.tabUi) {
+      // with tabs about, the home list shows each group's standing too (as last drawn here)
+      if (this.tabsOn && loadGroup(this.data.group)) {
+        const s = this.standing(st, this.moneyView(st), this.me()?.member ?? null);
+        saveGroup(this.data.group, { view_key: this.data.viewKey, summary: { text: s.amount ? `${s.label} ${money(s.amount.a, s.amount.cur)}` : s.label, seq: st.head.seq } });
+      }
+      return;
+    }
+    const cards = this.tabUi.settings(st);
+    replaceKids(this.tabSetEl, ...cards.top);
+    replaceKids(this.tabEndEl, ...cards.end);
+    const me = this.me()?.member ?? null;
+    const o = otherOf(st, me);
+    const kept = loadGroup(this.data.group);
+    if (o && kept) {
+      const text = me ? homeSummary(st, me, o.name, fmtDay) : "";
+      saveGroup(this.data.group, { view_key: this.data.viewKey, tab: tabMemo(st, o.name), summary: { text, seq: st.head.seq } });
+    }
+  }
+
   private renderAdmin(st: State): void {
+    if (this.tabUi) {
+      replaceKids(this.adminEl);
+      return;
+    }
     const me = this.me();
     const meMember = me ? st.members.find((m) => m.id === me.member) : undefined;
     if (!meMember?.admin) {

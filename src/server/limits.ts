@@ -30,6 +30,11 @@ export const REST_WRITES_PER_HOUR = 60;
 /** Groups created per rolling hour, on the whole server. */
 export const GROUPS_PER_HOUR = 20;
 
+/** Tabs people start themselves (MEMBER_TABS): per person (passkey) in a rolling 24 hours, per person ever, and on the
+ * whole server in a rolling 24 hours. Stored in SQLite (tab_starts), checked in the creation's own transaction, so they
+ * hold across concurrent requests and restarts. A start at time t counts until t + 24 h, exclusive. */
+export const TAB_CAPS = { perPerson: 3, total: 30, server: 50, windowMs: 86_400_000 } as const;
+
 /** Random bytes in a create code (192 bits; 32 base64url characters). */
 export const CREATE_CODE_BYTES = 24;
 

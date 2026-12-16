@@ -20,9 +20,8 @@ it too. Chit is one small Node 24 process with one SQLite file. Nothing else.
 | `CREATE_KEY` | a secret of 32+ characters (`openssl rand -hex 32`). Whoever has it can create groups on this server. Generate it, store it in the person's password manager or keychain, and pass it over stdin, never as a command argument, never into a log. Unset: nobody can create a group. |
 | `DB_PATH` | the SQLite file. Default `./data/chit.sqlite`. |
 | `PORT`, `HOST` | default `8080` and `127.0.0.1`; in a container, `HOST=0.0.0.0`. |
-| `MARKET_RATES` | `off`: the server never fetches the public rate table the dashboard uses for view-only totals. |
 
-Three optional switches, all off unless set to `on`. They are plain settings, not secrets (`[env]` in `fly.toml`), and
+Five optional switches, all off unless set to `on`. They are plain settings, not secrets (`[env]` in `fly.toml`), and
 can be turned off again at any time: nothing already recorded changes, and every page still shows what was written
 while they were on.
 
@@ -30,9 +29,71 @@ while they were on.
 |---|---|
 | `SAID_BY_WRITES` | for two people who share one assistant account: the assistant can say who is typing (`said_by`), and the page shows "added by Ben for Cy". |
 | `LINK_REUSE` | "Use my existing link here too": a person pastes the connector link their assistant already has, and it works in this group too. Turned off, links already in several groups keep working there; no new ones are added. |
+| `TAB_WRITES` | tabs: a record for just two people, with no group ("With a friend"); closing one for good. Turned off, tabs already started still open, read and take entries; no new one starts and none can be closed. |
+| `MEMBER_TABS` | with `TAB_WRITES`: anyone who is in a group on this server may start a tab with that group's passkey, without the create key (at most 3 a day and 30 in all per person, 50 a day on the server; the counts are in the database). Turned on, the server adds two tables at boot (`member_pkhs`, `tab_starts`); an older version ignores them. |
 | `MAIN_CURRENCY_WRITES` | choosing the group's main currency (what totals are shown in): an optional "Main currency" when a group is created (filled in from what the person chose last on that device), Choose / Change on the Group tab, and `chit_note main_currency` for the assistant. Turned off, a main currency a note already chose is still followed; no new choice can be written. |
 
 `https://<your host>/api/config` shows which are on.
+
+Turning tabs on is two deploys: first this version with both tab switches off (it reads tabs and closes, so a later
+rollback to it loses nothing), then the switches. Starting a tab with a group's passkey puts the same public key in
+two records: whoever can read both can tell it is the same person.
+
+Two settings about exchange rates, both on unless set to `off`:
+
+| name | what |
+|---|---|
+| `MARKET_RATES` | public market-rate tables, one per day, so an entry with no rate of its own is shown at the rate of the day it happened. The server asks two public sources for them (`cdn.jsdelivr.net` with its mirror `currency-api.pages.dev`, and `open.er-api.com`); each request carries only a date, nothing about any group or person. A past day's table is kept in the database (table `rate_days`), so each day is fetched once. `off`: the server asks nobody, shows no market rate and records no automatic rate. |
+| `AUTO_RATE` | the automatic rate: a new expense or payment in another currency than the group's main currency, sent with no rate, records that day's market rate into the main currency, marked automatic (what the bank charged or a rate the person gives replaces it). `off`: such entries are saved with no rate, as before. Needs `MARKET_RATES`. A preference, not a rollout step: an automatic rate is an ordinary rate, which any server version reads. A write waits at most 2.5 s for the rate source; past that the entry is saved with no rate and the answer says so. |
+
+A day's table is believed only within bounds (USD exactly 1, at least 100 currencies, each value within [1e-9, 1e9]),
+and is kept for good only once corroborated: by kept days around it, else by the independent latest table
+(`open.er-api.com`); with neither, it is used for an hour and fetched again later. Up to 5 currencies far off (more than
+3x) the latest table are left out of that day (the two sources disagree 100x on SYP, ZWL and ZWG, for one); more than 5
+make the table disagree as a whole: then the latest table settles it, and a kept day it proves wrong is dropped by
+itself. Each leave-out, refusal or drop is one log line with `"route":"rates"`. If a wrong day was kept anyway, drop it, then restart the
+server (it also keeps days in memory); the next view or entry of that day fetches it again:
+
+```
+node scripts/rates-drop-day.ts "$DB_PATH" 2026-12-08
+```
+
+Entries that already recorded an automatic rate from a wrong day keep it: nothing rewrites a record. To find them,
+look in the dashboard's History (or ask the assistant for `chit_history`) for entries of that day whose rate line reads
+"market rate, 8 Dec, automatic". To fix one, a member corrects it with a real rate (the assistant: `chit_add_expense` or
+`chit_record_payment` with `replaces` and `fx`), or, once the day is dropped and fetched again, asks for the market rate
+again with `chit_amend` and `pin_rate: true` after a correction that removes the old one (`fx: []`).
+
+## Phone notifications (optional)
+
+| name | what |
+|---|---|
+| `VAPID_PRIVATE_KEY` | turns on phone notifications (Web Push): a "Notify me" card on the dashboard, and one short message to a phone when someone else adds, changes or deletes something in its group. A secret: the key the server signs every push with. Unset, nothing about notifications is shown or stored. |
+
+Make the key with the script and send it straight into the secret store, so it is never on the screen, in an argument
+or in shell history:
+
+```
+node scripts/vapid-keys.ts new | fly secrets import -a <name> --stage
+```
+
+(Anywhere else: `node scripts/vapid-keys.ts new > vapid.env`, a file only the server's user can read, loaded into the
+environment. `printf %s "$VAPID_PRIVATE_KEY" | node scripts/vapid-keys.ts public` shows the matching public key; the
+server publishes it itself at `/api/config` as `push_key`.)
+
+- The contact the pushes carry is `PUBLIC_ORIGIN`, never an email. Apple, Google, Mozilla and Microsoft run the push
+  services; no account with any of them is needed.
+- The server sends to those services only (`*.push.apple.com`, `fcm.googleapis.com`, `*.push.services.mozilla.com`,
+  `*.notify.windows.com`), over https. A message holds a title and one line (who did what, the amount, the reader's
+  share), encrypted for that one phone. Endpoints, keys and texts are never logged.
+- Keep the key: a new one makes every phone turn notifications on again (the old subscriptions stop working).
+- Notifications keep a second file beside the database (`chit.sqlite` -> `chit-push.sqlite`): the phones, and what
+  is waiting to be sent. It is not part of any record; losing it only means phones turn notifications on again. It is
+  on the same volume, so the same snapshots cover it.
+- The machine may sleep between messages: a stop tries everything waiting once (within 3 seconds), and the next start
+  sends what is left; a message is tried for up to 24 hours, then dropped. If a push service is down just as the
+  machine goes to sleep, the message waits for the next visit that wakes it.
+- iPhones get notifications only from Chit added to the Home Screen (iOS 16.4 or later); the card shows how.
 
 ## Fly.io (the tested path)
 
@@ -43,6 +104,7 @@ while they were on.
 4. `fly volumes create chit_data -r <region> -s 1 -a <name> --yes` (same region as `primary_region`).
 5. Set the secret over stdin: `printf 'CREATE_KEY=%s\n' "$KEY" | fly secrets import -a <name> --stage`, where `$KEY`
    comes from a generator, not from typing it into the shell history.
+   Optional, phone notifications: `node scripts/vapid-keys.ts new | fly secrets import -a <name> --stage`.
 6. `fly deploy -a <name> --ha=false --yes`. One machine only: the database is a single file on one volume.
    Keep `auto_stop_machines = "stop"` (not `"suspend"`).
 7. Check: `curl https://<name>.fly.dev/health` answers `{"ok":true}`.
