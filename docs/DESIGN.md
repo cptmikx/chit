@@ -1246,12 +1246,14 @@ person's passkey, never invent one, record the payment with a neutral note ("Pai
   it, then save."): an emptied list is never signed by a slip. Right before each prompt: a fresh look (no prompt when
   it fails), the list there unchanged since it was drawn (else "Changed on another device meanwhile", the record's
   own line beside it), the server's head still the checked one and no other window having seen more, and this device
-  still the same person there (read again, else nothing is signed; signing in or out elsewhere starts the form again
-  from the records, nothing typed or ticked kept).
+  still the same person there (read again, else nothing is signed; read once more right before sending, else nothing
+  is sent; signing in or out elsewhere, even mid-save, starts the form again from the records, nothing typed or
+  ticked kept).
   Progress stands beside each, and a screen reader hears each step. One that fails doesn't stop the others, except a
   passkey check cancelled or timed out: the ones after it aren't asked. The outcome counts each kind apart: saved,
-  had them already, not confirmed (the answer lost and the record not reachable to ask; a second look that finds it
-  says saved), not saved, not asked. A second tap does nothing until the records were looked at again afterwards.
+  had them already, not confirmed (the answer lost and the record not reachable to ask), not saved, not asked. A second
+  look settles a lost answer: saved only when its own entry is in the record; the same ways without it say "Has them
+  now (maybe from another device)". A second tap does nothing until the records were looked at again afterwards.
 - Settle up: on a row I pay (or my party does), to someone with ways, **Pay** beside Mark paid (in every view, as
   Mark paid). It opens a sheet inside the row: the payee's ways as chips; the picked one in full with Copy (IBAN: Copy
   IBAN, Copy name; Revolut: Copy and Open Revolut; crypto: the full address, "send on Base only", and the amount: USDC
