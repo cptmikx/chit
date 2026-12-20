@@ -13,7 +13,7 @@ import { mountDashboard } from "./dashboard.ts";
 import { myPasskeys, tabInviteText, tabSteps, type MyPasskey } from "./tab.ts";
 import { welcomePanel } from "./welcome.ts";
 import { tabMemo } from "./tab-view.ts";
-import { dropOthersTicks, loadGroup, saveGroup } from "./store.ts";
+import { dropOthersTicks, loadGroup, saveGroup, settleJoin } from "./store.ts";
 import { messageView } from "./home.ts";
 
 const SESSION_DAYS = 90;
@@ -56,7 +56,13 @@ export async function renderJoin(root: HTMLElement, r: { group: string; viewKey:
     return;
   }
   if (member.joined_seq !== null) {
-    if (stored?.member === member.id) {
+    const here = settleJoin(r.group, member);
+    if (here) {
+      dropOthersTicks(r.group, member.id);
+      const starter = st0.members.find((m) => m.id !== member.id)?.name ?? "";
+      if (st0.tab) saveGroup(r.group, { view_key: r.viewKey, tab: tabMemo(st0, starter) });
+    }
+    if (here || stored?.member === member.id) {
       history.replaceState(null, "", dash.slice(location.origin.length));
       await mountDashboard(root, { data, preloaded: true });
       return;
@@ -124,74 +130,77 @@ export async function renderJoin(root: HTMLElement, r: { group: string; viewKey:
         }
         session ??= await newEd25519Key();
 
-        if (!justNow(data.lastPull, 10_000)) {
+        if (data.unsure.length || !justNow(data.lastPull, 10_000)) {
           step("Getting the latest entries…");
           await data.pull();
           if (data.pullError) throw new Error(data.pullError);
         }
         if (!data.ok) throw new Error(data.failure ?? data.fork ?? "The group's record doesn't check out.");
         const st: State = data.state!;
-        const ts = laterIso(new Date().toISOString(), st.head.ts);
-        const ev = {
-          v: 1,
-          group: r.group,
-          seq: st.head.seq + 1,
-          prev: st.head.hash,
-          ts,
-          actor: member.id,
-          type: "join",
-          body: {
-            member: member.id,
-            passkey: pk,
-            invite_sig: inviteSig,
-            ...(isTab ? {} : { session: { key: session.pub, label: "Claude connector", expires: addDays(ts, SESSION_DAYS) } }),
-          },
-        } as UnsignedEvent;
-
-        step("Confirm with your passkey…");
-        let signed: SignedEvent;
-        try {
-          signed = await signWithPasskey(ev, pk.cred);
-        } catch (err) {
-          // the passkey of another record may not be on this phone: offer a new one
-          if (reuse && pk.cred === reuse.passkey.cred && fresh?.isConnected) fresh.hidden = false;
-          throw new Error(passkeyErrorMessage(err, "signing your join"));
-        }
-        step("Checking it on this phone…");
-        let next: State;
-        try {
-          next = await applyEvent(st, signed);
-        } catch (err) {
-          throw new Error(`This join can't be recorded: ${describeError(err)}`);
-        }
-        step("Joining…");
-        // the passkey that just joined proves this device: its ticks go with the person's other devices from the start
+        // a try whose answer was lost went through: this person is in, with that passkey, and nothing is signed again
+        const was = data.landed()?.event;
+        const cred = was?.type === "join" ? was.body.passkey.cred : pk.cred;
         let tickLink: { tick_link?: { token: string; member: string; cred: string } } = {};
-        try {
-          const { device } = await postEvent(r.group, r.viewKey, signed, { link: true });
-          if (device && device.member === member.id) tickLink = { tick_link: { token: device.token, member: member.id, cred: pk.cred } };
-        } catch (err) {
-          if (err instanceof StaleError) {
-            data.lastPull = 0;
-            setLabel(btn, "Sign again");
+        if (!was) {
+          const ts = laterIso(new Date().toISOString(), st.head.ts);
+          const ev = {
+            v: 1,
+            group: r.group,
+            seq: st.head.seq + 1,
+            prev: st.head.hash,
+            ts,
+            actor: member.id,
+            type: "join",
+            body: {
+              member: member.id,
+              passkey: pk,
+              invite_sig: inviteSig,
+              ...(isTab ? {} : { session: { key: session.pub, label: "Claude connector", expires: addDays(ts, SESSION_DAYS) } }),
+            },
+          } as UnsignedEvent;
+
+          step("Confirm with your passkey…");
+          let signed: SignedEvent;
+          try {
+            signed = await signWithPasskey(ev, pk.cred);
+          } catch (err) {
+            // the passkey of another record may not be on this phone: offer a new one
+            if (reuse && pk.cred === reuse.passkey.cred && fresh?.isConnected) fresh.hidden = false;
+            throw new Error(passkeyErrorMessage(err, "signing your join"));
           }
-          throw err;
+          step("Checking it on this phone…");
+          let next: State;
+          try {
+            next = await applyEvent(st, signed);
+          } catch (err) {
+            throw new Error(`This join can't be recorded: ${describeError(err)}`);
+          }
+          step("Joining…");
+          // noted before it goes: if the answer never comes and this page is closed, the link opens as joined all the same
+          saveGroup(r.group, { view_key: r.viewKey, name: st.name, joining: { member: member.id, cred } });
+          try {
+            const device = (await data.send(signed, st, next, () => postEvent(r.group, r.viewKey, signed, { link: true })))?.device;
+            // the passkey that just joined proves this device: its ticks go with the person's other devices from the start
+            if (device && device.member === member.id) tickLink = { tick_link: { token: device.token, member: member.id, cred } };
+          } catch (err) {
+            if (err instanceof StaleError) setLabel(btn, "Sign again");
+            throw err;
+          }
         }
-        data.adoptOwn(signed, next);
         // someone else was signed in here before: their ticks are theirs
         dropOthersTicks(r.group, member.id);
         if (isTab) {
           const starter = st.members.find((m) => m.id !== member.id)?.name ?? "";
-          saveGroup(r.group, { view_key: r.viewKey, name: st.name, me: { member: member.id, cred: pk.cred }, ...tickLink, tab: tabMemo(st, starter) });
+          saveGroup(r.group, { view_key: r.viewKey, name: st.name, me: { member: member.id, cred }, joining: undefined, ...tickLink, tab: tabMemo(st, starter) });
           history.replaceState(null, "", dash.slice(location.origin.length));
           session = null;
           await mountDashboard(root, { data, tabWelcome: (host) => tabSteps(host, { other: starter, joined: true }), preloaded: true });
           window.scrollTo(0, 0);
           return;
         }
-        saveGroup(r.group, { view_key: r.viewKey, name: st.name, me: { member: member.id, cred: pk.cred }, ...tickLink });
+        saveGroup(r.group, { view_key: r.viewKey, name: st.name, me: { member: member.id, cred }, joining: undefined, ...tickLink });
         // which link this phone made here (nothing secret), for the revoke question in other groups
-        rememberLink(session.pub, next, r.group, member.id);
+        rememberLink(session.pub, data.state!, r.group, member.id);
         history.replaceState(null, "", dash.slice(location.origin.length));
         const welcome = welcomePanel({ name: member.name, group: st.name, seed: session.seed, dashboard: dash, admin: false });
         session = null;

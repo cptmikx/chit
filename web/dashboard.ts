@@ -51,7 +51,7 @@ import {
   statusLine,
   tickTarget,
 } from "./dom.ts";
-import { GroupData, describeError } from "./groupdata.ts";
+import { GroupData, asksFor, describeError, entryWords } from "./groupdata.ts";
 import { addDays, cleanInput, connectorUrl, fileSlug, fmtBytes, fmtDate, fmtDay, fmtTime, joinUrl, justNow, laterIso, nextLinkLabel, nextParties, plural, revokeQuestion, seedFromConnectorLink, short } from "./links.ts";
 import { linkReuseProof, newEd25519Key, passkeyErrorMessage, passkeyProblem, pickPasskey, provePasskey, rememberLink, signWithPasskey } from "./passkey.ts";
 import {
@@ -961,6 +961,8 @@ class Dashboard {
     if (problem) throw new Error(problem);
     this.busy++;
     try {
+      const was = await this.savedAlready(make, step);
+      if (was) return was;
       if (!justNow(this.data.lastPull, 15_000)) {
         step("Getting the latest entries…");
         if (await this.data.pull()) this.render();
@@ -997,12 +999,10 @@ class Dashboard {
       let device: LinkedDevice | null = null;
       try {
         // this very passkey check links the device too, if it isn't yet (TICK_SYNC): no second Face ID for the ticks
-        device = (await postEvent(this.data.group, this.data.viewKey, signed, { ...(linkProof === undefined ? {} : { linkProof }), link: !this.tickToken() || !this.tokenWorks })).device;
+        const got = await this.data.send(signed, st, next, () => postEvent(this.data.group, this.data.viewKey, signed, { ...(linkProof === undefined ? {} : { linkProof }), link: !this.tickToken() || !this.tokenWorks }));
+        device = got?.device ?? null;
       } catch (err) {
-        if (err instanceof StaleError) {
-          this.data.lastPull = 0;
-          if (await this.data.pull()) this.render();
-        }
+        if (this.data.state !== st) this.render(); // what came in meanwhile
         throw err;
       }
       // this phone changed who is in the group itself (invite, cancel): no "who is in changed" strip for that,
@@ -1011,7 +1011,6 @@ class Dashboard {
         const seen = loadGroup(this.data.group)?.group_fp;
         if (!seen || seen.fp === this.gfp.fp) this.gfpAck = true;
       }
-      this.data.adoptOwn(signed, next);
       if (device && this.me()?.cred === me.cred) this.takeLink(device, me.cred, false);
       this.render();
       return signed;
@@ -1019,6 +1018,25 @@ class Dashboard {
       this.busy--;
     }
   }
+
+  /** Before anything more is signed: an entry of this page whose answer was lost is looked for in the record. Found, and
+   * the same is asked for again: it was saved, and it is returned. Found, and this is something else: that is said
+   * first, once, so nobody adds it a second time in other words. */
+  private async savedAlready(make: (st: State) => EventBodyOf, step: (t: string) => void): Promise<SignedEvent | null> {
+    this.foundSaved = false;
+    if (!this.data.unsure.length) return null;
+    const same = this.data.unsure.filter((u) => asksFor(u, make)); // before the look: the form may change with it
+    step("Looking for your last entry…");
+    if (await this.data.pull()) this.render();
+    if (this.data.pullError) throw new Error(`Your last entry may be saved already, and the record can't be looked at now. ${this.data.pullError}`);
+    const was = this.data.landed();
+    if (!was) return null;
+    if (!same.includes(was)) throw new Error(`Your last entry was saved after all: ${entryWords(was.event)}. This one isn't yet: tap again.`);
+    this.foundSaved = true;
+    return was.event;
+  }
+  /** what sign() returned last was in the record already, from a try whose answer was lost */
+  private foundSaved = false;
 
   // ---------------------------------------------------------------- render
 
@@ -2035,7 +2053,7 @@ class Dashboard {
           summarize();
           const conv = auto ? ` (${money(auto.converted, auto.fx.to)} at that day's market rate, recorded as automatic)` : "";
           const noRate = tried && !auto ? ` ${NO_RATE_NOW}` : "";
-          setStatus(status, "ok", `Added: ${text}, ${money(total, c)}${conv}. It's in History under ${dayWord(date)}.${noRate}`);
+          setStatus(status, "ok", `${this.foundSaved ? "It was saved" : "Added"}: ${text}, ${money(total, c)}${conv}. It's in History under ${dayWord(date)}.${noRate}`);
           // added from History: the person stays there and sees the new row (signed with their passkey: ticked already)
           if (this.tab === "history") this.showRow(added.seq);
           // saved: the button says so in green for a moment, then is ready for the next one

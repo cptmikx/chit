@@ -8,6 +8,11 @@ export interface GroupStore {
   name?: string;
   /** the member whose passkey is on this phone */
   me?: { member: string; cred: string };
+  /** a join sent from this phone, until its answer comes: the member and the passkey it was signed with (settleJoin) */
+  joining?: { member: string; cred: string };
+  /** when a group or tab made on this phone was sent to the server, until it is known to be there: noted first, so one
+   * whose answer never came can still be opened */
+  starting?: number;
   /** this device's tick sync link (TICK_SYNC): its token, for the member and passkey that made it (any other person
    * signed in here never uses it); never shown, only sent to this server */
   tick_link?: { token: string; member: string; cred: string };
@@ -72,6 +77,15 @@ export function saveGroup(group: string, patch: Partial<GroupStore> & { view_key
   }
 }
 
+/** A join from this phone whose answer never came: the record has `m` with that very passkey, so it went through.
+ * Notes them down as the person here. Whether it was so. */
+export function settleJoin(group: string, m: { id: string; passkey: { cred: string } | null }): boolean {
+  const g = loadGroup(group);
+  if (!g?.joining || g.joining.member !== m.id || g.joining.cred !== m.passkey?.cred) return false;
+  saveGroup(group, { view_key: g.view_key, me: g.joining, joining: undefined });
+  return true;
+}
+
 /** This device's tick sync ended (the member left, or their passkey changed): forget its link. `all`: also who
  * ticked here (an explicit "Not you? Unlink": the next person starts clean). */
 export function forgetTickLink(group: string, all = false): void {
@@ -118,6 +132,7 @@ export function forgetMe(group: string): void {
     if (!cur) return;
     const cred = cur.me?.cred;
     delete cur.me;
+    delete cur.joining;
     if (cred) cur.unlinked = cred;
     delete cur.summary; // where they stood
     delete cur.tabs_link;

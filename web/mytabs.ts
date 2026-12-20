@@ -5,6 +5,7 @@
 import { ApiError, UnlinkedError, myTabs, tickChallenge, tickLink, type MyTab } from "./api.ts";
 import { passkeyErrorMessage, passkeyProblem, provePasskey } from "./passkey.ts";
 import type { GroupData } from "./groupdata.ts";
+import { justNow } from "./links.ts";
 import { forgetGroup, listAll, loadGroup, saveGroup, type GroupStore } from "./store.ts";
 import { emptyHere } from "./tab-view.ts";
 
@@ -93,11 +94,16 @@ export function keepTabs(cred: string, tabs: MyTab[]): number {
   return n;
 }
 
-/** A tab the server no longer has, with nothing ever added to it as far as anything here knows: this browser stops
- * listing it. With entries it stays, since the copy here may be the only one left. `data`: just loaded. Whether it went. */
+/** How long after it was sent a new group or tab can still reach the server (which refuses a first entry older than 10
+ * minutes), and some. */
+const ARRIVES_MS = 15 * 60_000;
+
+/** A tab the server no longer has, with nothing ever added to it as far as anything here knows, or a group or tab made
+ * here that never got there: this browser stops listing it. With entries it stays, since the copy here may be the only
+ * one left. `data`: just loaded. Whether it went. */
 export function dropIfGone(g: Known, data: GroupData): boolean {
   const now = loadGroup(g.group);
-  if (!now?.tab || !data.refused || !emptyHere([data.state?.head.seq, data.copyCount, g.store.head?.seq, g.store.summary?.seq, now.head?.seq, now.summary?.seq])) return false;
+  if ((!now?.tab && !now?.starting) || (now.starting && justNow(now.starting, ARRIVES_MS)) || !data.refused || !emptyHere([data.state?.head.seq, data.copyCount, g.store.head?.seq, g.store.summary?.seq, now.head?.seq, now.summary?.seq])) return false;
   forgetGroup(g.group);
   return true;
 }

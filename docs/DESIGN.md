@@ -749,8 +749,10 @@ Phone-first, one page app, no framework. Views by path:
 The browser stores (localStorage, per group): the view key, my member id and credential id, the last seen head
 `{seq, hash}`, the highest record it showed in History (`chit:seen:<group>`, for the History tab's count) and the
 person's ticks (`chit:tick:<group>`: `{v, upTo, holes, extra, head}`, private to that browser; `chit:ticked-once`:
-this browser has ticked once, the first-use line under History's title is gone). Never the session seed after showing it. Fork check: if the fetched chain's event at the stored seq has
-a different hash, show a red "history was rewritten" banner.
+this browser has ticked once, the first-use line under History's title is gone). While an answer is out: `joining`
+(the member and credential id of a join sent from here) and `starting` (when a new group or tab was sent). Never the
+session seed after showing it. Fork check, against the head stored when the server was asked: if the fetched chain's
+event at that seq has a different hash, show a red "history was rewritten" banner.
 
 ## Notifications (`src/server/push.ts`, `push-text.ts`, `webpush.ts`; `web/notify.ts`, `notify-logic.ts`, `sw.js`)
 

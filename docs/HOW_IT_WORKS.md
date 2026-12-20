@@ -450,6 +450,12 @@ no names, nothing about the group (docs/DESIGN.md "Payments found on chain").
 **Offline.** The service worker (`web/sw.js`) caches the page shell, never `/api` or `/mcp`. It tries the network
 first and falls back to the cached shell after 2.5 seconds, and the dashboard then reads the stored copy.
 
+**A lost answer.** When the connection drops after an entry was sent, nobody knows whether it was saved. The page keeps
+that entry's hash, gets the record again before it signs anything more, and looks for it there (`web/groupdata.ts`
+`send`, `landed`): found, it says "It was saved"; not found, signing again is safe, since both sit on the same place in
+the chain and only one can get in. A new group's view key, and the passkey a person joins with, are noted on the phone
+before they are sent, so a page closed too early loses neither.
+
 **The checker you don't have to trust.** `app.js` comes from the server, so a dishonest server could ship a page
 that lies. Two checks do not depend on it:
 

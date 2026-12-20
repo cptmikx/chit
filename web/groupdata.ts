@@ -4,7 +4,8 @@
 import type { SignedEvent, State } from "../src/core/types.ts";
 import { applyEvent } from "../src/core/chain.ts";
 import { b64, canonical, sha256, utf8 } from "../src/core/codec.ts";
-import { ApiError, getEvents } from "./api.ts";
+import { formatMinor } from "../src/core/money.ts";
+import { ApiError, StaleError, getEvents, maybeSaved } from "./api.ts";
 import { loadCopy, saveCopy, within } from "./localcopy.ts";
 import { loadGroup, saveGroup, type GroupStore } from "./store.ts";
 
@@ -105,6 +106,35 @@ export function divergence(server: SignedEvent[], local: SignedEvent[]): { at: n
   return server.length < local.length ? { at: server.length, shorter: true } : null;
 }
 
+/** An entry signed on this page whose answer never came: it may be in the record. `base`: the record it was signed on. */
+export interface Unsure {
+  event: SignedEvent;
+  hash: string;
+  base: State;
+}
+
+/** Whether `make` asks for what `u` recorded: the same body from the same record. The market rate a page adds by itself
+ * is left out: a later look may find another one. */
+export function asksFor(u: Unsure, make: (st: State) => { type: string; body: object } | null): boolean {
+  const said = (x: { type: string; body: object }) => {
+    const { fx: _rate, ...body } = x.body as { fx?: unknown };
+    return canonical({ type: x.type, body });
+  };
+  try {
+    const now = make(u.base);
+    return !!now && said(now) === said(u.event);
+  } catch {
+    return false;
+  }
+}
+
+/** One entry in a few words, for a message: "Taxi, 12.00 EUR", "the payment of 12.00 EUR", else "#7 in the record". */
+export function entryWords(e: SignedEvent): string {
+  if (e.type === "expense") return `${e.body.desc}, ${formatMinor(e.body.total, e.body.currency)}`;
+  if (e.type === "payment") return `the payment of ${formatMinor(e.body.amount, e.body.currency)}`;
+  return `#${e.seq} in the record`;
+}
+
 export class GroupData {
   readonly group: string;
   readonly viewKey: string;
@@ -129,6 +159,8 @@ export class GroupData {
   /** called when the saved copy changed (for the footer) */
   onCopy: (() => void) | null = null;
   private pulling: Promise<boolean> | null = null;
+  /** entries whose answer was lost, until the record says (landed()); kept while this page is open */
+  unsure: Unsure[] = [];
 
   /** a record this device listed when the load began (the start page, a look at the person's other records): noted down
    * only while it still is, so one taken off the list meanwhile ("Not you?") never comes back */
@@ -240,8 +272,44 @@ export class GroupData {
     this.keepCopy();
   }
 
+  /**
+   * Send an entry signed here on top of `base` (`next`: the record with it). When the answer is lost, or the server says
+   * the record moved on, the record itself is asked: an entry found in it was saved. Returns the server's answer, null
+   * when it was saved without one, and the record here has the entry. Otherwise throws what went wrong, and the entry
+   * is kept in `unsure`: nothing more may be signed before `landed()` was asked, or it could end up in there twice.
+   */
+  async send<T>(event: SignedEvent, base: State, next: State, post: () => Promise<T>): Promise<T | null> {
+    let answer: T;
+    try {
+      answer = await post();
+    } catch (err) {
+      const lost = maybeSaved(err);
+      if (!lost && !(err instanceof StaleError)) throw err;
+      this.unsure.push({ event, hash: next.head.hash, base });
+      await this.pulling; // one on its way may have been answered before the entry came
+      await this.pull();
+      if (this.hashes[event.seq - 1] === next.head.hash) {
+        this.unsure = this.unsure.filter((u) => u.hash !== next.head.hash);
+        return null;
+      }
+      if (lost && this.pullError) throw new Error("No answer from the server, so this may be saved or not. Try again when you're online: the record is looked at first, so it's never added twice.");
+      throw err;
+    }
+    this.adoptOwn(event, next);
+    return answer;
+  }
+
+  /** After a pull: the entry whose answer was lost and that is in the record after all, said once. Those that another
+   * entry took the place of can never get in any more: they are forgotten. */
+  landed(): Unsure | null {
+    const was = this.unsure.find((u) => this.hashes[u.event.seq - 1] === u.hash) ?? null;
+    this.unsure = this.unsure.filter((u) => u.event.seq > this.hashes.length);
+    return was;
+  }
+
   /** After this phone appended an event the server accepted. */
   adoptOwn(e: SignedEvent, next: State): void {
+    if (this.hashes[e.seq - 1] === next.head.hash) return; // a pull brought it already
     this.events.push(e);
     this.hashes.push(next.head.hash);
     this.state = next;
@@ -284,7 +352,7 @@ export class GroupData {
   saveHead(): void {
     if (this.known && !loadGroup(this.group)) return;
     if (!this.state) return;
-    saveGroup(this.group, { view_key: this.viewKey, name: this.state.name, head: { seq: this.state.head.seq, hash: this.state.head.hash } });
+    saveGroup(this.group, { view_key: this.viewKey, name: this.state.name, starting: undefined, head: { seq: this.state.head.seq, hash: this.state.head.hash } });
   }
 
   /**

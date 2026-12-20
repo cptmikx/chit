@@ -21,6 +21,11 @@ export class StaleError extends Error {
   }
 }
 
+/** No answer, or only a broken one: what was sent may have been saved all the same. */
+export function maybeSaved(err: unknown): boolean {
+  return err instanceof ApiError && (err.status === 0 || err.status >= 500);
+}
+
 export interface Head {
   seq: number;
   hash: string;

@@ -5,14 +5,14 @@
 import type { B64, EventBodyOf, ExpenseBody, MemberId, PasskeyRef, SignedEvent, State, UnsignedEvent } from "../src/core/types.ts";
 import { applyEvent, ledgerFingerprint } from "../src/core/chain.ts";
 import { b64, eventHash, nameKey, sha256, utf8 } from "../src/core/codec.ts";
-import { ApiError, HaveTabError, StaleError, createTab, getConfig, getContinued, getEvents, postEvent, type LinkedDevice } from "./api.ts";
+import { ApiError, HaveTabError, StaleError, createTab, getConfig, getContinued, getEvents, maybeSaved, postEvent, type LinkedDevice } from "./api.ts";
 import { brandBar, button, copyButton, h, icon, nameText, replaceKids, runBusy, setLabel, setStatus, shareButton, statusLine } from "./dom.ts";
 import { GroupData, describeError } from "./groupdata.ts";
 import { dashboardUrl, fmtDay, joinUrl, laterIso, tabUrl } from "./links.ts";
 import { loadCopy, within } from "./localcopy.ts";
 import { dropIfGone, keepTabs, syncMyTabs } from "./mytabs.ts";
 import { ED25519_MISSING, ed25519Supported, newEd25519Key, passkeyErrorMessage, passkeyProblem, randomB64, rememberLink, signWithPasskey } from "./passkey.ts";
-import { listAll, loadGroup, saveGroup } from "./store.ts";
+import { forgetGroup, listAll, loadGroup, saveGroup } from "./store.ts";
 import { avatar, money } from "./render.ts";
 import { mountDashboard } from "./dashboard.ts";
 import { carryOver, missingCarry, otherOf, standingText, tabMemo, tabName, waitingFor } from "./tab-view.ts";
@@ -260,6 +260,8 @@ export async function renderStartTab(root: HTMLElement, r: { with: string; from?
   let invite: { seed: Uint8Array; pub: string } | null = null;
   let signed: { event: SignedEvent; state: State; at: number; by: MyPasskey; link: MyLink | null } | null = null;
   let made = false;
+  /** a try got no answer: the tab may be there */
+  let maybe = false;
   let data: GroupData | null = null;
 
   btn.addEventListener("click", () => {
@@ -320,13 +322,18 @@ export async function renderStartTab(root: HTMLElement, r: { with: string; from?
         if (!made) {
           step("Starting it…");
           let device: LinkedDevice | null = null;
+          // noted before it goes: the key to it is only here, and the answer may never come (a closed page)
+          const mine = { view_key: ids.viewKey, name: signed.state.name, me: { member: "m1", cred: p.passkey.cred }, tab: tabMemo(signed.state, other) };
+          saveGroup(ids.group, { ...mine, starting: Date.now() });
           try {
             device = await createTab(signed.event, ids.viewKey, once, true);
             if (device) linkedNow.add(ids.group);
           } catch (err) {
             // a retry after a lost answer: the first try went through
             const lost = err instanceof ApiError && err.status === 409 && err.code === "duplicate" && (await alreadyThere(ids.group, ids.viewKey, signed.state.head.hash));
+            maybe ||= maybeSaved(err);
             if (!lost) {
+              if (!maybe) forgetGroup(ids.group); // refused: there is no such tab
               // a fresh start someone got to first (the other person, or this person elsewhere): nothing was made here,
               // and no balance is brought over
               if (fresh && err instanceof ApiError && err.code === "already_continued") {
@@ -362,10 +369,7 @@ export async function renderStartTab(root: HTMLElement, r: { with: string; from?
           data = new GroupData(ids.group, ids.viewKey);
           data.adoptAll([signed.event], signed.state, [signed.state.head.hash]);
           saveGroup(ids.group, {
-            view_key: ids.viewKey,
-            name: signed.state.name,
-            me: { member: "m1", cred: p.passkey.cred },
-            tab: tabMemo(signed.state, other),
+            ...mine,
             ...(device ? { tick_link: { token: device.token, member: "m1", cred: p.passkey.cred } } : {}),
             ...(!signed.link && linkFor(p) ? { claude_no: true } : {}),
           });
@@ -574,6 +578,12 @@ const linkedNow = new Set<string>();
  * to do any more), sign, check, post, keep. */
 async function appendOwn(data: GroupData, cred: B64, actor: MemberId, make: (st: State) => EventBodyOf | null): Promise<boolean> {
   for (let tries = 0; tries < 2; tries++) {
+    if (data.unsure.length) {
+      // an earlier one whose answer was lost may be in the record: looked at before anything more is signed
+      await data.pull();
+      if (data.pullError) throw new Error(data.pullError);
+      data.landed();
+    }
     const st = data.state!;
     const body = make(st);
     if (!body) return false;
@@ -587,17 +597,13 @@ async function appendOwn(data: GroupData, cred: B64, actor: MemberId, make: (st:
     const next = await applyEvent(st, signed);
     try {
       // this passkey check proves the device too, unless one here just did (TICK_SYNC): the ticks go with the person
-      const { device } = await postEvent(data.group, data.viewKey, signed, { link: !linkedNow.has(data.group) });
+      const device = (await data.send(signed, st, next, () => postEvent(data.group, data.viewKey, signed, { link: !linkedNow.has(data.group) })))?.device;
       if (device) linkedNow.add(data.group);
       if (device) saveGroup(data.group, { view_key: data.viewKey, tick_link: { token: device.token, member: device.member, cred } });
     } catch (err) {
-      if (err instanceof StaleError && tries === 0) {
-        await data.pull();
-        continue;
-      }
+      if (err instanceof StaleError && tries === 0) continue;
       throw err;
     }
-    data.adoptOwn(signed, next);
     return true;
   }
   return false;

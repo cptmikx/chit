@@ -5,14 +5,14 @@ import type { PasskeyRef, SignedEvent, State, UnsignedEvent } from "../src/core/
 import { applyEvent } from "../src/core/chain.ts";
 import { b64, eventHash, sha256, utf8 } from "../src/core/codec.ts";
 import { isCurrency } from "../src/core/currencies.ts";
-import { ApiError, createGroup, getConfig, getEvents, type CreateAuth, type LinkedDevice } from "./api.ts";
+import { ApiError, createGroup, getConfig, getEvents, maybeSaved, type CreateAuth, type LinkedDevice } from "./api.ts";
 import { brandBar, button, h, icon, nameText, PASSKEY_LINE, replaceKids, runBusy, setLabel, statusLine } from "./dom.ts";
 import { GroupData, describeError } from "./groupdata.ts";
 import { addDays, dashboardUrl } from "./links.ts";
 import { createPasskey, ED25519_MISSING, ed25519Supported, newEd25519Key, passkeyErrorMessage, passkeyProblem, randomB64, rememberLink, signWithPasskey } from "./passkey.ts";
 import { mountDashboard } from "./dashboard.ts";
 import { welcomePanel } from "./welcome.ts";
-import { loadGroup, myCurrency, rememberMyCurrency, saveGroup } from "./store.ts";
+import { forgetGroup, loadGroup, myCurrency, rememberMyCurrency, saveGroup } from "./store.ts";
 import { messageView } from "./home.ts";
 
 const CODE_RE = /^[A-Za-z0-9_-]{22,128}$/;
@@ -130,6 +130,8 @@ export async function renderCreate(root: HTMLElement, fragment: string): Promise
   let pk: PasskeyRef | null = null;
   let session: { seed: Uint8Array; pub: string } | null = null;
   let signed: { event: SignedEvent; state: State; at: number } | null = null;
+  /** a try got no answer: the group may be there */
+  let maybe = false;
 
   btn.addEventListener("click", () => {
     void runBusy(
@@ -227,13 +229,18 @@ export async function renderCreate(root: HTMLElement, fragment: string): Promise
 
         step("Creating the group…");
         let device: LinkedDevice | null = null;
+        // noted before it goes: the key to the group is only here, and the answer may never come (a closed page)
+        const mine = { view_key: ids.viewKey, name: groupName, me: { member: "m1", cred: pk.cred } };
+        saveGroup(ids.group, { ...mine, starting: Date.now() });
         try {
           device = await createGroup(auth, signed.event, ids.viewKey);
         } catch (err) {
           // a retry after an answer that got lost: the first try went through (409 duplicate; with a code, 401: the
           // code was used up by that very try). The group is there with this exact first entry: carry on.
           const lost = err instanceof ApiError && (err.status === 409 || err.status === 401) && (await alreadyCreated(ids.group, ids.viewKey, signed.state.head.hash));
+          maybe ||= maybeSaved(err);
           if (!lost) {
+            if (!maybe) forgetGroup(ids.group); // refused: there is no such group
             if (err instanceof ApiError && err.status === 401) {
               throw new Error(
                 createKey
@@ -250,7 +257,7 @@ export async function renderCreate(root: HTMLElement, fragment: string): Promise
         if (codeUsed) rememberUsed(codeUsed, ids.group);
         // the person's own currency, for their next new group on this device
         if (signed.state.mainCurrency) rememberMyCurrency(signed.state.mainCurrency);
-        saveGroup(ids.group, { view_key: ids.viewKey, name: groupName, me: { member: "m1", cred: pk.cred }, ...(device ? { tick_link: { token: device.token, member: "m1", cred: pk.cred } } : {}) });
+        saveGroup(ids.group, { ...mine, ...(device ? { tick_link: { token: device.token, member: "m1", cred: pk.cred } } : {}) });
         // which link this phone made here (nothing secret), for the revoke question in other groups
         rememberLink(session!.pub, signed.state, ids.group, "m1");
         data.adoptAll([signed.event], signed.state, [signed.state.head.hash]);
