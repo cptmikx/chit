@@ -409,6 +409,12 @@ class Phone {
    * pointer press and release at that point. `selector` is a CSS selector or {text} for a button by its label.
    */
   async tap(target: string | { button: string; within?: string }): Promise<void> {
+    await this.press(await this.aim(target));
+  }
+
+  /** tap()'s first half: the element scrolled to the centre and still, checked; where a finger would press it. What is
+   * measured between aim() and press() is what the page shows right before the finger comes down. */
+  async aim(target: string | { button: string; within?: string }): Promise<{ x: number; y: number }> {
     const find =
       typeof target === "string"
         ? `document.querySelector(${JSON.stringify(target)})`
@@ -443,9 +449,21 @@ class Phone {
     if (!box) throw new Error(`${this.name}: no ${label} on the page. Page says: ${(await this.visibleText()).slice(0, 400)}`);
     if (box.disabled) throw new Error(`${this.name}: ${label} is disabled`);
     if (!box.ok) throw new Error(`${this.name}: ${label} is covered by something else at its centre`);
+    return { x: box.x, y: box.y };
+  }
+
+  /** tap()'s second half: a finger down and up at `at`. */
+  async press(at: { x: number; y: number }): Promise<void> {
     for (const type of ["touchStart", "touchEnd"] as const) {
-      await this.send("Input.dispatchTouchEvent", { type, touchPoints: type === "touchStart" ? [{ x: box.x, y: box.y }] : [] });
+      await this.send("Input.dispatchTouchEvent", { type, touchPoints: type === "touchStart" ? [{ x: at.x, y: at.y }] : [] });
     }
+  }
+
+  /** The space bar pressed and let go, as a keyboard would, on whatever has the focus. */
+  async space(): Promise<void> {
+    const k = { key: " ", code: "Space", windowsVirtualKeyCode: 32, nativeVirtualKeyCode: 32 };
+    await this.send("Input.dispatchKeyEvent", { type: "keyDown", ...k, text: " ", unmodifiedText: " " });
+    await this.send("Input.dispatchKeyEvent", { type: "keyUp", ...k });
   }
 
   /** Type into an input like a keyboard would (replaces what is there). */
@@ -1286,8 +1304,10 @@ async function stepD(ctx: Ctx, s: Seen): Promise<void> {
     const TOPS = "Object.fromEntries([...document.querySelectorAll('.history-sec .trow')].map((w) => { const b = w.getBoundingClientRect(); return [w.dataset.seq, [Math.round(b.top + scrollY), Math.round(b.height)]]; }))";
     const tops0 = await ana.eval<Json>(TOPS);
     const ON_SCREEN = `Math.round(document.querySelector('.trow[data-seq="${third}"]').getBoundingClientRect().top)`;
+    // where the row is right before the finger comes down (aim scrolls it to the middle of the screen first)
+    const at = await ana.aim(`.trow[data-seq="${third}"] > .tick`);
     const seen0 = await ana.eval<number>(ON_SCREEN);
-    await ana.tap(`.trow[data-seq="${third}"] > .tick`);
+    await ana.press(at);
     const rows1 = await ana.waitFor<Array<{ seq: number; ticked: boolean }>>(`(() => { const r = ${TICK_ROWS}; return r[2] && r[2].ticked ? r : null; })()`, "the rows to be ticked off");
     check(!rows1[0]!.ticked && !rows1[1]!.ticked && rows1.slice(2).every((r) => r.ticked), "the tapped row and every row below it are ticked off; the two above are not", rows1);
     check(!(await ana.eval<boolean>("!!document.querySelector('.history-sec details.ent[open]')")), "ticking opens no card");
@@ -1307,8 +1327,9 @@ async function stepD(ctx: Ctx, s: Seen): Promise<void> {
     check(!(await ana.eval<boolean>("!!document.querySelector('.tick-sync')")), "a linked phone has no 'only on this device' line");
     check(said.live === `Ticked off ${n} rows. Only you see them.`, "screen readers hear it once, politely", said);
     check(said.focus === String(rows1[1]!.seq), "the keyboard stays in the list: on the nearest row above not ticked off yet", said);
-    const line0 = await ana.eval<Json>(`(() => { const l = document.querySelector('.history-sec .seen-line'); if (!l) return null; const prev = [...document.querySelectorAll('.history-sec .slips .trow')].filter((r) => r.compareDocumentPosition(l) & Node.DOCUMENT_POSITION_FOLLOWING); return { text: l.textContent.trim(), above: prev.length }; })()`);
+    const line0 = await ana.eval<Json>(`(() => { const l = document.querySelector('.history-sec .seen-line'); if (!l) return null; const prev = [...document.querySelectorAll('.history-sec .slips .trow')].filter((r) => r.compareDocumentPosition(l) & Node.DOCUMENT_POSITION_FOLLOWING); return { text: l.textContent.trim(), above: prev.length, h: l.getBoundingClientRect().height }; })()`);
     check(line0 && line0.text === "You've seen up to here" && line0.above === 2, "'You've seen up to here' sits under the two rows not ticked off yet", line0);
+    check(line0?.h === 22, "the seen line takes a gap of its own: 22 px high, never on a card's edge", line0);
     // ticked rows recede, but the words and the money still read (4.5:1 or more), and they still open
     await sleep(500);
     const look = await ana.eval<Json>(`(() => { const t = document.querySelector('.trow[data-seq="${third}"]'); const e = t.querySelector(':scope > .entry'); const ic = getComputedStyle(e.querySelector('.ent-face .ic')); const u = document.querySelector('.trow:not(.ticked) > .entry'); const h2 = document.getElementById('history-h'); return { own: t.childElementCount, sr: e.querySelector('summary .sr')?.textContent ?? '', bg: getComputedStyle(e).backgroundColor, tile: ic.backgroundColor, outline: ic.boxShadow !== 'none', left: Math.round(e.getBoundingClientRect().left), unticked: Math.round(u.getBoundingClientRect().left), title: Math.round(h2.getBoundingClientRect().left) }; })()`);
@@ -2285,6 +2306,54 @@ async function stepD(ctx: Ctx, s: Seen): Promise<void> {
     check(!(await ana.eval<boolean>("document.querySelector('.history-sec').classList.contains('recap')")), "the phone keeps its own look");
     await tablet.tap(".hist-head .tick-switch");
     check(await tablet.eval<boolean>("!document.querySelector('.history-sec').classList.contains('recap') && document.querySelectorAll('.history-sec .trow.ticked').length > 0"), "Ticks on again: the grey rows are back");
+
+    // the keyboard: Space on the switch turns the ticks off and the focus stays on the switch (drawn again), so a second
+    // Space turns them back on, not the page down
+    await tablet.eval("(() => { const b = document.querySelector('.hist-head .tick-switch'); b.scrollIntoView({ block: 'center', behavior: 'instant' }); b.focus(); return true; })()");
+    const SW = "(() => { const b = document.querySelector('.hist-head .tick-switch'); return { checked: b ? b.getAttribute('aria-checked') : null, focused: !!b && document.activeElement === b, y: Math.round(scrollY) }; })()";
+    const k0 = await tablet.eval<Json>(SW);
+    await tablet.space();
+    const k1 = await tablet.waitFor<Json>(`(() => { const s = ${SW}; return s.checked === 'false' ? s : null; })()`, "Space to turn the ticks off");
+    check(k0.checked === "true" && k0.focused && k1.focused, "Space on the Ticks switch turns them off, and the keyboard stays on the switch", { k0, k1 });
+    await tablet.space();
+    const k2 = await tablet.waitFor<Json>(`(() => { const s = ${SW}; return s.checked === 'true' ? s : null; })()`, "a second Space to turn them back on");
+    check(k2.focused && k2.y === k0.y, "a second Space turns them back on, the focus still on the switch, the page where it was", { k0, k2 });
+
+    // "Not you? Unlink this phone": the ticks go with the person. History, drawn again with no reload, has nothing in
+    // grey and no Ticks switch, until whoever is here ticks
+    await tablet.tap({ button: "Not you? Unlink this phone" });
+    await tablet.waitFor("!!document.querySelector('.add-sec .me-card') || null", "'This is me' again once unlinked");
+    await tablet.tap('.tabs [data-tab="history"]');
+    const gone = await tablet.eval<Json>("({ untouched: document.querySelector('.history-sec').classList.contains('untouched'), sw: !!document.querySelector('.hist-head .tick-switch'), rows: document.querySelectorAll('.history-sec .slips .trow').length })");
+    check(gone.untouched === true && !gone.sw && gone.rows > 0, "unlinked, with no reload: History in full colour and no Ticks switch", gone);
+
+    // at the foot of the page: only the oldest row ticked, the seen line over it; the row above it ticked from the very
+    // bottom of the page moves under the line, and stays where it was on screen though the page can't scroll further
+    const LAST = "[...document.querySelectorAll('.history-sec .slips .trow')].filter((r) => !r.parentElement.closest('.trow'))";
+    const SHOW_ALL = "(() => { const all = [...document.querySelectorAll('.history-sec button')].find((b) => /^Show all/.test(b.textContent.trim())); if (all) all.click(); return true; })()";
+    await tablet.eval(SHOW_ALL);
+    must(
+      await tablet.eval<boolean>(`(() => { const k = 'chit:tick:${a.group}'; const t = JSON.parse(localStorage.getItem(k) || 'null'); const u = ${LAST}; const last = u[u.length - 1]; if (!t || !last || u.length < 3) return false; const g = last.querySelector('details.slip-group'); const seqs = (g ? g.dataset.seqs.split(',') : [last.dataset.seq]).map(Number); localStorage.setItem(k, JSON.stringify({ v: 1, upTo: 0, holes: [], extra: seqs, head: t.head })); return true; })()`),
+      "the tablet's ticks set to the oldest row only",
+    );
+    await tablet.goto(a.dash);
+    must((await dashboardReady(tablet)).ok, "the tablet, unlinked");
+    await tablet.eval(SHOW_ALL);
+    // History the last thing on the page, as in a group with no notes
+    await tablet.eval("(() => { for (const s of ['.notes-sec', 'footer.foot-note']) { const e = document.querySelector(s); if (e) e.style.display = 'none'; } return true; })()");
+    const foot = await tablet.eval<Json>(`(() => { const u = ${LAST}; const l = document.querySelector('.history-sec .seen-line'); return { seq: u[u.length - 2].dataset.seq, lineLast: !!l && !!(l.compareDocumentPosition(u[u.length - 1]) & Node.DOCUMENT_POSITION_FOLLOWING) && !(l.compareDocumentPosition(u[u.length - 2]) & Node.DOCUMENT_POSITION_FOLLOWING) }; })()`);
+    must(foot.lineLast, "the seen line sits over the oldest row", foot);
+    await tablet.eval("(() => { window.scrollTo(0, document.documentElement.scrollHeight); return true; })()");
+    const ROW = `(() => { const r = document.querySelector('.trow[data-seq="${foot.seq}"]'); const b = r.getBoundingClientRect(); return { top: Math.round(b.top), y: Math.round(scrollY), vh: innerHeight, max: Math.round(document.documentElement.scrollHeight - innerHeight), ticked: r.classList.contains('ticked'), room: !document.querySelector('.still-room').hidden }; })()`;
+    const aimAt = await tablet.aim(`.trow[data-seq="${foot.seq}"] > .tick`);
+    const f0 = await tablet.eval<Json>(ROW);
+    must(f0.y === f0.max && !f0.ticked, "the page at its very foot, the row not ticked yet", f0);
+    await tablet.press(aimAt);
+    const f1 = await tablet.waitFor<Json>(`(() => { const s = ${ROW}; return s.ticked ? s : null; })()`, "the row ticked at the foot of the page");
+    check(Math.abs(f1.top - f0.top) <= 1 && f1.room && f1.y === f1.max, "ticked at the very foot of the page: the row stays where it was on screen (room is made under the page, just enough)", { f0, f1 });
+    await tablet.eval("(() => { window.scrollBy(0, -innerHeight); return true; })()");
+    const f2 = await tablet.waitFor<Json>(`(() => { const s = ${ROW}; return s.room ? null : s; })()`, "the room under the page to go once the page is scrolled back up");
+    check(Math.abs(f2.y - (f1.y - f1.vh)) <= 1 && Math.abs(f2.top - (f1.top + f1.vh)) <= 1, "the room goes once the page is scrolled back up, and nothing on screen moves when it does: exactly one screen up", { f1, f2 });
   });
 
   // ------------------------------------------------------------ a connector link that runs out soon

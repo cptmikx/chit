@@ -15,6 +15,7 @@ import { applyEvent } from "../src/core/chain.ts";
 import type { SignedEvent, State } from "../src/core/types.ts";
 import { assertWebAuthn, makeGroup, makePasskey, type GroupBuilder, type TestPasskey } from "./helpers.ts";
 import { applyDelta, mergeSynced, parseTicks, reconcile, spans, tickedInGroup, ticker, tickDelta, ticksText, unionTicks, type TickRow, type Ticks } from "../web/ticks.ts";
+import type { GroupStore } from "../web/store.ts";
 
 const scratch = mkdtempSync(join(tmpdir(), "chit-ticks-test-"));
 test.after(() => rmSync(scratch, { recursive: true, force: true }));
@@ -584,15 +585,27 @@ test("a nonce is never signed as it comes: one that is an entry's own challenge 
 
 test("grey is per group: ticking in one group leaves a group never ticked in, like a sample, in full colour", () => {
   // opened here for the first time: its ticks are this device's guess, whatever was ticked in other groups
-  assert.equal(tickedInGroup({ ticks_guess: true }, true), false);
-  assert.equal(tickedInGroup(undefined, true), false);
+  assert.equal(tickedInGroup({ ticks_guess: true }), false);
+  assert.equal(tickedInGroup(undefined), false);
+  assert.equal(tickedInGroup(null), false);
   // ticked by hand here (a member, or a visitor ""), even when the start was a guess
-  assert.equal(tickedInGroup({ ticks_guess: true, ticked_by: "m2" }, false), true);
-  assert.equal(tickedInGroup({ ticked_by: "" }, false), true);
+  assert.equal(tickedInGroup({ ticks_guess: true, ticked_by: "m2" }), true);
+  assert.equal(tickedInGroup({ ticked_by: "" }), true);
   // the person's ticks came down from the server (they ticked on another device), unless only a guess
-  assert.equal(tickedInGroup({ ticks_of: "m2", ticks_guess: false }, false), true);
-  assert.equal(tickedInGroup({ ticks_of: "m2", ticks_guess: true }, true), false);
-  // a group from before ticks were noted per group: as before, it counts when this browser has ticked
-  assert.equal(tickedInGroup({}, true), true);
-  assert.equal(tickedInGroup({}, false), false);
+  assert.equal(tickedInGroup({ ticks_of: "m2", ticks_guess: false }), true);
+  assert.equal(tickedInGroup({ ticks_of: "m2" }), true);
+  assert.equal(tickedInGroup({ ticks_of: "m2", ticks_guess: true }), false);
+});
+
+test("a group saved before ticks were noted per group stays in full colour until the person ticks in it", () => {
+  // as an older build left it: it knows the person, keeps ticks (stored under chit:tick:<group>, a guess or not, nobody
+  // can tell) and a link, but none of ticked_by, ticks_guess, ticks_of. Grey nobody chose is the bug: no grey, no switch
+  const legacy: GroupStore = { view_key: "vk", name: "Sample trip", me: { member: "m1", cred: "c1" }, tick_link: { token: "t", member: "m1", cred: "c1" }, head: { seq: 12, hash: "h" } };
+  assert.equal(tickedInGroup(legacy), false);
+  const bare: GroupStore = { view_key: "vk" };
+  assert.equal(tickedInGroup(bare), false);
+  // the person ticks something in it: from then on it counts (ownTicks notes ticked_by)
+  assert.equal(tickedInGroup({ ...legacy, ticked_by: "m1" }), true);
+  // or their ticks come down from the server (ticksOf notes ticks_of)
+  assert.equal(tickedInGroup({ ...legacy, ticks_of: "m1", ticks_guess: false }), true);
 });

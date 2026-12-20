@@ -56,6 +56,11 @@ export interface GroupStore {
 
 const PREFIX = "chit:g:";
 
+/** The localStorage key a group's record is kept under (another tab's change to it comes as a storage event). */
+export function groupKey(group: string): string {
+  return PREFIX + group;
+}
+
 export function loadGroup(group: string): GroupStore | null {
   try {
     const raw = localStorage.getItem(PREFIX + group);

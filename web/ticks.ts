@@ -67,14 +67,14 @@ export function ticksText(t: Ticks): string {
 /**
  * Whether the person has ticked in this group (by hand on this device, or on another of theirs and the ticks came down):
  * only then are seen rows grey, and only then is there the Ticks switch. Ticking in one group says nothing about
- * another: a group opened for the first time stays in full colour. A group from before this was noted per group
- * (neither `ticked_by` nor `ticks_of`) counts when this browser has ticked and its ticks aren't known to be a guess.
+ * another: a group opened for the first time stays in full colour. A group saved before this was noted per group
+ * (no `ticked_by`, `ticks_of` or `ticks_guess`) can't tell a guessed start from ticks made by hand, so it counts as not
+ * ticked in: full colour, no switch, until the person ticks something in it. Grey nobody chose is the worse mistake.
  */
-export function tickedInGroup(g: { ticked_by?: string; ticks_guess?: boolean; ticks_of?: string } | null | undefined, tickedAnywhere: boolean): boolean {
+export function tickedInGroup(g: { ticked_by?: string; ticks_guess?: boolean; ticks_of?: string } | null | undefined): boolean {
   if (!g) return false;
   if (g.ticked_by !== undefined) return true;
-  if (g.ticks_of !== undefined) return !g.ticks_guess;
-  return !g.ticks_guess && tickedAnywhere;
+  return g.ticks_of !== undefined && !g.ticks_guess;
 }
 
 export function startTicks(o: { seen: number | null; sealed: number | null; head: number }): Ticks {
