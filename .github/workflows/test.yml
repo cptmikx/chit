@@ -31,3 +31,19 @@ jobs:
       - run: npm run e2e
         env:
           CHROME: /usr/bin/google-chrome
+  image:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker build -t chit .
+      - name: The image starts, keeps its data on the volume and answers
+        run: |
+          docker run -d --name chit -p 8080:8080 -v chit_data:/data \
+            -e DB_PATH=/data/chit.sqlite -e PUBLIC_ORIGIN=http://localhost:8080 -e CREATE_KEY="$(openssl rand -hex 32)" chit
+          for i in $(seq 20); do curl -sf http://localhost:8080/health && break; sleep 1; done
+          curl -sf http://localhost:8080/health
+          for f in / /app.js /app.css /sw.js /icon.svg; do curl -sf -o /dev/null "http://localhost:8080$f" || { echo "missing $f"; exit 1; }; done
+          docker exec chit test -s /data/chit.sqlite
+      - if: failure()
+        run: docker logs chit
