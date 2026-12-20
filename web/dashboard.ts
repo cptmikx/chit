@@ -95,7 +95,7 @@ import { SPLIT_MODES, amountText, readAs, shareWeight, splitByAmounts, splitBySh
 import { EntryEditor, FieldProblem, lockedMoney, peekAmount, readAmount, showProblem, textOf, type FixOf } from "./entry-edit.ts";
 import { dayField, type DayField } from "./day-field.ts";
 import { endProblem, evenParts, fixedExpense, goneText, isEven, locksOf, owedAfter, ratesAfter, unchanged, type AutoRate, type MoneyFix } from "./fix.ts";
-import { afterPaying, afterText, openElsewhere } from "./pay-part.ts";
+import { afterPaying, afterText, apartText, openElsewhere, paidApart } from "./pay-part.ts";
 import { TICK_KEY, TICK_SYNC_KEY, adoptTicks, compact, mergeSynced, parseTicks, reconcile, seenLine, startTicks, tickAll, tickDelta, tickTargets, ticker, ticksText, undoTicks, unionTicks, withTicks, type TickRow, type Ticks } from "./ticks.ts";
 
 const HISTORY_PAGE = 30;
@@ -2362,7 +2362,8 @@ class Dashboard {
     // in one currency it is one in that currency (with the rate rules of any entry: none in the main currency, else that
     // day's market rate into it), so it moves that view by exactly what was paid. On a party's row ("Ben + Cy → you")
     // the confirm asks which of them paid (or got it)
-    const canMark = !!me && this.data.ok;
+    // a closed tab takes nothing more (the fold's rule): no Mark paid, Pay, Ask to pay or ways to add there
+    const canMark = !!me && this.data.ok && !st.closed;
     let open = false;
     let index = 0;
     const asked = new Set<string>();
@@ -2381,7 +2382,7 @@ class Dashboard {
       }
       // Pay (PAY_TO_WRITES): on a row I pay (or my party does), to someone who listed ways to be paid
       const payable = this.payToOn && hasMe(t.from, me) && this.payWaysOf(st, t.to).length > 0;
-      this.markPaid(st, li, t, c.cur, me!, key, payable, c);
+      this.markPaid(st, li, t, c.cur, me!, key, payable, c, c.left ? v.cards.find((x) => x.conv) : undefined);
     };
     const list = any ? transferList(st, v.cards, me, extra) : h("p", "settle-none", icon("check", "icon sm"), "All square: nobody owes anybody.");
     // the row it was open on is gone (paid by someone else, or the view changed): nothing left to confirm
@@ -2405,7 +2406,8 @@ class Dashboard {
   /** A quiet "Mark paid" at the end of a Settle up row; when it is the open one, the confirm inside the row. A payment
    * is always between two members, so on a party's side ("Ben + Cy") the confirm asks which of them paid, or got it:
    * the party's balance moves the same either way. */
-  private markPaid(st: State, li: HTMLElement, t: Transfer, cur: Currency, me: MemberId, key: string, payable: boolean, card: MoneyCard): void {
+  /** `conv`: on a row the view in one currency shows apart (no rate for its day), that view's own card */
+  private markPaid(st: State, li: HTMLElement, t: Transfer, cur: Currency, me: MemberId, key: string, payable: boolean, card: MoneyCard, conv?: MoneyCard): void {
     const p = this.pay?.key === key ? this.pay : null;
     if (payable) {
       const pay = h("button", { class: "t-mark t-pay", attrs: { type: "button", "data-key": key, "aria-expanded": String(!!p?.sheet) } }, "Pay");
@@ -2448,8 +2450,18 @@ class Dashboard {
       const read = readAs(p.amt.value, cur);
       if (read) said.push(read);
       if (day > localDay(new Date())) said.push("That day hasn't come yet.");
+      // a row the view shows apart: the payment converts at its own day's rate, so in the view it stands beside this
+      // row and doesn't settle it. Said plainly, with what it comes to there (and nothing until its day's table is known)
+      let apart: ReturnType<typeof paidApart> = null;
+      if (conv && a !== null && this.showIn) {
+        if (this.dayLookup(day) === undefined) this.fetchDays([day], sync);
+        const fx = this.autoFor(st, cur, a, day)?.fx;
+        const body = { from: (p.pick.from ?? t.from).split("+")[0]!, to: (p.pick.to ?? t.to).split("+")[0]!, currency: cur, amount: a, date: day, ...(fx ? { fx: [fx] } : {}) };
+        apart = paidApart(body, this.showIn, this.dayLookup, conv, t);
+      }
+      if (apart) said.push(apartText(apart, this.showIn, day, localDay(new Date()), sayName(st, t.from, me)));
       // a part, or more than owed: what is left, or who then owes whom (sides as the row has them)
-      if (a !== null && a !== t.amount) said.push(afterText(afterPaying(card.net, t, a), cur, sayName(st, t.from, me), sayName(st, t.to, me)));
+      else if (apart === null && a !== null && a !== t.amount) said.push(afterText(afterPaying(card.net, t, a), cur, sayName(st, t.from, me), sayName(st, t.to, me)));
       // the view in one currency: what will be recorded, and what it stands beside in "Each currency"
       if (card.conv && a !== null) {
         const other = openElsewhere(st, t.from, t.to, cur);
