@@ -138,9 +138,8 @@ test("ed25519: a signature whose R is the identity (small order) is rejected, th
   R[0] = 1; // the identity point (y = 1)
   const k = le(new Uint8Array(await crypto.subtle.digest("SHA-512", Uint8Array.of(...R, ...A, ...msg)))) % L;
   const forged = Uint8Array.of(...R, ...toLe((k * a) % L));
-  // WebCrypto alone accepts it (cofactorless check): this is why the R check exists
-  const key = await crypto.subtle.importKey("raw", A, { name: "Ed25519" }, false, ["verify"]);
-  assert.equal(await crypto.subtle.verify({ name: "Ed25519" }, key, forged, msg), true);
+  // WebCrypto alone disagrees with itself here: Node 24.10 accepts this signature, 24.24 refuses it, and browsers vary.
+  // This is why the R check exists: Chit's answer is the same everywhere.
   assert.equal(await ed25519Verify(A, forged, msg), false);
   // other small-order R values are refused before any curve math
   for (const r of ["0000000000000000000000000000000000000000000000000000000000000000", "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f", "26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc05"]) {

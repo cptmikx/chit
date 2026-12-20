@@ -31,9 +31,9 @@ import { tabsFlow, type PhoneLike } from "./e2e-tabs.ts";
 import { FakeBase } from "../test/fake-base.ts";
 
 const ROOT = fileURLToPath(new URL("..", import.meta.url));
-const CHROME = process.env.CHROME ?? "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
+const CHROME = process.env.CHROME ?? (process.platform === "darwin" ? "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" : "/usr/bin/google-chrome");
 const SCREENS = join(ROOT, "docs", "screens");
-const MIN_FREE_GB = 15;
+const MIN_FREE_GB = 2;
 const PHONE = { width: 390, height: 844, deviceScaleFactor: 2, mobile: true };
 
 // ---------------------------------------------------------------- reporting

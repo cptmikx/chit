@@ -18,7 +18,7 @@ There is no compile step for the server: Node runs the TypeScript directly.
 ```sh
 npm run typecheck   # 0 errors
 npm test            # 0 failures, no network
-npm run e2e         # "all steps passed" (needs Google Chrome); run it for anything the dashboard or server touches
+npm run e2e         # "all steps passed" (needs Google Chrome; CHROME=/path if it is elsewhere); run it for anything the dashboard or server touches
 ```
 
 ## The rules

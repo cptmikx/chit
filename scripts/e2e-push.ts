@@ -27,8 +27,8 @@ import { b64u, decryptPush, newVapidPair } from "../src/server/webpush.ts";
 import { readable } from "./readable.ts";
 
 const ROOT = fileURLToPath(new URL("..", import.meta.url));
-const CHROME = process.env.CHROME ?? "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
-const MIN_FREE_GB = 15;
+const CHROME = process.env.CHROME ?? (process.platform === "darwin" ? "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" : "/usr/bin/google-chrome");
+const MIN_FREE_GB = 2;
 const PHONE = { width: 390, height: 844, deviceScaleFactor: 2, mobile: true };
 // Chrome on Android, the phone Web Push is mostly for (headless Chrome on a Mac with touch would read as an iPad)
 const ANDROID_UA = "Mozilla/5.0 (Linux; Android 15; Pixel 9) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Mobile Safari/537.36";
