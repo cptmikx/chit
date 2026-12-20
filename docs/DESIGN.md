@@ -1152,52 +1152,61 @@ passkey, a new Claude link to paste), with one plain line saying why. With the s
 plain invite and the server refuses a join that carries a key held elsewhere, as before.
 
 **Added by passkey** (same switch, with `TICK_SYNC`). When the person names someone they already share a group with on
-this server, that person needs no join link. Fold rule (additive): a `genesis.invites[i]` may carry `pkh` (32 bytes,
-not the admin's own, none twice) next to its `invite_key`; a `join` for that member may then leave out `invite_sig`
-when the joining passkey's pkh is that `pkh` (nobody else may join without the proof; the link's proof still works,
-for a lost passkey). So nobody is ever in a group without their own passkey's signature: until they sign, they are
-invited, not in. Who counts as shared: a joined, not removed member of a non-tab group here in which the creator is a
-joined, not removed member too; one passkey under that name across those groups (two people of one name get a link,
-never a guess). The page decides from the records on the phone (`sharedOnPhone`, the passkey that signs), the tool
-from the server's records (`sharedPeople`), and the server checks every named pkh again before the commit and inside
-the transaction (`sharedNow`): someone the creator shares no group with, someone only invited or removed there, a tab:
-403-like `not_authorised` "… can't be added without a link: you share no group with them here", nothing made (the page
-says so and the next tap gives everyone a link). Without `TICK_SYNC` the server refuses a genesis that names a passkey
-(the person could never see it) and the tool says nothing of it.
+this server, they may add that person without a join link, person by person, by choice. Fold rule (additive): a
+`genesis.invites[i]` may carry `pkh` (32 bytes, not the admin's own, none twice) next to its `invite_key`. An invite
+that names a passkey takes that passkey only: a `join` for that member must be signed by it (any other passkey is
+`not_authorised`, with the link's proof or without), and only that passkey may leave out `invite_sig`. A link for
+anyone else is a new `invite` for the seat (a re-issue names no passkey). So nobody is ever in a group without their
+own passkey's signature: until they sign, they are invited, not in.
+
+Who may be added so: a joined, not removed member of a non-tab group here in which the creator is a joined, not removed
+member too; one passkey under that name across those groups (two people of one name: a link, never a guess). The page
+decides from the records on the phone (`sharedOnPhone`, for the passkey that signs) and offers, under the people, one
+choice per such person, off until tapped: "Ben (Patagonia): add without a link?", "Only if this is that Ben: they join
+from their Chit start page. Left off, you send Ben a link like everyone else." The group they share is said, so a new
+friend who shares an old one's name is not added by mistake. The tool decides the same from the server's records
+(`sharedPeople`) and only says the page asks (`shared` in its data). The server checks every named pkh again before the
+commit and inside the transaction (`sharedNow`): someone the creator shares no group with, someone only invited or
+removed there, a tab: `not_authorised` "… can't be added without a link: you share no group with them here", nothing
+made (the page says so, never as a dead Claude link, and the next tap gives everyone a link). Without `TICK_SYNC` the
+server refuses a genesis that names a passkey (the person could never see it) and the tool offers nothing.
 
 The invited person sees it without a link: `group_invites(pkh, group_id, member)` (an index rebuilt from the events at
 boot; the record decides) behind `GET /api/g/:g/my-invites` (view key and a device token from `TICK_SYNC`; the token
-says which passkey this device proved, as for `/my-tabs`), listing each open invite that names that very passkey with
-the group's name, who started it, the member and the view key; not one they already joined as someone else. The
-phone asks through each record it holds a proof in, one after another until one answers, and keeps the cards it had
-when none does. Their start page shows "Ana added you to Rio Carnival",
-"As Ben. Until you join, you're invited, not in.", Join and Decline. Join opens `/join/<g>#<view key>.<member>&added`
-(no seed: the `&added` mark keeps a join link cut short a broken link); the page finds the passkey whose pkh the
-invite names among this phone's records (none: "Open this on your own phone", or ask for a join link) and joins with
-it, one Face ID, bringing that passkey's longest-running Claude link in by the rule above (ticked, said first).
-Decline: `POST …/my-invites/decline {group}` takes it off their start page on every device (`invite_declines`); the record
-is untouched and the creator is not told (they see "invited" until they cancel it). With notifications on, each of the
-person's devices gets one message ("Ana added you to Rio Carnival"), only a device the person's own passkey proved
-theirs (`push_subs.proved`; rows from before the proof rule are null and get none), built at send time only while that
-invite still waits for that same passkey and wasn't declined, opening the start page, never the group's address. `chit_start_group` says which people
-are added this way and which get a link (`added`, `links` in its data); the page's panel lists the added people with
-"Added: joins from their Chit start page" and "Send a link instead" (their start page shows the invite only on a phone
-that proved their passkey; the link works for them on any phone). The form says, before the tap, who is added and from
-which group ("Ben (Patagonia) is in a group with you here…"), and that changing the name a little gives that person a
-link instead, for a new friend who shares a name with an old one. A refusal for a named passkey is said as such, never
-taken for a dead Claude link.
+says which passkey this device proved, as for `/my-tabs`). It lists each open invite that names that very passkey, not
+one they joined as someone else, and only while the two still share a live group: the group's name, the starter as
+the invited person knows them (`by`: the starter's name in a group they share, `by_group`: that group's name, never the
+name the starter gave themselves in the new group), the member, and the head to sign on top of. Never the view key. Their
+start page shows "Ana (Patagonia) added you to Rio Carnival", "As Ben. Until you join, you're invited, not in.", Join and
+Decline. Join opens `/join/<g>#<member>&added` (no view key, no seed; the `&added` mark keeps a join link cut short a
+broken link): the page takes the invite again through a record this phone proved the person's, signs the join with that
+passkey (one Face ID; their longest-running Claude link in by the rule above, ticked and said first) and sends it to
+`POST …/my-invites/join {group, event}` with the same proof. The server takes it only for an open invite naming that
+pkh, a join for that very member whose passkey is that pkh (the fold checks again), and only then answers with the
+group's view key. The phone asks through each record it holds a proof in, one after another until one answers, and
+keeps the cards it had when none does. Decline: `POST …/my-invites/decline {group}` takes it off their start page on
+every device (`invite_declines`); the record is untouched and the creator is not told (they see "invited" until they
+cancel it). With notifications on, each of the person's devices gets one message ("Ana (Patagonia) added you to Rio
+Carnival"), only a device the person's own passkey proved theirs (`push_subs.proved`; rows from before the proof rule
+are null and get none), built at send time only while the invite still waits for that same passkey, wasn't declined
+and the two still share a live group; it opens the start page, never the group's address. The panel after creating
+lists the added people with "Added: joins from their Chit start page" and "Send a link instead": one Face ID re-issues
+their invite (it then names no passkey), and their row gets Share and Copy like anyone's.
 
-Rollback floor: a Chit from before this build can't read a group whose first entry named a passkey, nor a join without
-`invite_sig`; with the switch off, a stored one still reads and takes entries on this build, and no new one is made.
+Rollback floor: a Chit from before this build can't read a group whose first entry named a passkey (it refuses it at
+#1, loudly; a test folds such a record with the core of 862d5e7); with the switch off, a stored one still reads and
+takes entries on this build, and no new one is made.
 
 What this protects: a creator can name only passkeys of people they are in a group with (the server checks, by
-folding); a stale or replaced passkey (a new phone) is never offered the invite and can't join without the link; a
-member who left the shared group can't be named any more; another phone sees the invite only if it proved that very
-passkey. What it reveals: that the creator knows the person's passkey from a shared group (already visible to them),
-and to the invited person the new group's name and its starter. Decline is a server-side mark, not an entry: the
-creator isn't told, a known limitation. Any member who may start groups can send "X added you to …" to the people they
-share a group with, bounded by the start caps; an invite already made is not retired when the person later leaves the
-shared group (like a join link already sent: the creator can cancel it under Members).
+folding), and only by an explicit choice per person; a stale or replaced passkey (a new phone) is never offered the
+invite and can't take the seat, with or without a link; a member who left the shared group can't be named any more,
+and an invite made before stops showing (start page, message) once the two share no live group; another phone sees the
+invite only if it proved that very passkey. What it reveals before the join: to the invited person, the new group's
+name, the starter as they know them, the name they were invited under, and the head (how many entries, and the last
+one's hash); the group's view key (its entries, for good: view keys never change) only once their own signed join is
+in the record. That the creator knows the person's passkey from a shared group was already visible to them. Decline is
+a server-side mark, not an entry: the creator isn't told, a known limitation. Any member who may start groups can send
+"X added you to …" to the people they share a group with, bounded by the start caps.
 
 ### Later: groups on different Chit servers (not built)
 

@@ -590,8 +590,9 @@ one are refused. Details, caps and the link rules: `docs/DESIGN.md`, "Tabs".
 **Groups people start** (`MEMBER_GROUPS`, off unless set to `on`): "Make a group for Rio Carnival with Ben, Cy, Dana
 and Eli" gives a link (`chit_start_group`); one Face ID, with the passkey the person already uses in a group here, makes
 the group, invites the four and brings in the Claude link that asked, so the assistant can log in it at once, before
-anyone joins. Someone the person already shares a group with (and `TICK_SYNC` on) needs no link: the first entry
-names their passkey, the invite waits on their start page, and only that passkey's own signature joins them. With it
+anyone joins. Someone the person already shares a group with (and `TICK_SYNC` on) can be added with no link, if the
+person ticks that for them: the first entry names their passkey, the invite waits on their start page, only that
+passkey's own signature joins them, and the group's view key reaches them only with that join. With it
 off, a stored one still reads and takes entries; only starting one is refused. Details: `docs/DESIGN.md`, "Groups
 people start".
 
