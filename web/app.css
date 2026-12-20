@@ -2111,3 +2111,33 @@ h1.invite-name { margin: 4px 0 0; color: #ffffff; font-size: clamp(34px, 10.5vw,
 .ent-body .chain-found.looking, .ent-body .chain-found.not_found { color: var(--ink-2); }
 .chain-tx { color: var(--accent); font-weight: 650; white-space: nowrap; }
 .ent-body .chain-quiet { margin: 2px 0 0; font-size: 12px; line-height: 1.4; color: var(--ink-3); }
+
+/* ---------------------------------------------------------------- a group with people, started by a person (web/group-start.ts) */
+
+.gs-start .fs.gs-who { margin: 4px 0 12px; }
+.gs-people { display: grid; gap: 8px; margin: 0; padding: 0; list-style: none; }
+.gs-row { display: flex; gap: 8px; align-items: center; }
+.gs-row .input { flex: 1; min-width: 0; }
+.gs-row .gs-out { flex: none; width: 48px; min-height: 48px; padding: 0; font-size: 22px; line-height: 1; color: var(--ink-2); }
+.gs-add { display: inline-flex; align-items: center; gap: 6px; min-height: 44px; margin-top: 4px; font-weight: 650; color: var(--accent); }
+.gs-count { font-weight: 500; color: var(--ink-3); }
+.gs-start .tab-claude-opt { margin: 4px 0 14px; }
+/* right after: each person's join link */
+.gs-links .lede { margin-bottom: 12px; }
+.gs-all-box { margin: 0 0 14px; }
+.gs-all-box .gs-all { width: 100%; }
+.gs-all-box .hint { margin: 8px 0 0; }
+.gs-all-done { margin: 6px 0 0; font-weight: 650; color: var(--pos); }
+.gs-all-done:empty { display: none; }
+.gs-links-list { display: grid; gap: 8px; margin: 0; padding: 0; list-style: none; }
+/* name and state beside the face, the two buttons under them, each half the width (no wrapping at 390 px) */
+.gs-person { display: grid; grid-template-columns: 40px minmax(0, 1fr); align-items: center; column-gap: 12px; padding: 12px; }
+.gs-person .av.invited { background: transparent; color: var(--ink-3); box-shadow: inset 0 0 0 1.5px var(--rule-strong); }
+.gs-person.sent .av.invited { box-shadow: inset 0 0 0 1.5px var(--pos); color: var(--pos); }
+.gs-main { min-width: 0; }
+.gs-name { margin: 0; font-weight: 700; overflow-wrap: anywhere; }
+.gs-state { margin: 2px 0 0; font-size: 13px; color: var(--ink-3); }
+.gs-person.sent .gs-state { color: var(--pos); }
+.gs-acts { grid-column: 2; display: flex; gap: 8px; margin-top: 8px; }
+.gs-acts .btn.small { flex: 1; min-height: 44px; padding: 6px 10px; }
+.gs-lost { margin: 12px 0 0; }

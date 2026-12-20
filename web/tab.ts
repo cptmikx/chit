@@ -62,7 +62,7 @@ export async function myPasskeys(): Promise<MyPasskey[]> {
     const events = await eventsOf(g.group, g.viewKey);
     const gen = events?.[0];
     if (!events || !gen || gen.type !== "genesis") continue;
-    const body = gen.body as { admin_name: string; passkey: PasskeyRef; name: string; tab?: { name: string } };
+    const body = gen.body as { admin_name: string; passkey: PasskeyRef; name: string; tab?: { name: string }; invites?: Array<{ name: string }> };
     let passkey: PasskeyRef | undefined;
     let name: string | undefined;
     if (me.member === "m1") {
@@ -72,7 +72,8 @@ export async function myPasskeys(): Promise<MyPasskey[]> {
       const join = events.find((e) => e.type === "join" && (e.body as { member?: string }).member === me.member);
       passkey = (join?.body as { passkey?: PasskeyRef } | undefined)?.passkey;
       const invites = events.filter((e) => e.type === "invite" && (e.body as { member?: string }).member === me.member);
-      name = (invites[invites.length - 1]?.body as { name?: string } | undefined)?.name ?? (me.member === "m2" ? body.tab?.name : undefined);
+      // invited by its own event, else in the first entry: a tab's m2, or a group's m2, m3, ... in order (MEMBER_GROUPS)
+      name = (invites[invites.length - 1]?.body as { name?: string } | undefined)?.name ?? (me.member === "m2" ? body.tab?.name : undefined) ?? body.invites?.[Number(me.member.slice(1)) - 2]?.name;
     }
     if (!passkey || passkey.cred !== me.cred || !name) continue;
     out.push({ passkey, name, group: g.group, groupName: body.name, tab: !!body.tab, closed: events.some((e) => e.type === "close") });

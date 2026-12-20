@@ -9,7 +9,8 @@
 // server looks crypto payments up on (CHAIN_LOOKUP, step u). Screenshots go to docs/screens/ with --screens, else to the temp folder. Then a second server, in this process, with market rates on
 // and a faked rate source (no network): the add form, Mark paid and a stalled source (steps r0-r5). Then tabs, two
 // people and no group, on a third server with TAB_WRITES and MEMBER_TABS on (scripts/e2e-tabs.ts, steps t0-t10;
-// E2E_ONLY=tabs runs only those).
+// E2E_ONLY=tabs runs only those). Then a group with people, started from the assistant, on a fourth server with
+// MEMBER_GROUPS on (scripts/e2e-groups.ts, steps g0-g8; E2E_ONLY=groups runs only those).
 // Everything temporary (DB, Chrome profile) lives in one temp folder that is deleted at the end, pass or fail.
 import { execFileSync, spawn, type ChildProcess } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
@@ -27,7 +28,8 @@ import { ed25519PublicKey } from "../src/core/crypto.ts";
 import { dayText } from "../src/core/show.ts";
 import { startServer as startInProcess, type Running } from "../src/server/main.ts";
 import { readable } from "./readable.ts";
-import { tabsFlow, type PhoneLike } from "./e2e-tabs.ts";
+import { tabsFlow, type PhoneLike, type TabKit } from "./e2e-tabs.ts";
+import { groupsFlow } from "./e2e-groups.ts";
 import { FakeBase } from "../test/fake-base.ts";
 
 const ROOT = fileURLToPath(new URL("..", import.meta.url));
@@ -3506,35 +3508,45 @@ async function main(): Promise<void> {
       return c;
     });
     ctx = { origin: env.origin, env, cdp: chrome.cdp, phones: [], clients: [], server };
-    if (process.env.E2E_ONLY !== "tabs") {
+    const only = process.env.E2E_ONLY ?? "";
+    if (!only) {
       await flow(ctx);
       await ratesFlow(ctx, tmp);
     }
     const c = ctx;
     // the earlier phones are done: closed first, as before step r0 (a new page's animation frames stop otherwise)
-    for (const p of c.phones) await c.cdp.send("Target.disposeBrowserContext", { browserContextId: p.contextId }).catch(() => {});
-    await tabsFlow(
-      {
-        step,
-        check,
-        must,
-        line,
-        openPhone: (name) => openPhone(c, name),
-        connect: (link) => connect(c, link),
-        tool,
-        ok,
-        startServer,
-        stopProcess: (child) => stopProcess(child),
-        freePort,
-        randomText,
-        sleep,
-        dashboardReady: (p: PhoneLike) => dashboardReady(p as Phone),
-        dashInvite: (p: PhoneLike, name: string) => dashInvite(p as Phone, name),
-        errorOr,
-        hasButton,
-      },
-      tmp,
-    );
+    const closed = new Set<Phone>();
+    const closePhones = async () => {
+      for (const p of c.phones.filter((x) => !closed.has(x))) {
+        closed.add(p); // still listed, so its console errors are shown at the end
+        await c.cdp.send("Target.disposeBrowserContext", { browserContextId: p.contextId }).catch(() => {});
+      }
+    };
+    await closePhones();
+    const kit: TabKit = {
+      step,
+      check,
+      must,
+      line,
+      openPhone: (name) => openPhone(c, name),
+      connect: (link) => connect(c, link),
+      tool,
+      ok,
+      startServer,
+      stopProcess: (child) => stopProcess(child),
+      freePort,
+      randomText,
+      sleep,
+      dashboardReady: (p: PhoneLike) => dashboardReady(p as Phone),
+      dashInvite: (p: PhoneLike, name: string) => dashInvite(p as Phone, name),
+      errorOr,
+      hasButton,
+    };
+    if (!only || only === "tabs") await tabsFlow(kit, tmp);
+    if (!only || only === "groups") {
+      await closePhones();
+      await groupsFlow(kit, tmp, SCREENS);
+    }
   } catch (err) {
     if (!(err instanceof StepFailed)) {
       failures++;

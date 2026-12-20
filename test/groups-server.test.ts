@@ -572,7 +572,7 @@ test("chit_start_group: only with the switch; a link for this person, naming the
   assert.equal(
     res.text,
     `New group Rio Carnival with Ben, Cy, Dana and Eli. Nothing is made until the person opens this link. One Face ID: ${url}\n` +
-      'Ask them to open it and say done; then log with group "Rio Carnival" (it works at once, nothing to reconnect). Ben, Cy, Dana and Eli are invited, not joined yet: entries can name them already.',
+      'Ask them to open it and say done; then log with group "Rio Carnival" (nothing to reconnect). Once it is made, Ben, Cy, Dana and Eli are invited, not joined yet: entries can name them before they join. If "Rio Carnival" is not found then, call chit_group: they may have renamed it on the page, or left Claude out.',
   );
   assert.equal(JSON.stringify(res).includes(b64(trip.seeds.m1!)), false, "never the link's secret");
   // the page reads back exactly what the tool put in
@@ -596,10 +596,10 @@ test("chit_start_group: only with the switch; a link for this person, naming the
   await no({ name: "Rio Carnival", with: ["Ana", "Ben"] }, /"Ana" is the person's own name/);
   await no({ name: "Rio Carnival", with: ["m3"] }, /member number/);
   await no({ name: "m2", with: ["Ben"] }, /can't look like a member number/);
-  // a group of this link with that name: there, not a second one
-  const same = await call(client, "chit_start_group", { name: "patagonia", with: ["Cy"] });
-  assert.equal(same.data.status, "exists");
-  assert.match(same.text, /log there with group "Patagonia"/);
+  // a group of this link with that name: never guessed to be the one meant, never a second one group can't tell apart
+  const same = await raw(client, "chit_start_group", { name: "patagonia", with: ["Cy"] });
+  assert.equal(same.isError, true);
+  assert.match(same.text, /^Not started: this link is in a group called Patagonia already, and group "patagonia" would name that\. Ask the person once/);
 
   // chit_invite keeps the passkey truth and points to the new tool; a name it doesn't know says to finish the page
   const inv = await call(client, "chit_invite", { name: "Cy" });

@@ -13,7 +13,7 @@ export const START_GROUP_MAX = 20;
 
 /** The instructions' bullet for starting a group (MEMBER_GROUPS on). */
 export const START_GROUP_BULLET =
-  '\n- To start a new group with people, only when the person asks ("make a group for the ski trip with Ben and Cy"): call chit_start_group with its name and with = the other people, the ones they name or the chat makes plain (never the person themselves). If it is not clear who is in, ask once, offering the likeliest names as choices. It gives a link for the person to open. Say, in one line: "New group Rio Carnival with Ben, Cy, Dana and Eli. One Face ID: <link>. Say done and I\'ll log the flights." When they say done, log what they asked with group set to the new name: people invited can be named in entries before they join. Never start a group on your own.';
+  '\n- To start a new group with people, only when the person asks ("make a group for the ski trip with Ben and Cy"): call chit_start_group with its name and with = the other people, the ones they name or the chat makes plain (never the person themselves). If it is not clear who is in, ask once, offering the likeliest names as choices. It gives a link for the person to open. Say, in one line: "New group Rio Carnival with Ben, Cy, Dana and Eli. One Face ID: <link>. Say done and I\'ll log the flights." (their group, their people, their thing; with nothing to log, end at the link). When they say done, log what they asked with group set to the new name: people invited can be named in entries before they join. If that name is not found, call chit_group: they may have renamed it on the page, or left Claude out. Never start a group on your own.';
 
 /** "Ben", "Ben and Cy", "Ben, Cy and Dana" */
 function andList(xs: string[]): string {
@@ -35,7 +35,7 @@ export function registerStartGroup(server: McpServer, link: LinkContext): void {
       title: "Start a group with people (writes nothing: gives a link)",
       description:
         "Only when the person asks to start a new group with people. Writes nothing: returns a link for the person to open. There one Face ID, with the passkey they already use here, creates the group with them as its admin, invites everyone in `with` (the page then gives each person's own join link to send) and puts this connector link in it, so nothing needs reconnecting. " +
-        'Then tell them in one line: "New group Rio Carnival with Ben, Cy, Dana and Eli. One Face ID: <link>. Say done and I\'ll log the flights." When they say done, log with group set to the group\'s name; invited people can be named in entries before they join.',
+        'Then tell them in one line, e.g. "New group Rio Carnival with Ben, Cy, Dana and Eli. One Face ID: <link>. Say done and I\'ll log the flights." When they say done, log with group set to the group\'s name; invited people can be named in entries before they join. If the name is not found, call chit_group (they may have renamed it, or left Claude out on the page).',
       inputSchema: {
         name: z.string().max(160).describe('The group\'s name, as the person says it, e.g. "Rio Carnival".'),
         with: z
@@ -78,14 +78,16 @@ export function registerStartGroup(server: McpServer, link: LinkContext): void {
           return refuse("with", `"${own}" is the person's own name: leave them out of with (they are in it as its admin). For a friend with the same name, tell them apart, e.g. "${own} B".`);
         }
       }
-      // a group of this link with that name already: there, not a second one by accident
-      const same = groups.find((g) => nameKey(g.name) === nameKey(name));
+      // a ledger of this link that answers to that name already (as group takes it: a group's name, a tab's name or
+      // its other person): never guessed to be the one meant, and never a second one that group can't tell apart
+      const same = link.groups.find((g) => nameKey(g.name) === nameKey(name) || (g.tab !== undefined && nameKey(g.tab.other) === nameKey(name)));
       if (same) {
-        return answer(`This link is in a group called ${same.name} already: log there with group "${same.name}". To start another one, give it another name.`, {
-          status: "exists",
-          group_id: same.group,
-          name: same.name,
-        });
+        const what = same.tab ? `a tab with ${same.tab.other}` : `a group called ${same.name}`;
+        return answer(
+          `Not started: this link is in ${what} already, and group "${name}" would name that. Ask the person once: is it that one (then log there), or a new group (then give it another name, e.g. "${name} 2")?`,
+          { status: "exists", group_id: same.group, name: same.name },
+          true,
+        );
       }
       // which connector link asked (its public key, as every member's record shows it; not a secret): the page brings
       // exactly this one into the group, with the same passkey check, and only if it is that person's own
@@ -93,7 +95,7 @@ export function registerStartGroup(server: McpServer, link: LinkContext): void {
       const who = andList(names);
       return answer(
         `New group ${name} with ${who}. Nothing is made until the person opens this link. One Face ID: ${url}\n` +
-          `Ask them to open it and say done; then log with group "${name}" (it works at once, nothing to reconnect). ${who} ${names.length > 1 ? "are" : "is"} invited, not joined yet: entries can name them already.`,
+          `Ask them to open it and say done; then log with group "${name}" (nothing to reconnect). Once it is made, ${who} ${names.length > 1 ? "are" : "is"} invited, not joined yet: entries can name them before they join. If "${name}" is not found then, call chit_group: they may have renamed it on the page, or left Claude out.`,
         { status: "link", url, name, with: names },
       );
     },

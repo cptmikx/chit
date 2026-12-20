@@ -105,12 +105,12 @@ export async function getContinued(group: string, viewKey: string): Promise<{ by
 }
 
 /** What this server allows (rollout switches, the automatic rate). Unreachable or older server: all off. */
-export async function getConfig(): Promise<{ said_by: boolean; link_reuse: boolean; main_currency: boolean; archive: boolean; request: boolean; pay_to: boolean; chain_lookup: boolean; tick_sync: boolean; auto_rate: boolean; market: boolean; tabs: boolean; member_tabs: boolean; reached: boolean }> {
-  const off = { said_by: false, link_reuse: false, main_currency: false, archive: false, request: false, pay_to: false, chain_lookup: false, tick_sync: false, auto_rate: false, market: false, tabs: false, member_tabs: false, reached: false };
+export async function getConfig(): Promise<{ said_by: boolean; link_reuse: boolean; main_currency: boolean; archive: boolean; request: boolean; pay_to: boolean; chain_lookup: boolean; tick_sync: boolean; auto_rate: boolean; market: boolean; tabs: boolean; member_tabs: boolean; member_groups: boolean; reached: boolean }> {
+  const off = { said_by: false, link_reuse: false, main_currency: false, archive: false, request: false, pay_to: false, chain_lookup: false, tick_sync: false, auto_rate: false, market: false, tabs: false, member_tabs: false, member_groups: false, reached: false };
   try {
     const res = await fetch("/api/config", { headers: { accept: "application/json" }, cache: "no-store" });
     if (!res.ok) return off;
-    const b = (await res.json()) as { said_by?: unknown; link_reuse?: unknown; main_currency?: unknown; archive?: unknown; request?: unknown; pay_to?: unknown; chain_lookup?: unknown; tick_sync?: unknown; auto_rate?: unknown; market?: unknown; tabs?: unknown; member_tabs?: unknown };
+    const b = (await res.json()) as { said_by?: unknown; link_reuse?: unknown; main_currency?: unknown; archive?: unknown; request?: unknown; pay_to?: unknown; chain_lookup?: unknown; tick_sync?: unknown; auto_rate?: unknown; market?: unknown; tabs?: unknown; member_tabs?: unknown; member_groups?: unknown };
     // an older server says nothing about `market`: it may still have the latest table, so the page asks (true)
     return {
       said_by: b.said_by === true,
@@ -125,6 +125,7 @@ export async function getConfig(): Promise<{ said_by: boolean; link_reuse: boole
       market: b.market !== false,
       tabs: b.tabs === true,
       member_tabs: b.member_tabs === true,
+      member_groups: b.member_groups === true,
       reached: true,
     };
   } catch {
@@ -290,6 +291,13 @@ export async function createTab(event: SignedEvent, viewKey: string, once: boole
   if (res.status === 401) throw new ApiError(401, "This server doesn't let people start these yet.", "off");
   if (res.status === 400) throw new ApiError(400, `The server refused this: ${msg || "bad request"}.`, code);
   throw new ApiError(res.status, `The server had a problem (${res.status})${msg ? `: ${msg}` : ""}. Try again in a moment.`, code);
+}
+
+/** A group a person starts with their own passkey (MEMBER_GROUPS): no key, no code, the same answers as createTab (403
+ * not_eligible, 429 a cap, 409 duplicate when an earlier try whose answer was lost made it). The passkey check links
+ * this device too (TICK_SYNC). */
+export function createOwnGroup(event: SignedEvent, viewKey: string): Promise<LinkedDevice | null> {
+  return createTab(event, viewKey, false, true);
 }
 
 /** The passkey that signed the group's first entry links this device too (TICK_SYNC): its token, as with postEvent. */

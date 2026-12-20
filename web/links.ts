@@ -9,6 +9,9 @@ export type Route =
   /** /tab#with=Dana: start a tab (two people, no group) with one friend; `with` may be "". `link`: the connector link
    * that asked (chit_start_tab), by its public key */
   | { kind: "tab"; with: string; from?: string; link?: string }
+  /** /new#name=Rio%20Carnival&with=Ben&with=Cy&link=…: start a group with these people (chit_start_group,
+   * MEMBER_GROUPS); `link`: the connector link that asked, by its public key */
+  | { kind: "startGroup"; name: string; with: string[]; link?: string }
   | { kind: "broken"; message: string }
   | { kind: "notfound" };
 
@@ -29,7 +32,12 @@ export function parseRoute(pathname: string, hash: string): Route {
   const frag = decode(hash.startsWith("#") ? hash.slice(1) : hash).trim();
   const path = pathname.replace(/\/+$/, "") || "/";
   if (path === "/" || path === "/index.html") return { kind: "home" };
-  if (path === "/new") return { kind: "new", createKey: frag };
+  if (path === "/new") {
+    // a group with people (chit_start_group): its name and the names, each on its own; never a create key or code
+    const raw = hash.startsWith("#") ? hash.slice(1) : hash;
+    if (/^name=/.test(raw)) return startGroupRoute(raw);
+    return { kind: "new", createKey: frag };
+  }
   if (path === "/tab") {
     const raw = hash.startsWith("#") ? hash.slice(1) : hash;
     const w = /(?:^|&)with=([^&]*)/.exec(raw);
@@ -60,6 +68,31 @@ export function parseRoute(pathname: string, hash: string): Route {
     return { kind: "join", group, viewKey, member, inviteSeed };
   }
   return { kind: "notfound" };
+}
+
+/** Most people one start-group link names (the fold takes 50 in a genesis: MAX_GENESIS_INVITES). */
+export const START_GROUP_PEOPLE = 50;
+
+/** One name from the start-group link: spaces made one, trimmed, at most 80 characters. */
+function personText(s: string): string {
+  return decode(s).replace(/\s+/g, " ").trim().slice(0, 80);
+}
+
+function startGroupRoute(raw: string): Route {
+  const parts = raw.split("&");
+  const name = personText(parts.find((p) => p.startsWith("name="))?.slice(5) ?? "");
+  const seen = new Set<string>();
+  const people: string[] = [];
+  for (const p of parts) {
+    if (!p.startsWith("with=")) continue;
+    const n = personText(p.slice(5));
+    if (n && !seen.has(n.toLowerCase()) && people.length < START_GROUP_PEOPLE) {
+      seen.add(n.toLowerCase());
+      people.push(n);
+    }
+  }
+  const l = /(?:^|&)link=([A-Za-z0-9_-]{43})(?:&|$)/.exec(raw);
+  return { kind: "startGroup", name, with: people, ...(l ? { link: l[1]! } : {}) };
 }
 
 export function dashboardUrl(origin: string, group: string, viewKey: string): string {
