@@ -19,8 +19,8 @@ dashboard ◀── all events ── re-verifies every signature and the chain 
    of the full chain (and can download it).
 2. **No balance changes without an appended record.** Balances are never stored: they are computed from the events,
    on the server and again in each browser.
-3. **Everyone can update everything.** Any member may fix or void any entry, through their Claude. A change is a new
-   signed event on top; the old one stays visible.
+3. **Everyone can update everything.** Any member may fix or void any entry, through their Claude or on the page (Fix
+   and Delete on an opened History card). A change is a new signed event on top; the old one stays visible.
 4. **A normal conversation behaves normally.** The assistant writes what the person asked for, one entry per thing
    said. It never reorganises, merges, re-splits, voids, replaces, imports or restates assumptions on its own
    initiative: only on an explicit request. A clear, simple ask saves in one call (`confirmed: true`); a preview
@@ -409,7 +409,9 @@ rate into the main currency would win over it in the view (step 1 before step 3)
   rate and is unchanged.)
 - The dashboard's add form and Mark paid apply the same rule with that day's table from `GET /api/rates?day=` (asked
   fresh, never a kept copy of today) and show a quiet line before signing: "≈ 32.11 USD at today's market rate". The
-  server adds nothing to a passkey-signed event.
+  server adds nothing to a passkey-signed event. A fix on the page follows the server's correction rules
+  (`web/fix.ts` `ratesAfter`): what the bank charged, cash and a rate a person gave are kept; an automatic rate is kept
+  while the day stays, looked up afresh for a new day, and dropped with the old currency.
 - `chit_import` never adds one (imported history keeps its record as it came; views take it at its day's rate).
   `chit_cash` is unchanged. Entries saved before (no rate) are not changed; `chit_amend` with `pin_rate: true` per
   change pins one, only on the person's explicit word (refused where it has a rate, is imported, is in the main
@@ -770,6 +772,36 @@ Phone-first, one page app, no framework. Views by path:
   question (a `proof` an earlier build stored there is stripped on load).
 - `/join/<group>#<view key>.<member>.<invite seed>`: "Join as <name>" -> passkey create -> sign join (with a session
   grant) -> connector link + steps to add it in claude.ai -> dashboard.
+
+**Fix and Delete on the page** (`web/entry-edit.ts`, `web/fix.ts`; added Dec 2026). An opened History card of a live
+expense or payment ends with **Fix** and **Delete** for someone who can sign on this phone, while the record checks out
+and the tab isn't closed (an archived group: as any write, the new entry reopens it). Any member, any entry, as the fold
+allows; on someone else's: "Ben added this. Everyone sees that you changed it." (a tab: "Dana added this, and sees that
+you changed it.").
+
+- Delete: a panel in the card, "Delete “Dinner”, 45.00 EUR?", an optional reason (`void.reason`, "no reason given" when
+  empty, as the reason is required), one passkey signature. The row stays, struck through.
+- Fix: the add form, titled "Fix #12", with the entry's values (what, amount, currency, day, last day, who paid, the
+  split as it was: evenly when it was within a cent, else exact amounts; category, place, note). One correction with
+  `replaces`; what the form doesn't show is kept byte for byte (time, tz, imported, via, items, lots, charged, several
+  payers) and named: "Kept as it is: the time, 20:30 · imported from Splitwise". An unchanged split keeps the old
+  shares exactly. Money the form can't hold stays as text with one line why and "tell your assistant": a receipt's
+  items, more than one payer, cash lots, what the bank charged (the name, day, kind, place and note still change). A
+  rate someone gave keeps the currency. Rates follow the server's correction rules (Views in one currency); `said_by`
+  is kept only on a fix by the entry's own signer, else one line says it goes (as `voiceOf`). A payment: amount, day,
+  note; who paid whom and `via` stay.
+- Nothing changed: "Nothing changed yet, so there is nothing to sign." The page asks the server for what is new before
+  the passkey, and signs on the latest record: an entry fixed or deleted meanwhile is said ("Ben deleted #12 meanwhile.
+  Nothing was signed.") and nothing is signed.
+
+**Mark paid** (Settle up, any view): the confirm has the amount (the row's whole, prefilled) and the day (today; another
+day may be picked, a day to come is pointed out: "That day hasn't come yet."), and says what that leaves ("20.00 EUR left
+after this.", or "That's 5.00 EUR more than owed: Ana then owes you 5.00 EUR."; with more people, that Settle up then
+pairs anew). In the view in one currency it signs a payment in that currency (with the rates of any new entry: none in
+the main currency, else that day's market rate into it), so that view moves by exactly what was paid, and says "It's
+saved as a payment of 40.00 EUR, beside what is open in ARS and USD under Each currency." An open request between the
+two sides: "This closes your request of 19 Dec, whatever the amount." (`web/pay-part.ts`). Pay's sheet leads to the
+same confirm.
 
 The browser stores (localStorage, per group): the view key, my member id and credential id, the last seen head
 `{seq, hash}`, the highest record it showed in History (`chit:seen:<group>`, for the History tab's count) and the
@@ -1185,7 +1217,7 @@ person's passkey, never invent one, record the payment with a neutral note ("Pai
   Remove, Add a way (Revolut, IBAN, USDC on Ethereum, USDC on Base, USDC on Solana), each checked by
   the fold's own rules before any passkey prompt, and one **Save with my passkey** for the whole list. "Everyone in the
   group sees these. Only your passkey can change them."
-- Settle up: on a row I pay (or my party does), to someone with ways, **Pay** beside Mark paid (Each currency only, as
+- Settle up: on a row I pay (or my party does), to someone with ways, **Pay** beside Mark paid (in every view, as
   Mark paid). It opens a sheet inside the row: the payee's ways as chips; the picked one in full with Copy (IBAN: Copy
   IBAN, Copy name; Revolut: Copy and Open Revolut; crypto: the full address, "send on Base only", and the amount: USDC
   at today's market rate into USD, or "no rate here right now" with the amount owed);
@@ -1257,7 +1289,8 @@ request, the same two sides, something still owed; else it says why and signs no
 "Ana asks you to pay 30.00 EUR", "What Settle up shows now · asked 19 Dec", "Ana's ways, signed by their passkey: IBAN
 or USDC on Base." (the request itself may come from an assistant's session key, so the card claims no signature for
 it), and **Pay**. When Settle up (Each currency, parties together) has that very figure as one row, Pay opens that
-row's pay sheet (Mark paid when Ana lists no ways); when the figure mixes currencies there is no such row, so the card
+row's pay sheet (Mark paid when Ana lists no ways); so does a figure in the main currency made of several, when the view
+in that currency has it as one row; when there is no such row, the card
 opens Ana's ways on itself (chips, the picked one in full with Copy, as the sheet; for crypto the whole figure at
 today's rate, or no single amount when a part has no rate here) and says to tell the assistant what was sent or to mark
 the rows on Settle up; the panel closes once it no longer applies. The figure is redrawn when market tables arrive. A tapped notification lands

@@ -31,8 +31,9 @@ Four rules shape everything else:
   as JSON.
 - **No balance without an appended record.** A balance is a pure function of the events (`balances(state)` in
   `src/core/ledger.ts`). To change who owes what, you append an event. There is no other door.
-- **Everyone can update everything, in the open.** Any member can void or correct any entry. A fix is a new signed
-  event on top; the old one stays visible as "voided" or "replaced by #N".
+- **Everyone can update everything, in the open.** Any member can void or correct any entry, through their assistant
+  or with Fix and Delete on the entry's card. A fix is a new signed event on top; the old one stays visible as
+  "voided" or "replaced by #N".
 - **The server is a dumb shelf.** It stores events in order and refuses ones that do not apply, using the same
   `applyEvent` the phones run. It stores no member's signing key; a connector link is one, and passes through it on each
   call (section 6). `foldLog` in `src/core/chain.ts` folds the same events from any other ordered log.
@@ -402,7 +403,7 @@ exact to 12 significant digits (both table values divided as decimals, no float 
 "…, automatic" label: a rate someone sends with a source that reads like it is refused ("that source text is reserved
 for the server's automatic rate"). A day's table is believed only within bounds (USD = 1, 100+ currencies, values
 within [1e-9, 1e9]) and when no fiat currency moved more than 3x against a kept day a week around it; otherwise that
-day has no market rate. The dashboard's add form and "Mark paid" do the
+day has no market rate. The dashboard's add form, "Mark paid" and a fix on the page do the
 same before the passkey signs, showing "≈ 32.11 USD at today's market rate" first. Entries saved earlier with no rate
 are not changed; a person who wants them pinned says so, and `chit_amend` with `pin_rate: true` per entry records each
 one's own day's rate as a normal correction (the preview lists each rate and day; one yes; imported history is

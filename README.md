@@ -36,8 +36,9 @@ Four rules shape everything:
    itself (where the browser allows it).
 2. **No balance without a record.** Balances are computed from the entries, on the server and again on each phone.
    To change who owes what, you append an entry. There is no other door.
-3. **Everyone can fix everything, in the open.** Any member can correct or void any entry, by telling their assistant
-   (the page itself can't yet). The fix is a new signed entry; the old one stays visible, struck through.
+3. **Everyone can fix everything, in the open.** Any member can correct or delete any entry, by telling their
+   assistant or with Fix and Delete on the entry's card. The fix is a new signed entry; the old one stays visible,
+   struck through.
 4. **The server is a dumb shelf.** It keeps entries in order and stores no member's signing key. Your connector link is
    one, and passes through the server each time your assistant uses it (see [Status](#status)).
 
