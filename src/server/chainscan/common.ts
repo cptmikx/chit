@@ -1,6 +1,7 @@
 // What the three readers share: the result types, the error, one HTTP client (timeout, one retry, a request budget),
 // exact amounts, and how a found transfer is matched against the amount asked.
 
+import { cappedText } from "../capped.ts";
 import type { Network, NetworkName, TokenInfo } from "./networks.ts";
 
 export type TxState = "pending" | "seen" | "final" | "failed" | "not_found" | "wrong_transfer";
@@ -185,6 +186,9 @@ function retryAfterMs(res: Response, fallback: number): number {
   return Number.isFinite(s) && s * 1000 <= MAX_RETRY_AFTER_MS ? Math.max(fallback, s * 1000) : fallback;
 }
 
+/** One answer of a node: the lookups ask for a few transfers at a time. */
+const ANSWER_MAX_BYTES = 4 * 1024 * 1024;
+
 /**
  * One HTTP exchange, JSON in and out. Each attempt counts against the budget. A 429 (or a JSON-RPC "rate limit"
  * error) or a 5xx is retried once after a pause; a second one, a timeout, or no connection at all throws a
@@ -207,8 +211,10 @@ export async function request(ctx: Ctx, url: string, body?: unknown): Promise<{ 
         headers: body === undefined ? { accept: "application/json" } : { accept: "application/json", "content-type": "application/json" },
         body: body === undefined ? undefined : JSON.stringify(body),
         signal,
+        // the node this server was set to use, and no other
+        redirect: "error",
       });
-      text = await res.text();
+      text = await cappedText(res, ANSWER_MAX_BYTES);
     } catch {
       if (ctx.signal?.aborted) throw new ChainScanError("aborted", `${label}: the lookup was cancelled`, ctx.net.name);
       if (timeout.aborted) {

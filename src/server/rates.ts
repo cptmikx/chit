@@ -11,6 +11,7 @@
 // Never a request for a day after today (UTC), never one before FIRST_DAY; a day with no file (404) is "no market rate
 // for that day". A day that has begun only east of UTC (an entry dated today in Auckland while it is still yesterday in
 // UTC) gets today's table: the newest there is.
+import { cappedText } from "./capped.ts";
 
 export interface RateTable {
   /** every rate is units of that currency for 1 USD */
@@ -33,6 +34,9 @@ export const DAY_SOURCE = "market rate (fawazahmed0 currency-api)";
 /** The dated source starts in March 2024 (its first published version); an earlier day is never asked for. If it
  * turns out to start later, the 404 for such a day simply means "no market rate for that day". */
 export const FIRST_DAY = "2024-03-01";
+/** A table is a few KB; a larger answer is not one. */
+const RATES_MAX_BYTES = 1024 * 1024;
+
 /** At most this many days' tables are fetched for one view; the rest come in on the next call. */
 export const DAYS_PER_CALL = 20;
 /** A write waits at most this long for the automatic rate's table (both hosts and the latest table together); past it
@@ -167,9 +171,9 @@ export function marketRates(fetchImpl: typeof fetch = fetch, now: () => number =
     tried = t;
     running = (async () => {
       try {
-        const res = await fetchImpl(RATES_URL, { signal: AbortSignal.timeout(8000), headers: { accept: "application/json" } });
+        const res = await fetchImpl(RATES_URL, { signal: AbortSignal.timeout(8000), redirect: "error", headers: { accept: "application/json" } });
         if (!res.ok) return stale();
-        const table = parseRates(await res.json());
+        const table = parseRates(JSON.parse(await cappedText(res, RATES_MAX_BYTES)));
         if (table) {
           kept = table;
           at = now();
@@ -253,10 +257,10 @@ export function market(opts: {
 
   async function get(url: string, day: string): Promise<Got> {
     try {
-      const res = await fetchImpl(url, { signal: AbortSignal.timeout(TIMEOUT_MS), headers: { accept: "application/json" } });
+      const res = await fetchImpl(url, { signal: AbortSignal.timeout(TIMEOUT_MS), redirect: "error", headers: { accept: "application/json" } });
       if (res.status === 404) return "none";
       if (!res.ok) return "down";
-      return parseDayRates(await res.json(), day) ?? "none";
+      return parseDayRates(JSON.parse(await cappedText(res, RATES_MAX_BYTES)), day) ?? "none";
     } catch {
       return "down";
     }
