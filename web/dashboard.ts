@@ -95,6 +95,7 @@ import { SPLIT_MODES, amountText, readAs, shareWeight, splitByAmounts, splitBySh
 import { EntryEditor, FieldProblem, lockedMoney, peekAmount, readAmount, showProblem, textOf, type FixOf } from "./entry-edit.ts";
 import { dayField, type DayField } from "./day-field.ts";
 import { endProblem, fixedExpense, goneText, isEven, locksOf, ratesAfter, unchanged, type AutoRate, type MoneyFix } from "./fix.ts";
+import { afterPaying, afterText, openElsewhere } from "./pay-part.ts";
 import { TICK_KEY, TICK_SYNC_KEY, adoptTicks, compact, mergeSynced, parseTicks, reconcile, seenLine, startTicks, tickAll, tickDelta, tickTargets, ticker, ticksText, undoTicks, unionTicks, withTicks, type TickRow, type Ticks } from "./ticks.ts";
 
 const HISTORY_PAGE = 30;
@@ -293,6 +294,12 @@ interface PayConfirm {
    * once its Mark paid was tapped: the confirm then carries the way (a prefilled note, the transaction for crypto,
    * and `via`, the way as it was shown) */
   sheet?: { picked: PayPick | null; marking: boolean; note: HTMLInputElement; tx: HTMLInputElement };
+  /** how much was paid (the row's whole amount until the person types another: `typed`), and on which day */
+  amt: HTMLInputElement;
+  typed: boolean;
+  day: DayField;
+  /** the confirm's lines as last drawn, said again as the amount or the day change */
+  sync?: () => void;
 }
 
 /** One way of a payee (or of one person in a payee party) on the pay sheet. */
@@ -2312,34 +2319,35 @@ class Dashboard {
       return;
     }
     const any = v.cards.some((c) => c.transfers.length);
-    // "Mark paid" needs a real amount in a real currency: only in "Each currency", only for a member signed in here.
-    // On a party's row ("Ben + Cy → you") the confirm asks which of them paid (or got it)
+    // "Mark paid" for a member signed in here, in any view: a payment is a real amount in a real currency, and in a view
+    // in one currency it is one in that currency (with the rate rules of any entry: none in the main currency, else that
+    // day's market rate into it), so it moves that view by exactly what was paid. On a party's row ("Ben + Cy → you")
+    // the confirm asks which of them paid (or got it)
     const canMark = !!me && this.data.ok;
     let open = false;
     let index = 0;
     const asked = new Set<string>();
     let askOpen = false;
     const extra = (li: HTMLElement, t: Transfer, c: MoneyCard) => {
-      const key = `${c.cur}|${t.from}|${t.to}`;
+      // a row of the view in one currency is another row than the same currency's own (its amount differs)
+      const key = `${c.cur}${c.conv ? "*" : ""}|${t.from}|${t.to}`;
       li.dataset.key = key;
       const at = index++;
       // Ask to pay (REQUEST_WRITES): on a row someone owes me, in any view (a request names no amount), once a pair
       if (canMark && this.requestOn && this.askRow(st, li, t, me!, asked)) askOpen = true;
-      if (!canMark || v.to || c.conv || c.left) return;
+      if (!canMark) return;
       if (this.pay?.key === key) {
         open = true;
         this.pay.index = at;
       }
       // Pay (PAY_TO_WRITES): on a row I pay (or my party does), to someone who listed ways to be paid
       const payable = this.payToOn && hasMe(t.from, me) && this.payWaysOf(st, t.to).length > 0;
-      this.markPaid(st, li, t, c.cur, me!, key, payable);
+      this.markPaid(st, li, t, c.cur, me!, key, payable, c);
     };
     const list = any ? transferList(st, v.cards, me, extra) : h("p", "settle-none", icon("check", "icon sm"), "All square: nobody owes anybody.");
     // the row it was open on is gone (paid by someone else, or the view changed): nothing left to confirm
     if (this.pay && !open && !payBusy(this.pay)) this.pay = null;
     if (this.ask && !askOpen && !this.ask.busy) this.ask = null;
-    // one quiet line, so the first view stays as it was
-    const hint = canMark && any && v.to ? "Switch to Each currency to mark a payment." : null;
     // someone owes me and I list no ways to be paid: say where they go (the Group tab), one tap away
     let ways: HTMLElement | null = null;
     if (canMark && this.payToOn && v.cards.some((c) => c.transfers.some((t) => hasMe(t.to, me))) && !(st.members.find((x) => x.id === me)?.pay_to?.ways.length)) {
@@ -2352,13 +2360,13 @@ class Dashboard {
       ways = h("p", "settle-ways", "They can't see how to pay you yet (Revolut, IBAN, crypto). ", go);
     }
     // the payments first; "Show in" under them changes how they (and the balances) are shown
-    replaceKids(this.settleEl, h("h2", null, "Settle up"), list, hint ? h("p", "settle-hint", hint) : null, ways, this.settleStatus, this.showInField(st));
+    replaceKids(this.settleEl, h("h2", null, "Settle up"), list, ways, this.settleStatus, this.showInField(st));
   }
 
   /** A quiet "Mark paid" at the end of a Settle up row; when it is the open one, the confirm inside the row. A payment
    * is always between two members, so on a party's side ("Ben + Cy") the confirm asks which of them paid, or got it:
    * the party's balance moves the same either way. */
-  private markPaid(st: State, li: HTMLElement, t: Transfer, cur: Currency, me: MemberId, key: string, payable = false): void {
+  private markPaid(st: State, li: HTMLElement, t: Transfer, cur: Currency, me: MemberId, key: string, payable: boolean, card: MoneyCard): void {
     const p = this.pay?.key === key ? this.pay : null;
     if (payable) {
       const pay = h("button", { class: "t-mark t-pay", attrs: { type: "button", "data-key": key, "aria-expanded": String(!!p?.sheet) } }, "Pay");
@@ -2380,14 +2388,48 @@ class Dashboard {
       return;
     }
     const way = p.sheet?.picked ?? null;
-    // the question names who is picked so far ("Ben + Cy paid you …" until one of them is); save waits for the picks
+    // the amount follows the row until the person types another (a part of it, or more)
+    if (!p.typed) p.amt.value = typedAmount(t.amount, cur);
+    // the question names who is picked so far ("Ben + Cy paid you …" until one of them is), the amount and the day;
+    // save waits for the picks
     const q = h("p", "t-q");
     // AUTO_RATE: "≈ 32.11 USD at today's market rate", before signing
-    const autoText = this.autoLine(st, cur, t.amount, localDay(new Date()));
+    const auto = h("p", "t-auto");
+    const lines = h("div", "t-lines");
     const sync = () => {
-      replaceKids(q, `${capital(sayName(st, p.pick.from ?? t.from, me))} paid ${sayName(st, p.pick.to ?? t.to, me)} `, h("span", "amt-txt", money(t.amount, cur)), " today?");
+      const a = peekAmount(p.amt, cur);
+      const day = p.day.day();
+      const word = dayWord(day);
+      const when = word === "Today" || word === "Yesterday" ? word.toLowerCase() : `on ${word}`;
+      const payer = capital(sayName(st, p.pick.from ?? t.from, me));
+      const payee = sayName(st, p.pick.to ?? t.to, me);
+      if (a === null) replaceKids(q, `How much did ${payer === "You" ? "you" : payer} pay ${payee}?`);
+      else replaceKids(q, `${payer} paid ${payee} `, h("span", "amt-txt", money(a, cur)), ` ${when}?`);
+      const said: string[] = [];
+      const read = readAs(p.amt.value, cur);
+      if (read) said.push(read);
+      if (day > localDay(new Date())) said.push("That day hasn't come yet.");
+      // a part, or more than owed: what is left, or who then owes whom (sides as the row has them)
+      if (a !== null && a !== t.amount) said.push(afterText(afterPaying(card.net, t, a), cur, sayName(st, t.from, me), sayName(st, t.to, me)));
+      // the view in one currency: what will be recorded, and what it stands beside in "Each currency"
+      if (card.conv && a !== null) {
+        const other = openElsewhere(st, t.from, t.to, cur);
+        said.push(`It's saved as a payment of ${money(a, cur)}${other.length ? `, beside what is open in ${andList(other)} under Each currency` : ""}.`);
+      }
+      // an open request between the two sides closes with any payment (the fold's rule)
+      const r = requestBetween(st, (p.pick.to ?? t.to).split("+")[0]!, (p.pick.from ?? t.from).split("+")[0]!);
+      if (r) {
+        const asker = r.by === me ? "you" : nameOf(st, r.by);
+        const rest = a !== null && a < t.amount ? ` ${capital(asker)} can ask again for the rest.` : "";
+        said.push(`This closes ${r.by === me ? "your" : `${asker}'s`} request of ${fmtDay(localDay(new Date(r.ts)))}, whatever the amount.${rest}`);
+      }
+      replaceKids(lines, ...said.map((x) => h("p", "t-line", x)));
+      const rate = this.autoLine(st, cur, a, day, sync);
+      if (auto.textContent !== rate) auto.textContent = rate;
+      auto.hidden = !rate;
       if (!payBusy(p)) p.save.disabled = !p.pick.from || !p.pick.to;
     };
+    p.sync = sync;
     const who = (side: "from" | "to") => {
       const id = side === "from" ? t.from : t.to;
       if (!isParty(id)) return null;
@@ -2416,9 +2458,15 @@ class Dashboard {
       "div",
       { class: "t-confirm", attrs: { role: "group", "aria-label": "Mark this payment as paid" } },
       q,
-      autoText ? h("p", "t-auto", autoText) : null,
       who("from"),
       way ? null : who("to"),
+      h(
+        "div",
+        "t-pair",
+        h("label", { class: "field t-field", attrs: { for: "t-amt" } }, h("span", null, "Amount"), h("span", "t-money", p.amt, h("span", "t-cur", cur))),
+        h("label", { class: "field t-field", attrs: { for: "t-day" } }, h("span", null, "Day"), p.day.box),
+      ),
+      h("div", { class: "t-said", attrs: { "aria-live": "polite" } }, lines, auto),
       // from the pay sheet: the way it went (kept with the payment as it was shown), a note, the transaction
       way && p.sheet
         ? h(
@@ -2459,6 +2507,9 @@ class Dashboard {
       li: null,
       index: -1,
       pick: { from: side(t.from), to: side(t.to) },
+      amt: h("input", { class: "input t-in", attrs: { id: "t-amt", type: "text", inputmode: "decimal", autocomplete: "off", enterkeyhint: "done" } }),
+      typed: false,
+      day: dayField("t-day", localDay(new Date()), dayWord, () => p.sync?.()),
       ...(sheet
         ? {
             sheet: {
@@ -2473,6 +2524,17 @@ class Dashboard {
     // one way listed: picked already
     const ways = sheet && this.data.state ? this.payWaysOf(this.data.state, t.to) : [];
     if (p.sheet && ways.length === 1) this.pickWay(p, ways[0]!);
+    p.status.id = "t-status";
+    p.amt.addEventListener("input", () => {
+      p.typed = true;
+      p.amt.removeAttribute("aria-invalid");
+      p.sync?.();
+    });
+    p.amt.addEventListener("keydown", (ev) => {
+      if (ev.key !== "Enter" || ev.isComposing) return;
+      ev.preventDefault();
+      p.save.click();
+    });
     this.pay = p;
     setStatus(this.settleStatus, "", "");
     p.save.addEventListener("click", () => this.savePay(p));
@@ -2491,19 +2553,20 @@ class Dashboard {
     (p.save.disabled ? p.li?.querySelector<HTMLElement>('.t-who[aria-pressed="false"]') : p.save)?.focus();
   }
 
-  /** Sign the payment the row shows, exactly as the assistant's chit_record_payment writes one: from, to, currency,
-   * amount, date (today). */
+  /** Sign the payment the confirm says, exactly as the assistant's chit_record_payment writes one: from, to, currency,
+   * amount (the row's whole, a part, or more), date (today unless another was picked). */
   private savePay(p: PayConfirm): void {
     const t = p.t;
     const cur = p.cur;
     const { from, to } = p.pick;
     if (!t || !cur || !from || !to || this.pay !== p) return;
-    const date = localDay(new Date());
+    const date = p.day.day();
     const way = p.sheet?.marking ? p.sheet.picked : null;
     void runBusy(
       p.save,
       p.status,
       async (step) => {
+        const amount = readAmount(p.amt, cur);
         // from the pay sheet: the note and the transaction are checked before the passkey, as the record checks them
         let note = "";
         let tx = "";
@@ -2519,12 +2582,12 @@ class Dashboard {
             if (tx && !note.includes(tx)) note = note ? `${note} · tx ${tx}` : `tx ${tx}`;
           }
         }
-        // AUTO_RATE: today's table, asked fresh, before the passkey
+        // AUTO_RATE: that day's table, asked fresh, before the passkey
         const st0 = this.data.state;
         let table: MarketTable | null = null;
         const tried = !!st0 && this.autoRateOn && !!autoTarget(st0, { currency: cur });
         if (tried) {
-          step("Getting today's market rate…");
+          step(date === localDay(new Date()) ? "Getting today's market rate…" : "Getting that day's market rate…");
           table = await this.tableFor(date);
         }
         const paid = await this.sign((st) => {
@@ -2538,9 +2601,9 @@ class Dashboard {
             if (!now) throw new WaysChanged(`${capital(nameOf(st, way.member))} just changed their ways to be paid. Look at them again, then pay.`);
             via = viaOf(now.way, tx || undefined);
           }
-          // one payment between the two members, for the row's whole amount (a party's balance moves the same whoever of it is picked)
-          const auto = this.autoFor(st, cur, t.amount, date, table);
-          const body = { from, to, currency: cur, amount: t.amount, date, ...(note ? { note } : {}), ...(via ? { via } : {}) };
+          // one payment between the two members, for the amount given (a party's balance moves the same whoever of it is picked)
+          const auto = this.autoFor(st, cur, amount, date, table);
+          const body = { from, to, currency: cur, amount, date, ...(note ? { note } : {}), ...(via ? { via } : {}) };
           return { type: "payment", body: auto ? { ...body, fx: [auto.fx] } : body };
         }, step);
         const pinned = paid.type === "payment" && !!paid.body.fx?.length;
@@ -2552,11 +2615,12 @@ class Dashboard {
         setStatus(
           this.settleStatus,
           "ok",
-          `Saved: ${capital(sayName(st, from, me))} paid ${sayName(st, to, me)} ${money(t.amount, cur)}${way ? ` (${wayLabel(way.way)})` : ""}. It's in History under ${dayWord(date)}.${tried && !pinned ? ` ${NO_RATE_NOW}` : ""}`,
+          `Saved: ${capital(sayName(st, from, me))} paid ${sayName(st, to, me)} ${money(amount, cur)}${way ? ` (${wayLabel(way.way)})` : ""}. It's in History under ${dayWord(date)}.${tried && !pinned ? ` ${NO_RATE_NOW}` : ""}`,
         );
         this.leave(ghost, p.index, p.key);
       },
       (err) => {
+        if (err instanceof FieldProblem) showProblem(err, p.status);
         setLabel(p.save, err instanceof StaleError ? "Save again" : "Save with my passkey");
         const msg = describeError(err);
         // the payee's list changed under the confirm (or the record says the way is not on it): back to the sheet,
@@ -4773,15 +4837,24 @@ class Dashboard {
     });
   }
 
-  /** The Each currency row (parties together) that is exactly a request's figure, if Settle up has one: then Pay can
-   * open its sheet. A figure in the main currency that mixes several currencies has none. */
-  private requestRow(st: State, mySide: string, theirSide: string, owed: Owed): { cur: Currency; amount: number } | null {
+  /** The Settle up row (parties together) that is exactly a request's figure, if there is one: then Pay can open its
+   * sheet. In Each currency, or for a figure in the main currency that mixes several currencies, in the view in it. */
+  private requestRow(st: State, mySide: string, theirSide: string, owed: Owed): { cur: Currency; amount: number; conv?: true } | null {
     if (owed.rows.length !== 1) return null;
     const { amt, cur } = owed.rows[0]!;
     const net = balances(st)[cur];
-    if (!net) return null;
-    const hit = simplify(st.together.length ? mergeNet(net, st.together) : net).find((t) => t.from === mySide && t.to === theirSide && t.amount === amt);
-    return hit ? { cur, amount: amt } : null;
+    const hit = net && simplify(st.together.length ? mergeNet(net, st.together) : net).find((t) => t.from === mySide && t.to === theirSide && t.amount === amt);
+    if (hit) return { cur, amount: amt };
+    // a figure in the main currency made of several currencies: the view in that currency may have it as one row, and
+    // a payment can be marked there now
+    if (cur !== mainCurrencyOf(st)?.currency) return null;
+    try {
+      const cv = viewIn(st, cur, {}, this.dayLookup);
+      const row = simplify(st.together.length ? mergeNet(cv.net, st.together) : cv.net).find((t) => t.from === mySide && t.to === theirSide && t.amount === amt);
+      return row ? { cur, amount: amt, conv: true } : null;
+    } catch {
+      return null;
+    }
   }
 
   /**
@@ -4823,7 +4896,7 @@ class Dashboard {
           action = button(payable ? "Pay" : "Mark paid", "btn primary rq-pay");
           action.setAttribute("aria-expanded", String(open));
           // Settle up has that very figure as one row: its sheet (or Mark paid); else the ways here, in full
-          action.addEventListener("click", () => (exact ? this.payRequest(r, exact.cur, payable) : this.toggleRequestPay(r.seq, payable)));
+          action.addEventListener("click", () => (exact ? this.payRequest(r, exact.cur, payable, !!exact.conv) : this.toggleRequestPay(r.seq, payable)));
           if (open && !exact) action = null;
         }
         const card = h(
@@ -4931,11 +5004,11 @@ class Dashboard {
     return `≈ ${bare(sum, into)} ${token} at today's rate (all of ${owes})`;
   }
 
-  /** Settle up in Each currency with parties together, scrolled to. */
-  private toSettle(st: State): void {
+  /** Settle up in Each currency (or in `showIn`) with parties together, scrolled to. */
+  private toSettle(st: State, showIn: Currency = ""): void {
     this.setTab("money");
-    if (this.showIn || this.perPerson) {
-      this.showIn = "";
+    if (this.showIn !== showIn || this.perPerson) {
+      this.showIn = showIn;
       this.showInPicked = true;
       this.perPerson = false;
       this.renderMoney(st);
@@ -4945,13 +5018,13 @@ class Dashboard {
   }
 
   /** Pay from a request's card when Settle up has its figure as one row: that row's pay sheet (or Mark paid), in Each
-   * currency with parties together. */
-  private payRequest(r: OpenRequest, cur: Currency, payable: boolean): void {
+   * currency with parties together, or (`conv`) in the view in that currency. */
+  private payRequest(r: OpenRequest, cur: Currency, payable: boolean, conv = false): void {
     const st = this.data.state;
     const me = this.me()?.member;
     if (!st || !me) return;
-    this.toSettle(st);
-    const key = `${cur}|${sideKey(st, me)}|${sideKey(st, r.by)}`;
+    this.toSettle(st, conv ? cur : "");
+    const key = `${cur}${conv ? "*" : ""}|${sideKey(st, me)}|${sideKey(st, r.by)}`;
     const row = this.settleEl.querySelector<HTMLElement>(`li[data-key="${CSS.escape(key)}"]`);
     if (!row) return;
     row.querySelector<HTMLButtonElement>(payable ? ".t-pay" : ".t-markpaid")?.click();
