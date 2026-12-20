@@ -28,7 +28,8 @@
     "build:web": "esbuild web/app.ts --bundle --format=esm --target=es2022 --minify --outfile=web/dist/app.js",
     "typecheck": "tsc --noEmit",
     "test": "node --test \"test/**/*.test.ts\"",
-    "e2e": "node scripts/e2e.ts && node scripts/e2e-push.ts"
+    "e2e": "node scripts/e2e.ts && node scripts/e2e-push.ts",
+    "e2e:screens": "node scripts/e2e.ts --screens"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.20.0",

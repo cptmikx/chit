@@ -32,7 +32,7 @@ import { FakeBase } from "../test/fake-base.ts";
 
 const ROOT = fileURLToPath(new URL("..", import.meta.url));
 const CHROME = process.env.CHROME ?? (process.platform === "darwin" ? "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" : "/usr/bin/google-chrome");
-// the README's screenshots: only `npm run e2e -- --screens` refreshes them, any other run leaves the repo as it is
+// the README's screenshots: only `npm run e2e:screens` refreshes them, any other run leaves the repo as it is
 const SCREENS = process.argv.includes("--screens") ? join(ROOT, "docs", "screens") : join(tmpdir(), "chit-e2e-screens");
 const MIN_FREE_GB = 2;
 const PHONE = { width: 390, height: 844, deviceScaleFactor: 2, mobile: true };
