@@ -243,7 +243,7 @@ member's passkey or one of their live connector links.
 
 | type | signed by | body | what the fold does |
 |---|---|---|---|
-| `genesis` | passkey | `name, origin, rp_id, admin_name, passkey, view_hash, session?, main_currency?, tab?` | creates the group and `m1`, the admin; `main_currency`: the creator's choice of currency for totals; `tab: {name, invite_key, from?}` makes a tab: `m2` invited at #1, and nobody else ever; `from: {group, head}` names the closed tab it starts fresh from (the server allows one per closed tab, by one of its two people) |
+| `genesis` | passkey | `name, origin, rp_id, admin_name, passkey, view_hash, session?, main_currency?, tab?, invites?` | creates the group and `m1`, the admin; `main_currency`: the creator's choice of currency for totals; `tab: {name, invite_key, from?}` makes a tab: `m2` invited at #1, and nobody else ever; `from: {group, head}` names the closed tab it starts fresh from (the server allows one per closed tab, by one of its two people); `invites: [{name, invite_key}]` (1..50, never with `tab`) invites `m2`, `m3`, … at #1 in that order, exactly as an `invite` each would, under the admin's one signature |
 | `invite` | passkey, admin only | `member, name, invite_key` | adds a not-yet-joined member; `member` must be the next id. Re-issue: same id and name, new key, the old invite is used up |
 | `join` | passkey (the new one) | `member, passkey, invite_sig, session?` | checks the invite signature; the passkey must not belong to another member |
 | `delegate` | passkey | `key, label, expires` | a new connector link; the key must be new to this group; label 1..80 characters; expiry after `ts`, at most 400 days ahead |
@@ -484,6 +484,7 @@ member, "me".
 | `chit_record` | the raw signed events, up to 200 a page, for checking with code |
 | `chit_note` | a signed note, the parties (`together`), and the main currency (`main_currency`) |
 | `chit_invite` | writes nothing: membership needs the admin's passkey, so it says how to invite on the dashboard |
+| `chit_start_group` | writes nothing: a link for the person to start a new group with the people they name, one Face ID (only with `MEMBER_GROUPS`) |
 | `chit_import` | up to 500 entries from another app, all or nothing; best from its export file (Splitwise: the group's settings › Export as spreadsheet) |
 | `chit_amend` | up to 100 corrections in one preview, written together |
 | `chit_start_tab` | a link to start a tab with one friend (only with `TAB_WRITES` and `MEMBER_TABS`) |
@@ -574,7 +575,7 @@ in USD from now on, the person can say so (chit_note main_currency)." Nothing is
 Group tab shows the same row with Choose / Change; saving signs the note "Main currency: CLP" with the passkey, and
 "Show in" and the header's big number follow it (a person's own tap on a "Show in" chip still wins on their page).
 
-**Rollout switches.** Ten settings, all off unless set to `on`; [SELF_HOST.md](SELF_HOST.md) lists them. Three as examples. With `SAID_BY_WRITES` off, the tools do not mention `said_by`, and the passkey route refuses
+**Rollout switches.** Eleven settings, all off unless set to `on`; [SELF_HOST.md](SELF_HOST.md) lists them. Three as examples. With `SAID_BY_WRITES` off, the tools do not mention `said_by`, and the passkey route refuses
 an entry that carries it, so an older server version, which could not read such an entry, never meets one after a
 rollback. With `LINK_REUSE` off, no link is added to a second group; links already in several keep working there.
 With `MAIN_CURRENCY_WRITES` off, `chit_note` has no `main_currency`, the passkey route refuses a note that carries it,
@@ -584,6 +585,12 @@ With `MAIN_CURRENCY_WRITES` off, `chit_note` has no `main_currency`, the passkey
 **Tabs** (`TAB_WRITES`, `MEMBER_TABS`, both off unless set to `on`): a record for exactly two people, closed for good
 with a passkey-only `close`. With both off a stored tab still reads and takes entries; only starting one and closing
 one are refused. Details, caps and the link rules: `docs/DESIGN.md`, "Tabs".
+
+**Groups people start** (`MEMBER_GROUPS`, off unless set to `on`): "Make a group for Rio Carnival with Ben, Cy, Dana
+and Eli" gives a link (`chit_start_group`); one Face ID, with the passkey the person already uses in a group here, makes
+the group, invites the four and brings in the Claude link that asked, so the assistant can log in it at once, before
+anyone joins. With it off, a stored one still reads and takes entries; only starting one is refused. Details:
+`docs/DESIGN.md`, "Groups people start".
 
 ## 8. Storage and limits
 
@@ -597,7 +604,7 @@ session_groups (key, group_id, PRIMARY KEY (key, group_id))
 create_codes   (code_hash PRIMARY KEY, label, created_at, used_at, used_group)
 ```
 
-Switches add their own tables (`MEMBER_TABS`, `CHAIN_LOOKUP`), market rates are kept in `rate_days`, and ticks and
+Switches add their own tables (`MEMBER_TABS`, `MEMBER_GROUPS`, `CHAIN_LOOKUP`), market rates are kept in `rate_days`, and ticks and
 notifications each have their own file beside this one. Events are inserted and never touched again: the only `UPDATE` in
 this file marks a create code as used, the only `DELETE` drops a day's rates that turned out wrong. An append runs
 `applyEvent` on the cached state first, then inserts, in one transaction under a per-group lock. Imports and amends
@@ -610,7 +617,7 @@ HTTP routes:
 | route | auth | does |
 |---|---|---|
 | `GET /health` | none | `{ok: true}` |
-| `POST /api/groups` | `x-create-key` or `x-create-code` | `{event: genesis, view_key}`; checks origin, `view_hash`, a fresh `ts`, the id format |
+| `POST /api/groups` | `x-create-key` or `x-create-code`; with `MEMBER_TABS` or `MEMBER_GROUPS`, none for someone in a group here | `{event: genesis, view_key}`; checks origin, `view_hash`, a fresh `ts`, the id format |
 | `POST/GET /api/create-codes` | `x-create-key` | make or list single-use codes for friends to start a group |
 | `GET /api/g/<group>/events?after=N` | `x-view-key` | `{events, head, more}`, 500 or about 1 MB a page |
 | `POST /api/g/<group>/events` | `x-view-key` | one passkey-signed event (`link_proof` for link reuse); connector-signed events must go through the connector |
@@ -640,10 +647,13 @@ Limits (`src/server/limits.ts`, `src/core/chain.ts`, `src/core/money.ts`):
 | one MCP request | 10 messages, about 1 MB of answers; 4 at once per person |
 | passkey writes | 60 per hour, per group and member |
 | new groups | 20 per hour, server-wide |
+| groups a person starts (`MEMBER_GROUPS`) | 3 in any 24 hours and 20 in all per passkey, 30 in any 24 hours on the server |
 | clock skew | 10 minutes for a passkey event or a genesis |
 
 **Who can start a group.** The server owner holds `CREATE_KEY` (32+ characters). They can make create codes: 24
 random bytes, handed out as a link `https://chit.example/new#code=...`, stored only as a hash, good for one group.
+With `MEMBER_GROUPS` on, anyone who is in a group on the server can also start one with that group's passkey, within
+the caps above.
 
 ## 9. How it was built
 

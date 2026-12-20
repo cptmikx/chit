@@ -604,12 +604,12 @@ HTTP:
 | `GET /health` | none | `{ok:true}` |
 | `GET /api/rates` | none | the latest market rates (USD-based); 404 when the server has none (`MARKET_RATES=off`, or the fetch failed and there is no earlier table) |
 | `GET /api/rates?day=YYYY-MM-DD` | none | that day's market rates (USD-based): views at each entry's own day, the page's automatic rate; a past day kept for good (corroborated: the body's `checked` says by what) `cache-control: public, max-age=31536000, immutable`, today's or one not corroborated yet one hour; 404 for a future day, one with no table, or `MARKET_RATES=off`; 400 for a bad day |
-| `POST /api/groups` | header `x-create-key`, or `x-create-code` (an unused create code, used up by this) | body `{event: genesis, view_key}`; checks `origin === PUBLIC_ORIGIN`, sha256(view_key) = `view_hash`, ts within 10 min of now, group id unused (`/^[A-Za-z0-9_-]{16,32}$/`; for a tab started without a key, said only after the passkey may start one) -> `{group, head}`; at most 20 new groups an hour on the server; with `MAIN_CURRENCY_WRITES` off, a genesis carrying `main_currency` is refused (400, nothing made) |
+| `POST /api/groups` | header `x-create-key`, or `x-create-code` (an unused create code, used up by this); none for a tab (`MEMBER_TABS`) or a group (`MEMBER_GROUPS`) started by someone in a group here | body `{event: genesis, view_key}`; checks `origin === PUBLIC_ORIGIN`, sha256(view_key) = `view_hash`, ts within 10 min of now, group id unused (`/^[A-Za-z0-9_-]{16,32}$/`; for a tab started without a key, said only after the passkey may start one) -> `{group, head}`; at most 20 new groups an hour on the server; with `MAIN_CURRENCY_WRITES` off, a genesis carrying `main_currency` is refused (400, nothing made); with `MEMBER_GROUPS` off, so is one carrying `invites` |
 | `POST /api/create-codes` | header `x-create-key` | body `{label?}` (label at most 80 chars) -> `{code, link, label, created}`: a single-use code (24 random bytes) and its link `PUBLIC_ORIGIN/new#code=<code>`; the code is shown only here and stored only as a hash |
 | `GET /api/create-codes` | header `x-create-key` | `{codes: [{label, created, used, group}]}` (never a code) |
 | `GET /api/g/:g/events?after=N` | header `x-view-key` | `{events: SignedEvent[], head, more}`: at most 500 events after seq N, and about 1 MB (always at least one); while `more` is true, ask again with `after` = the last event's seq |
 | `POST /api/g/:g/events` | header `x-view-key` | body `{event, link_proof?, link?}` (`link: true`, only read with `TICK_SYNC`: the answer also brings `device: {member, token, ticks, rev}`, the signer's device token, above; a fully signed event from the dashboard; ts within 10 min of now; `link_proof`, 86 b64url characters, only with a `delegate` that adds the person's link from another group, and only read with `LINK_REUSE` on). Appends, or 409 `{error:"stale", head}` when seq/prev are behind; 400 `{error, code}` on a ChainError, or `full` when the group has no room for it; 429 past 60 accepted writes an hour per group and actor |
-| `GET /api/config` | none | `{said_by, link_reuse, main_currency, archive?, request?, pay_to?, chain_lookup?, tick_sync?, tabs?, member_tabs?, auto_rate, market, push_key?}`: the rollout switches (those with `?` only while on; `member_tabs` with `tabs`), whether new entries get the automatic rate (`AUTO_RATE` on and market rates on), whether the server has market rates at all (`MARKET_RATES`; the page asks for no day's table when it has none), and `push_key`, the VAPID public key, only when notifications are on |
+| `GET /api/config` | none | `{said_by, link_reuse, main_currency, archive?, request?, pay_to?, chain_lookup?, tick_sync?, tabs?, member_tabs?, member_groups?, auto_rate, market, push_key?}`: the rollout switches (those with `?` only while on; `member_tabs` with `tabs`), whether new entries get the automatic rate (`AUTO_RATE` on and market rates on), whether the server has market rates at all (`MARKET_RATES`; the page asks for no day's table when it has none), and `push_key`, the VAPID public key, only when notifications are on |
 | `POST /api/g/:g/push` | header `x-view-key` | only with `VAPID_PRIVATE_KEY` (else 404): body `{member, endpoint, keys: {p256dh, auth}, mode: "all" \| "balance"}` -> 201 `{on, mode, member}`; a new device (or another member on it) needs that member's own proof: `x-tick-token` of a device linked for them, or `challenge` and `sig` in the body (a passkey proof, from `POST /api/g/:g/push/challenge`), else 401 `prove`; the member must have joined and not be removed; the endpoint must pass the push-host allowlist; one row per group and device: an existing row changes (member, mode) only with that subscription's own `p256dh` and `auth`, else 409; never removes or takes over another device: past 10 devices per member or 60 per group a new one is refused (409, a sentence for the card); 30 calls an hour per member and group (429); push storage busy: 503 |
 | `DELETE /api/g/:g/push` | header `x-view-key` | body `{endpoint}` -> `{on: false}`: this device, this group |
 | `POST /api/g/:g/push/check` | header `x-view-key` | body `{endpoint}` -> `{on, mode?, member?}`: what this device gets here |
@@ -1045,7 +1045,96 @@ with "Bring it over with my passkey", on any phone of either person that holds t
 gets the 409 before anything else is signed, so their browser writes no balance entry. On home a closed tab says only
 "Closed on 16 Dec" (its balance lives on in the fresh one).
 
-Not in this build: a "same Dana" hint across records, automatic quieting, and passkey coverage for ordinary groups.
+Not in this build: a "same Dana" hint across records, and automatic quieting. Passkey coverage reaches an ordinary
+group only in its genesis, with `MEMBER_GROUPS` (below); a `delegate` into a group still needs `LINK_REUSE` and its proof.
+
+## Groups people start (`MEMBER_GROUPS`; added Dec 2026)
+
+The story: "Make a group for Rio Carnival with the guys. I bought plane tickets for all but Eli, he flies from
+somewhere else." The assistant calls `chit_start_group {name: "Rio Carnival", with: ["Ben", "Cy", "Dana", "Eli"]}`,
+which writes nothing and gives a link, and says one line: "New group Rio Carnival with Ben, Cy, Dana and Eli. One
+Face ID: <link>. Say done and I'll log the flights." The person opens it; one Face ID makes the group with them as its
+admin, invites the four and brings in the Claude link that asked. The page shows each person's join link. On "done",
+the assistant logs the flights with `group: "Rio Carnival"`, split between the person, Ben, Cy and Dana. Nobody has
+joined yet, and that is fine: an entry may name invited members (the fold has always allowed it), and they see it
+when they join.
+
+**Fold rule** (`src/core/chain.ts`; additive: every earlier log folds to the same state and fingerprints).
+`genesis.invites = [{name, invite_key}]`, optional, strict shape: 1..50 people (`MAX_GENESIS_INVITES`), each name
+1..80 and checked as any member's name, no two the same (letter case and spacing ignored, the admin's own name
+included), each `invite_key` 32 bytes, none twice, none the genesis `session` key, never with `tab` (a tab invites
+only its other person). The fold makes `m2`, `m3`, … in that order, invited at #1 with their keys, exactly the members
+and invites that a genesis followed by one `invite` each would make, but under the one passkey signature of the
+genesis. A genesis is passkey-only, so only the admin's passkey can sign it; a session key never can.
+
+Why in the genesis: one WebAuthn assertion signs exactly one event (its challenge is the event's hash), so a genesis
+followed by four `invite` events would be five Face IDs. A tab does it in one already (`tab.invite_key`); this is the
+same idea for any number of people.
+
+**Rollout and the rollback floor.** Off in code and off unless set to `on`. Off, `POST /api/groups` refuses any genesis
+that carries `invites`, whoever sends it (400 "inviting people in the first entry is not switched on on this server",
+nothing made, a create code stays unused), `chit_start_group` is not offered and `/api/config` has the same shape as
+before. Deploy A of this build reads such a genesis with the switch off (the floor a rollback lands on); a Chit from
+before this build can't read a group whose genesis invited people.
+
+**Who may start one**: the same rule as `MEMBER_TABS`. With no `x-create-key` or `x-create-code`, the genesis passkey's
+pkh must be the passkey of a joined, not removed member of some non-tab record on this server, found by folding that
+record (`member_pkhs` only suggests candidates), checked again inside the creation transaction. A tab never makes
+anyone eligible. Refused: 403 `not_eligible` "Only someone who is in a group on this server can start a group this
+way." The key and code routes work as before and may carry `invites` too while the switch is on. The passkey is
+checked by the fold before anything else is looked at, so a request with someone else's public key learns nothing.
+A group started this way makes its members eligible too (Ben, invited to Rio Carnival, can start his own). So one
+person could invite made-up names, join them with new passkeys and start more from those: the per-passkey caps don't
+bound that, the server's 30 a day and 20 an hour do. An admin of a group made with the key could do the same already.
+
+**Caps** (`GROUP_CAPS` in `src/server/limits.ts`), in SQLite (`group_starts(pkh, group_id, created_at, source_group,
+source_seq)`), checked in the creation transaction over a rolling 24 h window, so they survive restarts: 3 per person
+per 24 h, 20 per person in all, 30 per server per 24 h. 429 `rate_limited` with the reason in plain words ("You started
+3 groups in the last 24 hours. Try again tomorrow."). Each start also counts as one of the server's 20 new groups an
+hour (`GROUPS_PER_HOUR`). Tabs have their own caps; neither counts against the other. `MEMBER_GROUPS` needs no other
+switch: it makes `member_pkhs` and `group_starts` itself.
+
+**The Claude link, by passkey.** The genesis may carry the link that asked as `session`, with no reuse proof, under
+the rule tabs use: the signer's passkey pkh is the link owner's passkey pkh in a record where the key is live (joined,
+not removed, not revoked, not expired), and `expires` is no later than there. Anything else is refused (another
+person's link: `not_authorised`; a longer expiry: `bad_time`). Only for a genesis started this way: a `delegate` into
+a group still needs `LINK_REUSE` and its proof, and a keyed genesis keeps its "this link is in another group" rule.
+The connector reads its groups on every call, so the new group is there at the next one, with nothing to reconnect.
+
+**The tool.** `chit_start_group {name, with}` (1..20 people; the page takes up to 50) writes nothing and returns
+`PUBLIC_ORIGIN/new#name=…&with=…&with=…&link=<the asking link's public key>`, or "Not started: …" (no people, more than
+20, a name twice, "me" or the person's own name, a member id). A name that `group` would already take for one of this
+link's ledgers (a group's name, or a tab's other person) is refused as `exists`: the assistant asks the person once
+whether they mean that one or a new group with another name, and is never told to log there. A link that is only in
+tabs is told to start it on the page by hand. After "done", a name not found sends the assistant to `chit_group` (the
+person may have renamed it on the page, or left Claude out). The
+instructions get one bullet, only with the switch on: only when the person asks; only the people they name or the chat
+makes plain; if unsure who is in, ask once with the likeliest names as choices; never on your own; then log what they
+asked with `group` set to the new name. `chit_invite` says that a new group with people comes from
+`chit_start_group`; inviting into an existing group still needs the admin's passkey on the dashboard.
+
+**The page** (`/new#name=…&with=…&link=…`, `web/group-start.ts`; pure parts in `web/group-start-view.ts`). The name
+and the people filled in, each a row that can be fixed, taken out or added ("Add someone"); "You are Ana, its admin."
+(a select when this phone has passkeys of more than one person); "Claude can log here too", ticked, with the same
+words as for a tab, when the asking link is one of this person's (else one line that Claude won't see it yet, and
+nothing is put in quietly). One button, "Create with my passkey", and "One Face ID, with the passkey you already
+have." The invite seeds are made on the phone and kept only in memory; the genesis is signed once and checked by the
+fold before it is sent. A lost answer is safe: the retry sends the same signed genesis, and a 409 `duplicate` whose
+stored first entry is this one counts as made. The phone notes which group it is making from which start link before
+the request goes, so the same link opened again after a closed page asks the server whether that group was made
+(made: "You started … already"; not: the form, with nothing left over). A sure refusal (not eligible, a cap) gives
+the form back. A Claude link revoked or expired since the page read it: nothing is made, and the next tap goes without
+it (a wrong phone clock is said as such, not taken for the link). Then the group's page opens, with a panel on top: "Rio Carnival is ready",
+"Claude can log here now. Go back to it and say “done”.", "Send all" (one message, a line per person with their own
+link; "Copy all" when the phone has no share sheet), a hint to send it only to a chat with just these people, and a
+row per person with Share and Copy; a row says "Shared" or "Link copied" only once that happened (a closed share sheet
+marks nothing). The seeds are never stored, so the panel is shown once; a lost link is a new one
+under Members (one Face ID). The same start link opened again on that phone says "You started Rio Carnival already"
+with "Open Rio Carnival" and "Start another one", never a second group by accident.
+
+**Privacy.** As with tabs: the person's passkey public key and their Claude link's key are in both records, so anyone
+who can read both can tell it is the same person. Everyone invited sees the group's name and the other names once they
+open their link, as with any invite.
 
 ## The start page's numbers (`web/stats.ts`, `web/home-stats.ts`; added Dec 2026)
 

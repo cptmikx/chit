@@ -50,6 +50,8 @@ Also in the box:
 
 - **With one friend, no group.** A private tab for two: who paid, split evenly or one owes it all. On a new phone, "Find
   my tabs" on the start page brings them over.
+- **A new group from the chat.** "Make a group for the ski trip with Ben and Cy": your assistant gives you a link, one
+  Face ID makes the group and invites them, and it can log there at once, before anyone has joined.
 - **Notifications, if you want them.** One short message when someone changes your balance (or for everything new, your
   choice), straight from your server to your phone. Off until you tap "Notify me" (a phone the server doesn't know
   as yours asks for your passkey once); your other groups then follow on a phone it knows, and each can be turned off.
