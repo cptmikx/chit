@@ -96,7 +96,7 @@ import { EntryEditor, FieldProblem, lockedMoney, peekAmount, readAmount, showPro
 import { dayField, type DayField } from "./day-field.ts";
 import { endProblem, fixedExpense, goneText, isEven, locksOf, ratesAfter, unchanged, type AutoRate, type MoneyFix } from "./fix.ts";
 import { afterPaying, afterText, openElsewhere } from "./pay-part.ts";
-import { TICK_KEY, TICK_SYNC_KEY, adoptTicks, compact, mergeSynced, parseTicks, reconcile, seenLine, startTicks, tickAll, tickDelta, tickTargets, ticker, ticksText, undoTicks, unionTicks, withTicks, type TickRow, type Ticks } from "./ticks.ts";
+import { TICK_KEY, TICK_SYNC_KEY, adoptTicks, compact, mergeSynced, parseTicks, reconcile, seenLine, startTicks, tickAll, tickedInGroup, tickDelta, tickTargets, ticker, ticksText, undoTicks, unionTicks, withTicks, type TickRow, type Ticks } from "./ticks.ts";
 
 const HISTORY_PAGE = 30;
 /** a run of more than this many imported entries folds into one group */
@@ -3524,7 +3524,7 @@ class Dashboard {
         this.recapMem = false;
       }
     }
-    return this.recapMem && this.hasTicked();
+    return this.recapMem && this.touchedHere();
   }
 
   private setRecap(on: boolean): void {
@@ -3536,18 +3536,20 @@ class Dashboard {
     }
     const st = this.data.state;
     if (st) this.renderHistory(st);
-    this.say(on ? "History in full colour." : "Seen rows in grey.");
+    this.say(on ? "Ticks off: every row in full colour." : "Ticks on: seen rows in grey.");
   }
 
-  /** On History's title line once the person ticks: "Recap" shows everything in full colour with no ticks (pressed),
-   * and back. One small button, so the list never moves when it appears. */
+  /** On History's title line once the person ticked in this group: a small "Ticks" switch, on by default. Off, every
+   * row is in full colour with no tick circles (a recap); on again, seen rows go back to grey. Small, so the list never
+   * moves when it appears. */
   private recapButton(): HTMLElement | null {
-    if (!this.hasTicked()) return null;
-    const on = this.recap;
+    if (!this.touchedHere()) return null;
+    const on = !this.recap;
     const b = h(
       "button",
-      { class: "btn recap-btn", attrs: { type: "button", "aria-pressed": String(on), title: on ? "Back to seen rows in grey" : "Everything in full colour, no ticks: a recap" } },
-      "Recap",
+      { class: "tick-switch", attrs: { type: "button", role: "switch", "aria-checked": String(on), title: on ? "Hide ticks: every row in full colour" : "Show ticks: seen rows in grey" } },
+      h("span", { class: "ts-track", attrs: { "aria-hidden": "true" } }, h("span", "ts-knob")),
+      h("span", "ts-l", "Ticks"),
     );
     b.addEventListener("click", () => this.setRecap(!this.recap));
     return b;
@@ -3727,7 +3729,7 @@ class Dashboard {
     }
     replaceKids(this.historyEl, ...kids);
     focusBack();
-    this.historyEl.classList.toggle("untouched", !this.hasTicked()); // no grey before the person's first tick
+    this.historyEl.classList.toggle("untouched", !this.touchedHere()); // no grey before the person's first tick in this group
     this.historyEl.classList.toggle("recap", this.recap); // all in colour, no ticks: a recap
     this.afterHistory();
   }
@@ -3810,6 +3812,13 @@ class Dashboard {
   /** the first-use line stays for the visit it was shown in: taking it away on the first tick would move the list */
   private hintThisVisit: boolean | null = null;
   private tickedOnceMem = false;
+  /** the person ticked in this group (web/ticks.ts tickedInGroup); once true, it stays so for this page */
+  private touchedMem = false;
+  private touchedHere(): boolean {
+    if (this.touchedMem) return true;
+    this.touchedMem = tickedInGroup(loadGroup(this.data.group), this.hasTicked());
+    return this.touchedMem;
+  }
   private hasTicked(): boolean {
     if (this.tickedOnceMem) return true;
     try {
@@ -3829,6 +3838,7 @@ class Dashboard {
   }
   private tickedOnce(): void {
     this.tickedOnceMem = true;
+    this.touchedMem = true;
     this.historyEl.classList.remove("untouched");
     try {
       localStorage.setItem(TICKED_ONCE_KEY, "1");

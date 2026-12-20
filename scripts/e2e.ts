@@ -2154,8 +2154,8 @@ async function stepD(ctx: Ctx, s: Seen): Promise<void> {
     await ana.waitFor(`document.querySelector('.trow[data-seq="${bike}"]')?.classList.contains('ticked') || null`, "the bike ticked off");
     const said = await tickSaid(ana);
     check(said.sub === "Only on this device so far", "the tick's note says where the ticks are", said);
-    const head = await ana.eval<Json>(`(() => { const b = document.querySelector('.hist-head .recap-btn'); return b ? { text: b.textContent.trim(), pressed: b.getAttribute('aria-pressed') } : null; })()`);
-    check(head?.text === "Recap" && head.pressed === "false", "History's title line has 'Recap', off", head);
+    const head = await ana.eval<Json>(`(() => { const b = document.querySelector('.hist-head .tick-switch'); return b ? { text: b.textContent.trim(), role: b.getAttribute('role'), checked: b.getAttribute('aria-checked') } : null; })()`);
+    check(head?.text === "Ticks" && head.role === "switch" && head.checked === "true", "History's title line has the 'Ticks' switch, on", head);
     await ana.tap('.tabs [data-tab="group"]');
     const card0 = await ana.eval<string>(`document.querySelector('.ticks-card')?.innerText.replace(/\\s+/g, ' ').trim() ?? ''`);
     check(card0.startsWith("Your ticks What you tick off in History is on this device only."), "the Group tab offers to keep the ticks on all her devices", card0);
@@ -2188,8 +2188,8 @@ async function stepD(ctx: Ctx, s: Seen): Promise<void> {
     await reviewShot(tablet, "tablet-this-is-me");
     await tablet.tap({ button: "This is me: use my passkey", within: ".add-sec" });
     await tablet.waitFor("!!document.querySelector('.add-sec details') || null", "the add form after 'This is me'");
-    const after = await tablet.eval<Json>(`({ untouched: document.querySelector('.history-sec').classList.contains('untouched'), recap: !!document.querySelector('.hist-head .recap-btn') })`);
-    check(after.untouched === false && after.recap, "after: seen rows in grey, and 'Recap' on the title line", after);
+    const after = await tablet.eval<Json>(`({ untouched: document.querySelector('.history-sec').classList.contains('untouched'), recap: !!document.querySelector('.hist-head .tick-switch') })`);
+    check(after.untouched === false && after.recap, "after: seen rows in grey, and the 'Ticks' switch on the title line", after);
     const tabletTicks = await tickRows(tablet);
     check(same(tabletTicks.map((r) => `${r.seq}${r.ticked ? "+" : "-"}`), phoneTicks.map((r) => `${r.seq}${r.ticked ? "+" : "-"}`)), "the tablet's ticks are the phone's, row for row", { tablet: tabletTicks.slice(0, 4), phone: phoneTicks.slice(0, 4) });
     await reviewShot(tablet, "tablet-linked");
@@ -2268,17 +2268,17 @@ async function stepD(ctx: Ctx, s: Seen): Promise<void> {
       check(v.voided && v.ticked && v.waiting === 0, `${p.name}: the voided row stays ticked off, nothing waits`, v);
     }
 
-    // Recap: all in colour, no ticks, no line; it stays so on this device
-    await tablet.tap(".hist-head .recap-btn");
-    const recap = await tablet.eval<Json>(`({ recap: document.querySelector('.history-sec').classList.contains('recap'), pressed: document.querySelector('.hist-head .recap-btn')?.getAttribute('aria-pressed'), ticked: document.querySelectorAll('.history-sec .trow.ticked').length, rings: document.querySelectorAll('.history-sec .trow > .tick').length, line: !!document.querySelector('.history-sec .seen-line'), all: !!document.querySelector('.history-sec .tick-all'), rows: document.querySelectorAll('.history-sec .slips .trow').length })`);
-    check(recap.recap && recap.pressed === "true" && recap.ticked === 0 && recap.rings === 0 && !recap.line && !recap.all && recap.rows > 0, "Recap: every row in colour, no rings, no seen line, no 'Tick off all'", recap);
+    // Ticks off: all in colour, no ticks, no line; it stays so on this device
+    await tablet.tap(".hist-head .tick-switch");
+    const recap = await tablet.eval<Json>(`({ recap: document.querySelector('.history-sec').classList.contains('recap'), checked: document.querySelector('.hist-head .tick-switch')?.getAttribute('aria-checked'), ticked: document.querySelectorAll('.history-sec .trow.ticked').length, rings: document.querySelectorAll('.history-sec .trow > .tick').length, line: !!document.querySelector('.history-sec .seen-line'), all: !!document.querySelector('.history-sec .tick-all'), rows: document.querySelectorAll('.history-sec .slips .trow').length })`);
+    check(recap.recap && recap.checked === "false" && recap.ticked === 0 && recap.rings === 0 && !recap.line && !recap.all && recap.rows > 0, "Ticks off: every row in colour, no rings, no seen line, no 'Tick off all'", recap);
     await reviewShot(tablet, "history-recap");
     await tablet.goto(a.dash);
     must((await dashboardReady(tablet)).ok, "the tablet again");
-    check(await tablet.eval<boolean>("document.querySelector('.history-sec').classList.contains('recap')"), "Recap stays on this device after a reload");
+    check(await tablet.eval<boolean>("document.querySelector('.history-sec').classList.contains('recap')"), "Ticks stay off on this device after a reload");
     check(!(await ana.eval<boolean>("document.querySelector('.history-sec').classList.contains('recap')")), "the phone keeps its own look");
-    await tablet.tap(".hist-head .recap-btn");
-    check(await tablet.eval<boolean>("!document.querySelector('.history-sec').classList.contains('recap') && document.querySelectorAll('.history-sec .trow.ticked').length > 0"), "Recap off: the grey rows are back");
+    await tablet.tap(".hist-head .tick-switch");
+    check(await tablet.eval<boolean>("!document.querySelector('.history-sec').classList.contains('recap') && document.querySelectorAll('.history-sec .trow.ticked').length > 0"), "Ticks on again: the grey rows are back");
   });
 
   // ------------------------------------------------------------ a connector link that runs out soon
@@ -3344,6 +3344,9 @@ async function fixFlow(ctx: Ctx, ana: Phone, ben: Phone): Promise<void> {
     await ana.goto(dash);
     must((await dashboardReady(ana)).ok, "Bike trip verifies on Ana's phone");
     await ana.tap('.tabs [data-tab="history"]');
+    // Ana ticked in other groups on this phone, never in this one: nothing here is grey, and there is no Ticks switch
+    const fresh = await ana.eval<Json>(`({ untouched: document.querySelector('.history-sec')?.classList.contains('untouched'), sw: !!document.querySelector('.hist-head .tick-switch'), ticked: localStorage.getItem('chit:ticked-once') })`);
+    check(fresh.untouched === true && !fresh.sw && fresh.ticked === "1", "a group this phone never ticked in stays in full colour, though it ticked elsewhere", fresh);
     const errs = ana.errors.length;
     const s0 = await signs();
     await openCard(y0.dinner);

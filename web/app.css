@@ -1406,10 +1406,16 @@ details.m-more p { margin: 2px 0 0; }
 .me-card .me-t { font-weight: 700; color: var(--ink); }
 .me-card .btn { margin-top: 6px; }
 
-/* History's "Recap": everything in full colour, no ticks (pressed), on the title line beside "Tick off all" */
-.hh-actions { display: flex; align-items: center; gap: 8px; flex: none; }
-.dash .btn.recap-btn { flex: none; min-height: 40px; padding: 4px 14px; border-radius: 999px; font-size: 14.5px; font-weight: 600; color: var(--ink-3); }
-.dash .btn.recap-btn[aria-pressed="true"] { color: var(--ink); background: var(--surface); box-shadow: inset 0 0 0 1.5px var(--ink); }
+/* History's "Ticks" switch, on the title line beside "Tick off all": off = every row in full colour, no tick circles */
+.hh-actions { display: flex; align-items: center; gap: 10px; flex: none; }
+.tick-switch { flex: none; display: inline-flex; align-items: center; gap: 7px; min-height: 40px; padding: 4px 2px; border: 0; background: none; font: inherit; font-size: 14px; font-weight: 600; color: var(--ink-3); cursor: pointer; }
+.tick-switch .ts-track { position: relative; width: 32px; height: 18px; border-radius: 999px; background: var(--surface-2); box-shadow: inset 0 0 0 1.5px var(--ink-3); transition: background-color .15s; }
+.tick-switch .ts-knob { position: absolute; top: 3px; left: 3px; width: 12px; height: 12px; border-radius: 50%; background: var(--ink-3); transition: transform .15s; }
+.tick-switch[aria-checked="true"] { color: var(--ink); }
+.tick-switch[aria-checked="true"] .ts-track { background: var(--accent); box-shadow: none; }
+.tick-switch[aria-checked="true"] .ts-knob { transform: translateX(14px); background: var(--surface); }
+.tick-switch:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 8px; }
+@media (prefers-reduced-motion: reduce) { .tick-switch .ts-track, .tick-switch .ts-knob { transition: none; } }
 
 /* Settle up: someone owes me and I list no ways to be paid */
 .settle-ways { margin: 10px 0 0; font-size: 14px; line-height: 1.5; color: var(--ink-3); }

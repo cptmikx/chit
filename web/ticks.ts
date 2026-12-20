@@ -64,6 +64,19 @@ export function ticksText(t: Ticks): string {
  * counts as ticked; a phone with neither starts with everything up to now ticked, so nobody is greeted by a wall of
  * un-ticked rows. `head` stays at that start, so reconcile then treats what came after it as news.
  */
+/**
+ * Whether the person has ticked in this group (by hand on this device, or on another of theirs and the ticks came down):
+ * only then are seen rows grey, and only then is there the Ticks switch. Ticking in one group says nothing about
+ * another: a group opened for the first time stays in full colour. A group from before this was noted per group
+ * (neither `ticked_by` nor `ticks_of`) counts when this browser has ticked and its ticks aren't known to be a guess.
+ */
+export function tickedInGroup(g: { ticked_by?: string; ticks_guess?: boolean; ticks_of?: string } | null | undefined, tickedAnywhere: boolean): boolean {
+  if (!g) return false;
+  if (g.ticked_by !== undefined) return true;
+  if (g.ticks_of !== undefined) return !g.ticks_guess;
+  return !g.ticks_guess && tickedAnywhere;
+}
+
 export function startTicks(o: { seen: number | null; sealed: number | null; head: number }): Ticks {
   const known = [o.seen, o.sealed].filter((n): n is number => isSeq(n));
   const base = known.length ? Math.min(Math.max(...known), o.head) : o.head;
