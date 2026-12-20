@@ -1232,15 +1232,26 @@ person's passkey, never invent one, record the payment with a neutral note ("Pai
 - The start page's **Ways to pay me** (a fold, `#ways`; when the server takes pay_to and this device knows the person
   somewhere; `web/ways-all.ts`, `web/pay-all.ts`): the same list, fields and checks, saved to every group and tab
   ticked there. Each is its own record, so each gets its own `pay_to`, one passkey check per place, one after the
-  other; the form says so before the tap ("Saves to 2 groups and 2 tabs: your phone asks for your passkey 4 times, one
-  for each."). It starts from the list set most recently; a place with no ways, or with that earlier list, is ticked;
-  one with other ways is not ("Lake weekend has others now", with Replace); one that has the list already has nothing
-  to sign. Left out, with why: a closed tab, a record that doesn't check out, one this device can't sign in (not
-  known there, another passkey, removed), and one that can't be looked at now. Archived groups take it and stay
-  archived (a pay_to isn't money). Each place is looked at fresh right before its prompt (no prompt when that fails,
-  nor when its list changed on another device meanwhile); progress and the outcome stand beside each, and one that
-  fails doesn't stop the others, except a cancelled passkey check: the ones after it aren't asked ("Not asked: you
-  cancelled a passkey check before it."). A second tap while saving does nothing.
+  other; the form says so before the tap ("Saves to 2 groups and 2 tabs: your phone asks for your passkey up to 4
+  times, once for each."; "up to": a place found to have the list already, or moved on, isn't asked). It starts from
+  the list set most recently, an emptied one too. A place never set, or holding one of the person's own lists (that
+  one, or one saved from the form since), is ticked; one with other ways is not, and says what Replace overwrites
+  ("Lake weekend has others now: Revolut @ana."); one emptied on purpose stays so unless ticked; one that has the list
+  already has nothing to sign. A box unticked by hand stays unticked through saves and looks; one ticked by hand (or
+  by Replace) holds only while the place has the ways it had then. Two of the same name show who else is in them, or
+  when their last entry was ("with Ben, Cy", "last entry 6 Dec"). Left out, with why: a
+  closed tab, a record that doesn't check out, one this device can't sign in (not known there, another passkey,
+  removed), and one that can't be looked at now; a record this device has no one in isn't fetched. Archived groups
+  take it and stay archived (a pay_to isn't money). With a way half typed there is no Save ("Add this way or cancel
+  it, then save."): an emptied list is never signed by a slip. Right before each prompt: a fresh look (no prompt when
+  it fails), the list there unchanged since it was drawn (else "Changed on another device meanwhile", the record's
+  own line beside it), the server's head still the checked one and no other window having seen more, and this device
+  still the same person there (read again, else nothing is signed; signing in or out elsewhere starts the form again
+  from the records, nothing typed or ticked kept).
+  Progress stands beside each, and a screen reader hears each step. One that fails doesn't stop the others, except a
+  passkey check cancelled or timed out: the ones after it aren't asked. The outcome counts each kind apart: saved,
+  had them already, not confirmed (the answer lost and the record not reachable to ask; a second look that finds it
+  says saved), not saved, not asked. A second tap does nothing until the records were looked at again afterwards.
 - Settle up: on a row I pay (or my party does), to someone with ways, **Pay** beside Mark paid (in every view, as
   Mark paid). It opens a sheet inside the row: the payee's ways as chips; the picked one in full with Copy (IBAN: Copy
   IBAN, Copy name; Revolut: Copy and Open Revolut; crypto: the full address, "send on Base only", and the amount: USDC
