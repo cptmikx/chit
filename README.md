@@ -197,7 +197,7 @@ Docs: [docs/README.md](docs/README.md).
 ## Support the project
 
 Chit is free and stays free: no plans, no premium, no ads. A star, a bug report or a fix helps most. To chip in for
-the hosting, send to one of these. Send only that coin, on its own network:
+the hosting, send to one of these. Send only the coin named, on its own network (USDC and USDT: on Ethereum):
 
 | coin | address |
 |---|---|

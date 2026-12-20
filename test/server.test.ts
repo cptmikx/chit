@@ -4699,20 +4699,32 @@ test("a Splitwise CSV read the way chit_import says: its balances are the file's
 2026-11-03,By percentage,General,40.00,USD,-20.00,30.00,-10.00
 2026-11-04,Two paid,General,150.00,USD,25.00,25.00,-50.00
 2026-11-05,Ben paid Cy,Payment,10.00,USD,0.00,10.00,-10.00
+2026-11-06,Just mine,General,8.00,USD,0.00,0.00,0.00
+2026-11-07,Rounded,General,10.00,USD,10.00,-5.01,-5.00
+2026-11-08,Two paid unevenly,General,10.01,USD,3.34,3.34,-6.67
 
-2026-11-05,Total balance, , ,USD,51.67,41.67,-93.34`;
+2026-11-08,Total balance, , ,USD,65.01,40.00,-105.01`;
   const people = ["Ana", "Ben", "Cy"];
   const rows = csv.split("\n").slice(1).filter((l) => l.trim()).map((l) => l.split(","));
   const last = rows.pop()!;
-  const entries = rows.map(([date, desc, category, cost, currency, ...nets]) => {
+  const kept = rows.filter((r) => r.slice(5).some((x) => Number(x) !== 0));
+  assert.equal(rows.length - kept.length, 1, "the row where everyone has 0 changes no balance and is left out");
+  const entries = kept.map(([date, desc, category, cost, currency, ...nets]) => {
     const n = nets.map((x, i) => ({ who: people[i]!, v: Math.round(Number(x) * 100) }));
     const up = n.filter((x) => x.v > 0);
     const down = n.filter((x) => x.v < 0).map((x) => ({ who: x.who, amount: (-x.v / 100).toFixed(2) }));
     if (category === "Payment") return { type: "payment", from: up[0]!.who, to: down[0]!.who, amount: cost, currency, date };
     const base = { type: "expense", desc, currency, date, kind: "other" };
-    if (up.length > 1) return { ...base, paid_by: up.map((x) => ({ who: x.who, amount: (x.v / 100).toFixed(2) })), owed: down };
-    const rest = Math.round(Number(cost) * 100) - n.filter((x) => x.v < 0).reduce((sum, x) => sum - x.v, 0);
-    return { ...base, total: cost, paid_by: up[0]!.who, owed: [...(rest > 0 ? [{ who: up[0]!.who, amount: (rest / 100).toFixed(2) }] : []), ...down] };
+    const owedSum = n.filter((x) => x.v < 0).reduce((sum, x) => sum - x.v, 0);
+    if (up.length > 1) {
+      // the file's rounding: a cent between what was paid and what is owed goes on the largest share
+      const gap = up.reduce((sum, x) => sum + x.v, 0) - owedSum;
+      const big = down.reduce((m, x, i) => (Number(x.amount) > Number(down[m]!.amount) ? i : m), 0);
+      const owed = down.map((x, i) => (i === big ? { ...x, amount: (Number(x.amount) + gap / 100).toFixed(2) } : x));
+      return { ...base, paid_by: up.map((x) => ({ who: x.who, amount: (x.v / 100).toFixed(2) })), owed };
+    }
+    const rest = Math.round(Number(cost) * 100) - owedSum;
+    return { ...base, total: rest < 0 ? (owedSum / 100).toFixed(2) : cost, paid_by: up[0]!.who, owed: [...(rest > 0 ? [{ who: up[0]!.who, amount: (rest / 100).toFixed(2) }] : []), ...down] };
   });
   const preview = await call(ana, "chit_import", { source: "Splitwise, as of 2026-11-05", entries });
   assert.equal(preview.data.status, "preview", preview.text);
@@ -4721,7 +4733,8 @@ test("a Splitwise CSV read the way chit_import says: its balances are the file's
   const usd = (await call(ana, "chit_balances", { each_currency: true })).data.currencies.find((c: { currency: string }) => c.currency === "USD");
   assert.deepEqual(
     people.map((name) => usd.net.find((x: { name: string }) => x.name === name)?.amount),
-    last.slice(5).map((x) => Math.round(Number(x) * 100)),
+    last.slice(5).map((x, i) => Math.round(Number(x) * 100) + [1, 0, -1][i]!),
+    "the file's own last row, but for the two rows whose numbers don't add up to 0: Ana covers the 10.00 row at 10.01 (+1 cent), Cy takes the two payers' extra cent (-1)",
   );
 });
 
