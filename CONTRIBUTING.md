@@ -60,6 +60,11 @@ npm run e2e         # "all steps passed" (needs macOS or Linux, Google Chrome, C
 - Tests use Node's built-in runner (`node:test`, `node:assert/strict`) and `test/helpers.ts`, which builds groups
   with software passkeys that make real WebAuthn signatures. Test people are made up: Ana, Ben, Cy, Dana, Eli.
 
+## Licence
+
+Chit is under the [AGPL-3.0-or-later](LICENSE). By sending a pull request you agree that your contribution is under
+the same licence.
+
 ## Security
 
 Please do not open a public issue for a vulnerability: see [SECURITY.md](SECURITY.md).

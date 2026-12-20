@@ -213,4 +213,6 @@ Only the addresses in this README at github.com/cptmikx/chit are ours. A fork or
 
 ## License
 
-[MIT](LICENSE)
+[AGPL-3.0-or-later](LICENSE). Chit is open source and stays that way: use it, change it, run it for your friends or
+for money. Whoever ships or hosts a changed Chit, paid or free, must share their full source with its users under the
+same licence.
