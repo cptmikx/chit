@@ -7,7 +7,7 @@ import { ed25519PublicKey, ed25519Sign, joinMessage, pkhOf } from "../src/core/c
 import { StaleError, postEvent } from "./api.ts";
 import { brandBar, button, h, icon, replaceKids, runBusy, setLabel, stamp, statusLine } from "./dom.ts";
 import { GroupData, describeError } from "./groupdata.ts";
-import { addDays, dashboardUrl, laterIso } from "./links.ts";
+import { addDays, dashboardUrl, justNow, laterIso } from "./links.ts";
 import { createPasskey, ED25519_MISSING, ed25519Supported, newEd25519Key, passkeyErrorMessage, passkeyProblem, rememberLink, signWithPasskey } from "./passkey.ts";
 import { mountDashboard } from "./dashboard.ts";
 import { myPasskeys, tabInviteText, tabSteps, type MyPasskey } from "./tab.ts";
@@ -124,7 +124,7 @@ export async function renderJoin(root: HTMLElement, r: { group: string; viewKey:
         }
         session ??= await newEd25519Key();
 
-        if (Date.now() - data.lastPull > 10_000) {
+        if (!justNow(data.lastPull, 10_000)) {
           step("Getting the latest entries…");
           await data.pull();
           if (data.pullError) throw new Error(data.pullError);

@@ -2,9 +2,9 @@
 // return is what gets signed, so every split here sums to the total to the cent. Fixture people: Ana, Ben, Cy (m1-m3).
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { validateExpense } from "../src/core/money.ts";
+import { parseAmount, validateExpense } from "../src/core/money.ts";
 import type { Share } from "../src/core/types.ts";
-import { amountText, shareWeight, splitByAmounts, splitByShares, stepShares, typedAmount } from "../web/split.ts";
+import { amountText, readAs, shareWeight, splitByAmounts, splitByShares, stepShares, typedAmount } from "../web/split.ts";
 
 const rows = (...texts: string[]) => texts.map((text, i) => ({ m: `m${i + 1}`, text }));
 const sum = (owed: Share[]) => owed.reduce((a, s) => a + s.amt, 0);
@@ -72,5 +72,24 @@ test("the rest, as it goes into a field, reads back as the same amount", () => {
   assert.equal(typedAmount(0, "EUR"), "0.00");
   const short = splitByAmounts(1_234_567, rows("10000.50", ""), "EUR");
   assert.equal(splitByAmounts(1_234_567, rows("10000.50", typedAmount(short.left!, "EUR")), "EUR").left, 0);
-  assert.equal(amountText("1 234,50"), "1234.50");
+  assert.equal(amountText("1 234,50", "EUR"), "1234.50");
+});
+
+test("a comma and three digits: thousands, except in a currency with three decimals, which says how it was read", () => {
+  const minor = (s: string, c: string) => parseAmount(amountText(s, c), c);
+  for (const c of ["EUR", "ARS"]) assert.equal(minor("12,500", c), 1_250_000, c);
+  assert.equal(minor("12,500", "CLP"), 12_500);
+  for (const c of ["TND", "KWD", "BHD", "JOD", "OMR"]) {
+    assert.equal(minor("12,500", c), 12_500, `twelve and a half, as the field reads it back: ${c}`);
+    assert.equal(minor("0,250", c), 250, c);
+    assert.equal(minor("12.500", c), 12_500, c);
+    assert.equal(minor("12500", c), 12_500_000, c);
+    assert.equal(minor("1,234.500", c), 1_234_500, c);
+    assert.equal(minor("1,234,500", c), 1_234_500_000, "two commas can only be thousands");
+  }
+  assert.equal(readAs("12,500", "KWD"), "12,500 is read as 12.500 KWD. For 12,500.000 KWD, type 12500.");
+  assert.equal(readAs("0,250", "TND"), "0,250 is read as 0.250 TND. For 250.000 TND, type 250.");
+  for (const [s, c] of [["12,500", "EUR"], ["12,500", "CLP"], ["12,50", "KWD"], ["12.500", "KWD"], ["1,234,500", "KWD"], ["", "KWD"], ["12,500", ""]] as const) assert.equal(readAs(s, c), "", `${s} ${c}`);
+  // the same for what each one owes: the rows and the total never read the same text differently
+  assert.deepEqual(splitByAmounts(minor("12,500", "JOD"), rows("10,000", "2,500"), "JOD"), { owed: [{ m: "m1", amt: 10_000 }, { m: "m2", amt: 2_500 }], left: 0, blank: [] });
 });

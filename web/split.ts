@@ -2,7 +2,7 @@
 // Pure maths over what was typed, no DOM, so `node --test` loads it directly (test/split.test.ts). The form shows what
 // these return and signs the same thing: an expense's record holds what each one owes, so the form's mode is not in it.
 import type { Currency, MemberId, Minor, Share } from "../src/core/types.ts";
-import { apportion, formatMinor, parseAmount } from "../src/core/money.ts";
+import { apportion, exponentOf, formatMinor, parseAmount } from "../src/core/money.ts";
 
 export type SplitMode = "even" | "shares" | "amounts";
 export const SPLIT_MODES: ReadonlyArray<readonly [SplitMode, string]> = [
@@ -17,15 +17,33 @@ export interface SplitRow {
   text: string;
 }
 
+const compactAmount = (s: string) => s.trim().replace(/[\s\u00a0\u202f']/g, "");
+
+/** "12,500" in a currency with three decimals (KWD, TND): twelve and a half, or twelve thousand five hundred. */
+function eitherWay(raw: string, c: Currency): boolean {
+  return /^\d{1,3},\d{3}$/.test(raw) && /^[A-Z]{3}$/.test(c) && exponentOf(c) >= 3;
+}
+
 /** A typed amount as parseAmount reads it: "12,000" and "1,234.50" with thousands commas, "12,50" and "1.234,50" with a
- * decimal comma. Anything else goes through as typed, and parseAmount says plainly what is wrong with it. */
-export function amountText(s: string): string {
-  const raw = s.trim().replace(/[\s\u00a0\u202f']/g, "");
+ * decimal comma. Where "12,500" could be either (eitherWay) the comma is the decimal one: never a thousand times more
+ * than was meant, and the form says how it was read (readAs). Anything else goes through as typed, and parseAmount
+ * says plainly what is wrong with it. */
+export function amountText(s: string, c: Currency): string {
+  const raw = compactAmount(s);
+  if (eitherWay(raw, c)) return raw.replace(",", ".");
   const comma = raw.lastIndexOf(",");
   const dot = raw.lastIndexOf(".");
   if (comma >= 0 && dot >= 0) return comma > dot ? raw.replace(/\./g, "").replace(",", ".") : raw.replace(/,/g, "");
   if (comma >= 0) return /^\d{1,3}(,\d{3})+$/.test(raw) ? raw.replace(/,/g, "") : raw.replace(",", ".");
   return raw;
+}
+
+/** How an amount that could be read two ways was read, and how to type the other one; "" when there is only one way. */
+export function readAs(s: string, c: Currency): string {
+  const raw = compactAmount(s);
+  if (!eitherWay(raw, c)) return "";
+  const other = raw.replace(",", "").replace(/^0+(?=\d)/, "");
+  return `${raw} is read as ${formatMinor(parseAmount(amountText(raw, c), c), c)}. For ${formatMinor(parseAmount(other, c), c)}, type ${other}.`;
 }
 
 /** An amount as it goes into a field: "3000.00", "1500" in CLP (the currency's own decimals, no commas). */
@@ -87,7 +105,7 @@ export function splitByAmounts(total: Minor | null, rows: readonly SplitRow[], c
   let sum = 0;
   let bad: AmountsSplit["bad"];
   for (const r of rows) {
-    const raw = amountText(r.text);
+    const raw = amountText(r.text, c);
     if (!raw) {
       blank.push(r.m);
       continue;

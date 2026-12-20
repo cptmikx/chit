@@ -197,11 +197,21 @@ export function whenText(b: { date: string; time?: string; end_date?: string }, 
   return s;
 }
 
-/** Text typed into a field, as it goes into a signed event: no spaces or line breaks at either end. A note may not hold
- * line breaks at all (they are control characters), so `oneLine` turns each into a space. */
+/** What a phone's keyboard puts inside an ordinary emoji (❤️, 🏔️, 👩‍👧, a flag's tags) or between letters (Persian): the
+ * zero-width joiners, variation selectors and tags. The record takes none of them, and nobody can see or retype them. */
+const KEYBOARD_HIDDEN = /[\u200c\u200d\ufe00-\ufe0f]|[\udb40-\udb43][\udc00-\udfff]/g;
+
+/** Text typed into a field, as it goes into a signed event: no spaces or line breaks at either end, and without the
+ * hidden characters keyboards add to emoji (an assistant's text loses them too; any other hidden character is refused,
+ * fieldText). A note may not hold line breaks at all (they are control characters): `oneLine` turns each into a space. */
 export function cleanInput(raw: string, oneLine = false): string {
   const s = oneLine ? raw.replace(/[ \t]*(?:\r\n|\r|\n)+[ \t]*/g, " ") : raw;
-  return s.trim();
+  return s.replace(KEYBOARD_HIDDEN, "").trim();
+}
+
+/** Less than `ms` since `at`. A clock set back since then makes `at` a time still to come: that says nothing, so no. */
+export function justNow(at: number, ms: number, now: number = Date.now()): boolean {
+  return now >= at && now - at < ms;
 }
 
 /** A safe file name part from a group name. */

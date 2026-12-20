@@ -52,7 +52,7 @@ import {
   tickTarget,
 } from "./dom.ts";
 import { GroupData, describeError } from "./groupdata.ts";
-import { addDays, cleanInput, connectorUrl, fileSlug, fmtBytes, fmtDate, fmtDay, fmtTime, joinUrl, laterIso, nextLinkLabel, nextParties, plural, revokeQuestion, seedFromConnectorLink, short } from "./links.ts";
+import { addDays, cleanInput, connectorUrl, fileSlug, fmtBytes, fmtDate, fmtDay, fmtTime, joinUrl, justNow, laterIso, nextLinkLabel, nextParties, plural, revokeQuestion, seedFromConnectorLink, short } from "./links.ts";
 import { linkReuseProof, newEd25519Key, passkeyErrorMessage, passkeyProblem, pickPasskey, provePasskey, rememberLink, signWithPasskey } from "./passkey.ts";
 import {
   amountParts,
@@ -91,7 +91,7 @@ import { notifyCard } from "./notify.ts";
 import { TabPanel, type TabHost } from "./tab.ts";
 import { standLabel, viewCurrencies } from "./stats.ts";
 import { SPLIT4, choiceOf, homeSummary, otherOf, split4, split4Label, standingText, tabMemo, type Split4 } from "./tab-view.ts";
-import { SPLIT_MODES, amountText, shareWeight, splitByAmounts, splitByShares, stepShares, typedAmount, type SplitMode, type SplitRow } from "./split.ts";
+import { SPLIT_MODES, amountText, readAs, shareWeight, splitByAmounts, splitByShares, stepShares, typedAmount, type SplitMode, type SplitRow } from "./split.ts";
 import { TICK_KEY, TICK_SYNC_KEY, adoptTicks, compact, mergeSynced, parseTicks, reconcile, seenLine, startTicks, tickAll, tickDelta, tickTargets, ticker, ticksText, undoTicks, unionTicks, withTicks, type TickRow, type Ticks } from "./ticks.ts";
 
 const HISTORY_PAGE = 30;
@@ -942,7 +942,7 @@ class Dashboard {
   }
 
   private autoPull(): void {
-    if (this.busy || Date.now() - this.data.lastPull < 5000) return;
+    if (this.busy || justNow(this.data.lastPull, 5000)) return;
     void this.refresh();
   }
 
@@ -961,7 +961,7 @@ class Dashboard {
     if (problem) throw new Error(problem);
     this.busy++;
     try {
-      if (Date.now() - this.data.lastPull > 15_000) {
+      if (!justNow(this.data.lastPull, 15_000)) {
         step("Getting the latest entries…");
         if (await this.data.pull()) this.render();
         if (this.data.pullError) throw new Error(this.data.pullError);
@@ -1636,6 +1636,8 @@ class Dashboard {
     const otherWay = h("button", { class: "linkish small", attrs: { type: "button", id: "add-other-way" }, onclick: () => setMode("shares") }, "Split by shares or amounts");
     // AUTO_RATE: what it comes to in the main currency at the day's market rate, before signing
     const autoEl = h("p", { class: "add-auto", attrs: { id: "add-auto", "aria-live": "polite" } });
+    // "12,500" in a currency with three decimals: which of the two it was taken as, before signing
+    const readEl = h("p", { class: "add-auto", attrs: { id: "add-read", "aria-live": "polite", hidden: "" } });
     const moreSum = h("span", "more-sum");
     const splitField = h("div", "field split-field", h("div", "split-head", h("span", { class: "field-l", attrs: { id: "add-split-l" } }, "Split"), modeSeg), chips, rowsEl, each, h("p", "add-hint", "A receipt with items? Tell your assistant."));
     const payerField = h("label", { class: "field", attrs: { for: "add-payer" } }, h("span", null, "Paid by"), h("span", "sel", payer));
@@ -1668,7 +1670,7 @@ class Dashboard {
     const picked = new Map<MemberId, boolean>();
     const pickedIds = () => [...chips.querySelectorAll<HTMLElement>(".pchip")].filter((c) => c.getAttribute("aria-pressed") === "true").map((c) => c.dataset.m!);
     const amountOf = (): number | null => {
-      const raw = amountText(amt.value);
+      const raw = amountText(amt.value, cur.value);
       if (!raw) return null;
       try {
         const n = parseAmount(raw, cur.value);
@@ -1810,8 +1812,16 @@ class Dashboard {
         );
       }
     };
+    const sayRead = () => {
+      const st = this.data.state;
+      const rows = mode === "amounts" ? rowsOf("amounts").map((r) => [readAs(r.text, cur.value), r.m] as const) : [];
+      const text = [readAs(amt.value, cur.value), ...rows.map(([s, m]) => (s ? `${st ? capital(nameOf(st, m)) : "One person"}: ${s}` : ""))].filter(Boolean).join(" ");
+      if (readEl.textContent !== text) readEl.textContent = text;
+      readEl.hidden = !text;
+    };
     // the fold's one quiet line says what it holds: "Today · Other · Split evenly"
     const summarize = () => {
+      sayRead();
       const all = chips.querySelectorAll(".pchip").length;
       const ids = pickedIds();
       const st = this.data.state;
@@ -1982,7 +1992,7 @@ class Dashboard {
             throw new FieldProblem(desc, describeError(err).replace(/^The description: please type something\.$/, "Say what it was first."));
           }
           const c = cur.value;
-          const raw = amountText(amt.value);
+          const raw = amountText(amt.value, c);
           if (!raw) throw new FieldProblem(amt, "Type the amount first.");
           let total: number;
           try {
@@ -2063,6 +2073,7 @@ class Dashboard {
           h("div", "field", h("label", { class: "field-l", attrs: { for: "add-amt" } }, "Amount"), h("div", "amt-box", amt, h("span", "sel cur-sel", cur))),
           payerField,
         ),
+        readEl,
         seg4Field,
         autoEl,
         more,

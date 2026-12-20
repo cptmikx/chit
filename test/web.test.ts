@@ -1,16 +1,19 @@
 // The web app's DOM-free helpers (web/links.ts): routes from the URL, the links it builds, short display formats.
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
 import type { SignedEvent } from "../src/core/types.ts";
 import {
   addDays,
   bareAmount,
+  cleanInput,
   connectorUrl,
   dashboardUrl,
   fileSlug,
   fmtBytes,
   fmtDay,
   joinUrl,
+  justNow,
   laterIso,
   nextParties,
   parseRoute,
@@ -29,6 +32,33 @@ test("parseRoute: home, new, notfound", () => {
   assert.deepEqual(parseRoute("/new", "#s3cret"), { kind: "new", createKey: "s3cret" });
   assert.deepEqual(parseRoute("/new/", ""), { kind: "new", createKey: "" });
   assert.deepEqual(parseRoute("/nope", "#x"), { kind: "notfound" });
+});
+
+test("typed text: the hidden characters of an ordinary emoji go, and the record takes what is left", async () => {
+  const { textProblem } = await import("../src/core/codec.ts");
+  const hearts = [["Ski \u{1f3d4}\ufe0f", "Ski \u{1f3d4}"], ["\u2764\ufe0f Ana", "\u2764 Ana"], ["Fam \u{1f469}\u200d\u{1f467} trip ", "Fam \u{1f469}\u{1f467} trip"], ["\u{1f3f4}\u{e0067}\u{e007f} pub", "\u{1f3f4} pub"], ["Taxi \ufe0f", "Taxi"]];
+  for (const [typed, kept] of hearts) {
+    assert.ok(textProblem(typed!), "the record itself still refuses it");
+    assert.equal(cleanInput(typed!), kept);
+    assert.equal(textProblem(cleanInput(typed!, true)), null);
+  }
+  // characters that can make one name look like another, or turn text round, are still refused out loud
+  for (const s of ["Be\u200bn", "\u202eneB", "B\u00aden", "Ben\u2060"]) assert.ok(textProblem(cleanInput(s)), s);
+});
+
+test("a clock set back: what was looked at then is not 'just now' for hours", () => {
+  const at = Date.parse("2026-12-19T12:00:00Z");
+  assert.equal(justNow(at, 5000, at + 4999), true);
+  assert.equal(justNow(at, 5000, at + 5000), false);
+  assert.equal(justNow(at, 5000, at - 3_600_000), false);
+  assert.equal(justNow(0, 5000), false);
+});
+
+test("the service worker opens every page of the app offline, and nothing else", async () => {
+  const src = await readFile(new URL("../web/sw.js", import.meta.url), "utf8");
+  const page = new RegExp(/^const PAGE = \/(.+)\/;$/m.exec(src)![1]!);
+  for (const p of ["/", "/new", "/tab", `/g/${G}`, `/join/${G}`]) assert.ok(page.test(p), p);
+  for (const p of ["/api/config", "/tabs", "/mcp", "/app.js", `/api/g/${G}/events`]) assert.ok(!page.test(p), p);
 });
 
 test("parseRoute: dashboard", () => {

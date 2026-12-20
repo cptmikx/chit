@@ -2,7 +2,7 @@
 // Also the plain message screen used for broken links.
 import type { MemberId, State } from "../src/core/types.ts";
 import { brandBar, button, h, icon, replaceKids, runBusy, stamp, statusLine, type Kid } from "./dom.ts";
-import { dashboardUrl, fmtDay, tabUrl } from "./links.ts";
+import { dashboardUrl, fmtDay, justNow, tabUrl } from "./links.ts";
 import { getConfig } from "./api.ts";
 import { GroupData } from "./groupdata.ts";
 import { dayRates, groupSummary, HomeStats, type Loaded } from "./home-stats.ts";
@@ -50,7 +50,7 @@ export function renderHome(root: HTMLElement): void {
     if (document.visibilityState !== "visible" || !shown.startsWith("split")) return;
     redraw();
     // back from a group with a new entry: at once, whatever was looked at a moment ago
-    if (Date.now() - refreshedAt >= 5_000 || listAll().some((g) => unseen(g) || stats?.behind(g))) void refreshAll(root);
+    if (!justNow(refreshedAt, 5_000) || listAll().some((g) => unseen(g) || stats?.behind(g))) void refreshAll(root);
   };
   // what this page lists was changed on another page or in another window ("Not you?", a tab started or closed)
   const redraw = () => {
@@ -263,7 +263,7 @@ async function refresh(root: HTMLElement): Promise<void> {
   dayRates.retry();
   const onPage = () => document.body.contains(root) && location.pathname === "/";
   if ((await syncMyTabs()) && onPage()) splitHome(root, startable);
-  const groupsToo = Date.now() - groupsAt > GROUPS_EVERY_MS;
+  const groupsToo = !justNow(groupsAt, GROUPS_EVERY_MS);
   if (groupsToo) groupsAt = Date.now();
   const list = listAll().filter((g) => g.store.tab || (g.store.me && (groupsToo || unseen(g) || stats?.behind(g))));
   for (const g of list) looked.add(lookedKey(g));

@@ -16,7 +16,7 @@ const CACHE = "chit-shell-v1";
 const SHELL = "/";
 const BUILT = ["/app.js", "/app.css", "/notify.css"];
 const FILES = ["/icon.svg", "/apple-touch-icon.png", "/icon-512.png", "/manifest.webmanifest"];
-const PAGE = /^\/(?:$|new\/?$|(?:g|join)\/[A-Za-z0-9_-]{1,64}\/?$)/;
+const PAGE = /^\/(?:$|new\/?$|tab$|(?:g|join)\/[A-Za-z0-9_-]{1,64}\/?$)/;
 const NAMED = /(?:src|href)="(\/(?:app\.js|app\.css|notify\.css)\?v=[A-Za-z0-9_-]{1,32})"/g;
 
 /** the build files a page names */
