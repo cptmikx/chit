@@ -4811,6 +4811,7 @@ class Dashboard {
     const iAmAdmin = !!meMember?.admin && this.data.ok;
     const ul = h("ul", "members");
     for (const m of st.members) {
+      const details = memberDetails(m);
       const av = avatar(st, m.id);
       if (m.joined_seq === null || m.removed_seq !== null) av.classList.add("invited");
       const li = h(
@@ -4822,7 +4823,7 @@ class Dashboard {
           "m-main",
           h("p", "m-name", m.name, m.id === me?.member ? h("span", "pill you", "you") : null, m.admin ? h("span", "pill", "admin") : null),
           h("p", "m-status", memberStatus(st, m)),
-          memberDetails(m),
+          details,
         ),
       );
       if (iAmAdmin && m.joined_seq === null && m.removed_seq === null) {
@@ -4850,6 +4851,22 @@ class Dashboard {
           }, (err) => describeError(err));
         });
         li.appendChild(h("div", "m-actions row gap", again, cancel, status));
+      }
+      // someone who left, or lost their passkey and phone (they come back as a new member): out, with all their links
+      if (iAmAdmin && m.joined_seq !== null && m.removed_seq === null && !m.admin) {
+        const status = statusLine();
+        const out = button("Remove from group", "btn small danger");
+        out.addEventListener("click", () => {
+          if (
+            !window.confirm(
+              `Remove ${m.name} from the group? This can't be undone. Their assistant links stop working here and they can't add anything any more. What ${m.name} owes or is owed stays as it is, so settle up first if you can. They can still read the group with a link they kept. Lost their passkey? Remove them, then invite them again: they come back as a new member.`,
+            )
+          ) return;
+          void runBusy(out, status, async (step) => {
+            await this.sign(() => ({ type: "remove_member", body: { member: m.id } }), step);
+          }, (err) => describeError(err));
+        });
+        details.append(h("div", "m-out", out, status));
       }
       ul.appendChild(li);
     }

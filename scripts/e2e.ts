@@ -3026,6 +3026,36 @@ async function stepD(ctx: Ctx, s: Seen): Promise<void> {
     await lake.close();
   });
 
+  // ------------------------------------------------------------ w2. removing someone who joined
+  await step("w2. In Lake weekend Ana removes Ben from the Group tab (his details, a question first, one passkey signature): his assistant's link stops, his balance stays; invited again he is a new member", async () => {
+    const { link, dash, benLink } = lakeT;
+    const lake = await connect(ctx, link);
+    const before = (await ok(lake, "chit_balances")).text;
+    await ana.goto(dash);
+    must((await dashboardReady(ana)).ok, "Lake weekend verifies on Ana's phone");
+    await ana.tap('.tabs [data-tab="group"]');
+    must(!(await markMemberButton(ana, "Ana", "Remove from group", "out-ana")), "nobody removes the admin");
+    must(await markMemberButton(ana, "Ben", "Remove from group", "out-ben"), "Ben's details have 'Remove from group'");
+    await ana.eval(`document.querySelector('[data-e2e="out-ben"]').closest('details').open = true`);
+    await reviewShot(ana, "member-remove");
+    const dialogs = ana.dialogs.length;
+    await ana.tap('[data-e2e="out-ben"]');
+    await ana.waitFor("(() => { const li = [...document.querySelectorAll('ul.members > li.member.removed')]; return li.length === 1 && /^Ben/.test(li[0].querySelector('.m-name').textContent) ? true : null; })()", "Ben shown as removed", 30_000);
+    const asked = ana.dialogs[dialogs] ?? "";
+    check(ana.dialogs.length === dialogs + 1 && /owes or is owed stays as it is/.test(asked) && /come back as a new member/.test(asked), "it asked first: what stays, and how a lost passkey comes back", asked);
+    const res = await fetch(`${ctx.origin}/mcp`, { method: "POST", headers: { authorization: `Bearer ${benLink.split("/").pop()}`, "content-type": "application/json", accept: "application/json, text/event-stream" }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} }) });
+    check(res.status === 401, "Ben's assistant link is refused from now on", res.status);
+    // the rows and who settles with whom; the open "Asked:" line went with Ben, as it should
+    const rows = (t: string) => t.split("\n").filter((l) => /^\s+(?:(?:Ana|Ben) [+-]|Settle:)/.test(l));
+    const after = (await ok(lake, "chit_balances")).text;
+    check(rows(before).length > 3 && same(rows(after), rows(before)), "the balances are what they were", { before: rows(before), after: rows(after) });
+    check(/Asked: Ana asked Ben/.test(before) && !/Asked:/.test(after), "Ana's open request to Ben ends with him", after);
+    await dashInvite(ana, "Ben");
+    const names = await ana.eval<string[]>("[...document.querySelectorAll('ul.members > li.member')].map((l) => l.querySelector('.m-name').firstChild.textContent + (l.classList.contains('removed') ? ' (removed)' : ''))");
+    check(same(names, ["Ana", "Ben (removed)", "Ben"]), "invited again: a new Ben beside the old one", names);
+    await lake.close();
+  });
+
   // ------------------------------------------------------------ v. uneven splits by hand
   await step("v. Split unevenly by hand: in 'Wine weekend' (Ana; Ben and Cy invited) Ana splits a dinner by shares (2 : 1, Cy not in) with − and +, then a bill by exact amounts: short by 30 is refused before any passkey, 'Give it to Ben' fills the rest; each is one signature and the record holds exactly what the form showed; the next one starts evenly again", async () => {
     await ana.goto(`${ctx.origin}/new#${ctx.env.createKey}`);

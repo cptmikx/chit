@@ -179,7 +179,8 @@ spelled out in [docs/DESIGN.md](docs/DESIGN.md):
   covers everything logged as you before it, so look through History first.
 - The dashboard's code (`app.js`) comes from the server. To check without trusting it, use `scripts/verify.ts`.
 - A removed member who kept the dashboard link can still read the group: read keys do not rotate yet.
-- A lost passkey can't be replaced in a group: the admin removes the person and invites them again as a new member. If the
+- A lost passkey can't be replaced in a group: the admin removes the person (Group › Members › their
+  details) and invites them again as a new member; what they owed stays on the old one. If the
   admin (who started the group) loses theirs, nobody can invite or remove any more. Use a passkey that syncs (iCloud,
   Google, a password manager).
 - One server process per deployment; no clustering.

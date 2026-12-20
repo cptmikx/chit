@@ -1261,6 +1261,8 @@ details.m-more { font-size: 13px; color: var(--ink-3); }
 details.m-more summary { display: inline-flex; align-items: center; min-height: 44px; margin: -6px 0 -8px; cursor: pointer; color: var(--ink-3); text-decoration: underline; text-underline-offset: 2px; list-style: none; }
 details.m-more summary::-webkit-details-marker { display: none; }
 details.m-more p { margin: 2px 0 0; }
+.m-out { margin-top: 10px; }
+.m-out .status { margin-top: 2px; }
 .members + .panels:not(:empty), .sec > .panels:not(:empty) { margin-bottom: 10px; }
 .member.removed .m-name { color: var(--ink-3); text-decoration: line-through; }
 /* Seal with your passkey: folded away under My links, an optional extra */
