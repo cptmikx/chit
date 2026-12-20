@@ -785,21 +785,32 @@ you changed it.").
   split as it was: evenly when it was within a cent, else exact amounts; category, place, note). One correction with
   `replaces`; what the form doesn't show is kept byte for byte (time, tz, imported, via, items, lots, charged, several
   payers) and named: "Kept as it is: the time, 20:30 · imported from Splitwise". An unchanged split keeps the old
-  shares exactly. Money the form can't hold stays as text with one line why and "tell your assistant": a receipt's
+  shares exactly. Until the person touches the amount, currency, who paid or the split, the money is signed as it was,
+  byte for byte, whatever the form draws anew meanwhile (someone left and the four choices came: an entry that was all
+  the payer's own then shows as exact amounts, never as half each). The line under the split is what will be signed,
+  odd cent and all: "5.00 EUR each, split evenly between 2 (Ben 5.01 EUR)" (`owedAfter`). Money the form can't hold stays as text with one line why and "tell your assistant": a receipt's
   items, more than one payer, cash lots, what the bank charged (the name, day, kind, place and note still change). A
   rate someone gave keeps the currency. Rates follow the server's correction rules (Views in one currency); `said_by`
   is kept only on a fix by the entry's own signer, else one line says it goes (as `voiceOf`). A payment: amount, day,
   note; who paid whom and `via` stay.
 - Nothing changed: "Nothing changed yet, so there is nothing to sign." The page asks the server for what is new before
-  the passkey, and signs on the latest record: an entry fixed or deleted meanwhile is said ("Ben deleted #12 meanwhile.
-  Nothing was signed.") and nothing is signed.
+  the passkey, and signs on the latest record; when that ask fails, nothing is signed and no passkey is asked. An entry
+  fixed or deleted meanwhile is said ("Ben deleted #12 meanwhile. Nothing was signed.") and nothing is signed; so is a
+  tab closed meanwhile ("Ana closed this tab, so nothing more can be added. Nothing was signed."), and a record replaced
+  by the group's rebuilt one: the form is bound to the entry's hash, not just its number ("#12 is another entry now: the
+  record was replaced. Nothing was signed.").
 
 **Mark paid** (Settle up, any view): the confirm has the amount (the row's whole, prefilled) and the day (today; another
 day may be picked, a day to come is pointed out: "That day hasn't come yet."), and says what that leaves ("20.00 EUR left
-after this.", or "That's 5.00 EUR more than owed: Ana then owes you 5.00 EUR."; with more people, that Settle up then
-pairs anew). In the view in one currency it signs a payment in that currency (with the rates of any new entry: none in
+after this.", or "That's 5.00 EUR more than owed: Ana then owes you 5.00 EUR."; with more people, when Settle up then
+pairs anew, no pair is named, only where the payer then stands: "You then owe 9.00 EUR in all; Settle up works out anew
+who pays whom."). In the view in one currency it signs a payment in that currency (with the rates of any new entry: none in
 the main currency, else that day's market rate into it), so that view moves by exactly what was paid, and says "It's
-saved as a payment of 40.00 EUR, beside what is open in ARS and USD under Each currency." An open request between the
+saved as a payment of 40.00 EUR, beside what is open in ARS and USD under Each currency." A row that view shows apart
+(no rate for its day) is not settled there by a payment that converts at its own day's rate, and the confirm says so:
+"This row has no rate for its day, so in USD it stays open as it is. The payment counts there at today's rate, as 10.53
+USD: Ben is then owed 10.53 USD in all there. Under Each currency it settles this row." A closed tab offers no Mark
+paid, Pay or Ask to pay: nothing more can be added there. An open request between the
 two sides: "This closes your request of 19 Dec, whatever the amount." (`web/pay-part.ts`). Pay's sheet leads to the
 same confirm.
 
