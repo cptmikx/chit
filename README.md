@@ -196,8 +196,9 @@ Docs: [docs/README.md](docs/README.md).
 
 ## Support the project
 
-Chit is free, and always will be: no plans, no premium, no ads. We make it because we love making it. A star, a bug
-report or a fix helps a lot. And if Chit made your life a little easier, you can chip in. Send only the coin named, on
+Chit is free, and always will be: no plans, no premium, no ads. We made the bill splitter we couldn't find, and we
+love working on it. A star, a bug report or a fix helps a lot. And if Chit made your life a little easier, you can
+chip in. Send only the coin named, on
 its own network (USDC and USDT: on Ethereum):
 
 | coin | address |
