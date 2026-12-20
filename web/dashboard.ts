@@ -86,7 +86,7 @@ import {
   type MoneyCard,
   type RowCtx,
 } from "./render.ts";
-import { dropOthersTicks, dropTicks, forgetLink, forgetMe, forgetTickLink, keepDay, keptDay, listAll, listGroups, loadGroup, loadLinks, myCurrency, rememberMyCurrency, saveGroup } from "./store.ts";
+import { dropOthersTicks, dropTicks, forgetLink, forgetMe, forgetTickLink, groupKey, keepDay, keptDay, listAll, listGroups, loadGroup, loadLinks, myCurrency, rememberMyCurrency, saveGroup } from "./store.ts";
 import { notifyCard } from "./notify.ts";
 import { TabPanel, type TabHost } from "./tab.ts";
 import { standLabel, viewCurrencies } from "./stats.ts";
@@ -96,7 +96,7 @@ import { EntryEditor, FieldProblem, lockedMoney, peekAmount, readAmount, showPro
 import { dayField, type DayField } from "./day-field.ts";
 import { endProblem, evenParts, fixedExpense, goneText, isEven, locksOf, owedAfter, ratesAfter, unchanged, type AutoRate, type MoneyFix } from "./fix.ts";
 import { afterPaying, afterText, apartText, openElsewhere, paidApart } from "./pay-part.ts";
-import { TICK_KEY, TICK_SYNC_KEY, adoptTicks, compact, mergeSynced, parseTicks, reconcile, seenLine, startTicks, tickAll, tickDelta, tickTargets, ticker, ticksText, undoTicks, unionTicks, withTicks, type TickRow, type Ticks } from "./ticks.ts";
+import { TICK_KEY, TICK_SYNC_KEY, adoptTicks, compact, mergeSynced, parseTicks, reconcile, seenLine, startTicks, tickAll, tickedInGroup, tickDelta, tickTargets, ticker, ticksText, undoTicks, unionTicks, withTicks, type TickRow, type Ticks } from "./ticks.ts";
 
 const HISTORY_PAGE = 30;
 /** a run of more than this many imported entries folds into one group */
@@ -412,6 +412,7 @@ class Dashboard {
     this.root.dataset.tab = t;
     this.markTabs();
     this.renderTabs(this.data.state);
+    this.roomGone(); // still()'s room under History, once nothing needs it
   }
 
   /** Wide screens show History beside Balances, with no tab of its own: the one tab there ("Balances & History") is
@@ -820,6 +821,7 @@ class Dashboard {
       h("div", "dash-grid", this.settleEl, this.balancesEl, this.cashEl, h("div", "history-col", this.addEl, this.historyEl), this.notesEl),
       this.groupEl,
       this.footEl,
+      this.roomEl,
       this.fab,
       this.toast,
       this.tickLive,
@@ -854,20 +856,31 @@ class Dashboard {
     this.watchTicks();
     // ticks made in another tab of this browser: take them over
     window.addEventListener("storage", (e) => {
-      if (e.key !== this.tickKey()) return;
       const st = this.data.state;
+      if (e.key === groupKey(this.data.group)) {
+        // another tab noted that the person ticked in this group, that their ticks came down from the server (the same
+        // ticks as here, maybe: then the tick key doesn't change), or that they are no longer known here: grey and the
+        // Ticks switch follow
+        const shown = !this.historyEl.classList.contains("untouched");
+        this.touchedMem = false;
+        if (st && this.touchedHere() !== shown) this.still("view", () => this.renderHistory(st));
+        return;
+      }
+      if (e.key !== this.tickKey()) return;
       if (e.newValue === null) {
-        // another tab's "Not you? Unlink": the person's ticks went with them, here too
+        // another tab's "Not you? Unlink", or someone else signed in there: the person's ticks went with them, here too
         this.ticks = null;
         this.synced = null;
         this.tickUndo = null;
-        if (st) this.render();
+        this.forgetTouched();
+        if (st) this.still("view", () => this.render());
         return;
       }
       const t = parseTicks(e.newValue);
       if (!t || !st) return;
       this.ticks = this.ticks ? adoptTicks(t, this.ticks, this.tickRows(st).map((r) => r.seq)) : t;
-      this.renderHistory(st);
+      // the seen line may come, go or move under the person's eyes: the row they read stays where it is
+      this.still("view", () => this.renderHistory(st));
     });
     this.seal.btn.addEventListener("click", () => this.sealNow());
     this.toastUndo.addEventListener("click", () => this.undoTick());
@@ -1021,7 +1034,8 @@ class Dashboard {
 
   private async refresh(): Promise<void> {
     const changed = await this.data.pull();
-    if (changed) this.render();
+    // what came in from elsewhere (a new row, the seen line with it) never moves the row the person is reading
+    if (changed) this.still("view", () => this.render());
     else this.renderTop();
   }
 
@@ -3105,6 +3119,7 @@ class Dashboard {
     this.ticks = null;
     this.synced = null;
     this.tickUndo = null;
+    this.forgetTouched();
   }
 
   private loadSynced(): TickBase | null {
@@ -3286,15 +3301,17 @@ class Dashboard {
   /** Another device's ticks came in: History drawn again, the list standing still under the person's eyes. */
   private redrawTicks(): void {
     const st = this.data.state;
-    if (st) this.still("all", () => this.renderHistory(st));
+    if (st) this.still("view", () => this.renderHistory(st));
   }
 
   /** The server's copy (another device's): this device's own changes since they last agreed made again on top. All
    * three copies are first brought up to the record shown (reconcile), so only what the person did here counts as
-   * theirs. Whether this device's ticks changed. */
+   * theirs. Whether History must be drawn again: this device's ticks changed, or the group counts as ticked in only
+   * now (the server's ticks may be the very ones guessed here: then the switch, and a saved "Ticks off", come only so). */
   private takeServer(text: string | null, rev: number, undone: string[]): boolean {
     const st = this.data.state;
     if (!st) return false;
+    const touched = this.touchedHere();
     const me = this.me()?.member ?? null;
     const info = this.tickRows(st);
     const up = (t: Ticks) => reconcile(t, info, me, st.head.seq);
@@ -3322,7 +3339,7 @@ class Dashboard {
       if (me) this.ticksOf(me);
     }
     this.storeSynced({ rev, base: server, off });
-    if (ticksText(next) === ticksText(before)) return false;
+    if (ticksText(next) === ticksText(before)) return !touched && this.touchedHere();
     this.ticks = next;
     this.writeTicks(next);
     return true;
@@ -3341,7 +3358,7 @@ class Dashboard {
   private async caughtUp(text: string | null): Promise<boolean> {
     const head = parseTicks(text)?.head ?? 0;
     if (!this.data.state || head <= this.data.state.head.seq) return true;
-    if (await this.data.pull()) this.render();
+    if (await this.data.pull()) this.still("view", () => this.render());
     return !!this.data.state && head <= this.data.state.head.seq;
   }
 
@@ -3411,6 +3428,7 @@ class Dashboard {
     this.tokenWorks = false;
     this.tickUndo = null;
     this.tickPulled = false;
+    this.forgetTouched();
     this.hideToast();
   }
 
@@ -3575,7 +3593,7 @@ class Dashboard {
         this.recapMem = false;
       }
     }
-    return this.recapMem && this.hasTicked();
+    return this.recapMem && this.touchedHere();
   }
 
   private setRecap(on: boolean): void {
@@ -3587,20 +3605,26 @@ class Dashboard {
     }
     const st = this.data.state;
     if (st) this.renderHistory(st);
-    this.say(on ? "History in full colour." : "Seen rows in grey.");
+    this.say(on ? "Ticks off: every row in full colour." : "Ticks on: seen rows in grey.");
   }
 
-  /** On History's title line once the person ticks: "Recap" shows everything in full colour with no ticks (pressed),
-   * and back. One small button, so the list never moves when it appears. */
+  /** On History's title line once the person ticked in this group: a small "Ticks" switch, on by default. Off, every
+   * row is in full colour with no tick circles (a recap); on again, seen rows go back to grey. Small, so the list never
+   * moves when it appears. */
   private recapButton(): HTMLElement | null {
-    if (!this.hasTicked()) return null;
-    const on = this.recap;
+    if (!this.touchedHere()) return null;
+    const on = !this.recap;
     const b = h(
       "button",
-      { class: "btn recap-btn", attrs: { type: "button", "aria-pressed": String(on), title: on ? "Back to seen rows in grey" : "Everything in full colour, no ticks: a recap" } },
-      "Recap",
+      { class: "tick-switch", attrs: { type: "button", role: "switch", "aria-checked": String(on), title: on ? "Hide ticks: every row in full colour" : "Show ticks: seen rows in grey" } },
+      h("span", { class: "ts-track", attrs: { "aria-hidden": "true" } }, h("span", "ts-knob")),
+      h("span", "ts-l", "Ticks"),
     );
-    b.addEventListener("click", () => this.setRecap(!this.recap));
+    b.addEventListener("click", () => {
+      const kept = document.activeElement === b; // the keyboard (or a click that focused it) is on it: it stays there
+      this.setRecap(!this.recap);
+      if (kept) this.historyEl.querySelector<HTMLElement>(".hist-head .tick-switch")?.focus({ preventScroll: true });
+    });
     return b;
   }
 
@@ -3778,7 +3802,7 @@ class Dashboard {
     }
     replaceKids(this.historyEl, ...kids);
     focusBack();
-    this.historyEl.classList.toggle("untouched", !this.hasTicked()); // no grey before the person's first tick
+    this.historyEl.classList.toggle("untouched", !this.touchedHere()); // no grey before the person's first tick in this group
     this.historyEl.classList.toggle("recap", this.recap); // all in colour, no ticks: a recap
     this.afterHistory();
   }
@@ -3854,13 +3878,26 @@ class Dashboard {
   }
 
   private seenLineEl(): HTMLElement {
-    // on the seam between two rows, taking no room of its own: it can move without moving them
+    // between two rows, in a gap of its own, so it never sits on a card's edge
     return h("p", "seen-line", h("span", "seen-tab", pencilTick("seen-tick"), h("span", "seen-l", "You've seen up to here")), pencilLine());
   }
 
   /** the first-use line stays for the visit it was shown in: taking it away on the first tick would move the list */
   private hintThisVisit: boolean | null = null;
   private tickedOnceMem = false;
+  /** the person ticked in this group (web/ticks.ts tickedInGroup); once true, it stays so for this page, until the
+   * ticks here stop being theirs (Unlink, someone else signed in, either in another tab too): forgetTouched */
+  private touchedMem = false;
+  private touchedHere(): boolean {
+    if (this.touchedMem) return true;
+    this.touchedMem = tickedInGroup(loadGroup(this.data.group));
+    return this.touchedMem;
+  }
+  /** The ticks here are no longer the person's: nothing is grey and there is no switch until whoever is here ticks. */
+  private forgetTouched(): void {
+    this.touchedMem = false;
+    this.historyEl.classList.add("untouched");
+  }
   private hasTicked(): boolean {
     if (this.tickedOnceMem) return true;
     try {
@@ -3880,6 +3917,7 @@ class Dashboard {
   }
   private tickedOnce(): void {
     this.tickedOnceMem = true;
+    this.touchedMem = true;
     this.historyEl.classList.remove("untouched");
     try {
       localStorage.setItem(TICKED_ONCE_KEY, "1");
@@ -3936,18 +3974,78 @@ class Dashboard {
     this.say(`Ticked off ${plural(seqs.length, "row", "rows")}. ${this.tickToken() ? "Only you see them." : "Only on this phone."}`);
   }
 
-  /** Draw again with the list standing still: the row that was tapped (else the first one on screen) stays exactly
-   * where it was, whatever came or went above it. */
-  private still(seq: number | "all", draw: () => void): void {
+  /** Draw again with the list standing still: one row stays exactly where it was on screen, whatever came or went
+   * above it (a row, the seen line and its gap). Which row: the one tapped (`seq`, the finger is on it); "all", the
+   * first one on screen ("Tick off all", over the list); "view", the one nearest the middle of the screen, where the
+   * eyes most likely are when the change comes from elsewhere (another tab, another device, a new row in the record),
+   * else the next nearest that is still there after (a row can drop off the first page).
+   *
+   * "view" keeps nothing when the person isn't reading History (the middle of the screen is off it: the header, the
+   * balances, History on another tab) or hasn't scrolled at all: there, as browsers do, what comes in pushes the page
+   * down, and the top of the page stays. On a wide screen History is the column kept still.
+   *
+   * At the foot of the page there is nothing more to scroll down to: the room is made under the page (roomFor). At
+   * the very top there is no such way: a row under a line that went away (an Undo near the top) moves up by what the
+   * page can't scroll back, 32 px at most. Rows on screen on the other side of a line that moved move by its gap:
+   * only one row can stay put. */
+  private still(seq: number | "all" | "view", draw: () => void): void {
     const rows = () => [...this.historyEl.querySelectorAll<HTMLElement>(".trow")];
-    const ref = rows().find((w) => (seq === "all" ? w.getBoundingClientRect().bottom > 0 : w.dataset.seq === String(seq)));
-    const top = ref?.getBoundingClientRect().top;
+    const vh = window.innerHeight;
+    const box = (w: HTMLElement) => w.getBoundingClientRect();
+    // a row inside an opened run of imports has the run's own seq when it is its first: told apart by where it sits
+    const key = (w: HTMLElement) => `${w.dataset.seq}${w.parentElement?.closest(".trow") ? "/in" : ""}`;
+    let refs: HTMLElement[];
+    if (seq === "all" || seq === "view") {
+      const onScreen = rows().filter((w) => {
+        const r = box(w);
+        return r.height > 0 && r.bottom > 0 && r.top < vh;
+      });
+      const hist = box(this.historyEl);
+      const reading = window.scrollY > 0 && hist.top <= vh / 2 && hist.bottom >= vh / 2;
+      const mid = (w: HTMLElement) => Math.abs((box(w).top + box(w).bottom) / 2 - vh / 2);
+      refs = seq === "all" ? onScreen : reading ? onScreen.sort((a, b) => mid(a) - mid(b)) : [];
+    } else refs = rows().filter((w) => w.dataset.seq === String(seq)).slice(0, 1);
+    const tops = new Map(refs.map((w) => [w, box(w).top]));
     draw();
-    const now = ref && rows().find((w) => w.dataset.seq === ref.dataset.seq);
-    if (!now || top === undefined) return;
-    const moved = now.getBoundingClientRect().top - top;
-    if (Math.abs(moved) >= 1) window.scrollBy({ top: moved, behavior: "instant" });
+    const after = new Map<string, HTMLElement>();
+    for (const w of rows()) if (!after.has(key(w))) after.set(key(w), w);
+    const ref = refs.find((w) => after.has(key(w)));
+    if (!ref) return;
+    const moved = box(after.get(key(ref))!).top - tops.get(ref)!;
+    if (Math.abs(moved) < 1) return;
+    if (moved > 0) this.roomFor(moved);
+    window.scrollBy({ top: moved, behavior: "instant" });
   }
+
+  /** Room under the page for still(): enough to scroll `down` further. Added at the foot of the page, and taken away
+   * again as soon as that moves nothing on screen: once the page is scrolled back up by at least as much (roomGone). */
+  private readonly roomEl = h("div", { class: "still-room", attrs: { "aria-hidden": "true", hidden: "" } });
+  private roomWatched = false;
+  private roomFor(down: number): void {
+    const vh = window.innerHeight;
+    const left = () => document.documentElement.scrollHeight - vh - window.scrollY;
+    if (left() >= down) return;
+    const room = this.roomEl;
+    const had = room.hidden ? 0 : room.offsetHeight;
+    room.hidden = false;
+    // first more than enough (on a page shorter than the screen, part of it only fills the screen), then cut to fit
+    const big = had + Math.ceil(down) + vh;
+    room.style.height = `${big}px`;
+    room.style.height = `${Math.max(0, big - Math.floor(left() - down))}px`;
+    if (this.roomWatched) return;
+    this.roomWatched = true;
+    window.addEventListener("scroll", this.roomGone, { passive: true });
+  }
+  /** The room goes when the page, without it, still reaches where it is scrolled to: nothing on screen moves then. */
+  private readonly roomGone = (): void => {
+    const room = this.roomEl;
+    if (room.hidden) return;
+    if (window.scrollY > document.documentElement.scrollHeight - room.offsetHeight - window.innerHeight) return;
+    room.hidden = true;
+    room.style.height = "";
+    window.removeEventListener("scroll", this.roomGone);
+    this.roomWatched = false;
+  };
 
   private undoTick(): void {
     const u = this.tickUndo;
