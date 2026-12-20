@@ -1,10 +1,10 @@
 // /g/<group>#<view key>: the verified dashboard.
 import { rateText } from "../src/core/show.ts";
-import type { CryptoWay, Currency, EventBodyOf, Member, MemberId, Net, OpenRequest, PayVia, PayWay, Share, SignedEvent, State, Transfer, UnsignedEvent } from "../src/core/types.ts";
+import type { CryptoWay, Currency, Day, Entry, EventBodyOf, Member, MemberId, Net, OpenRequest, PayVia, PayWay, Share, SignedEvent, State, Transfer, UnsignedEvent } from "../src/core/types.ts";
 import { applyEvent, groupFingerprint, ledgerFingerprint, membershipLog } from "../src/core/chain.ts";
 import { b64, canonical, nameKey, unb64 } from "../src/core/codec.ts";
 import { ed25519PublicKey } from "../src/core/crypto.ts";
-import { allConverted, autoFx, autoTarget, marketDays, marketRate, notConverted, nothingConverts, viewIn, type DayTables, type MarketTable, type ViewIn } from "../src/core/convert.ts";
+import { allConverted, autoFx, autoTarget, isAutoRate, marketDays, marketRate, notConverted, nothingConverts, viewIn, type DayTables, type MarketTable, type ViewIn } from "../src/core/convert.ts";
 import { dayRange } from "../src/core/show.ts";
 import { balances, cashLots, mainCurrencyOf, mergeNet, simplify } from "../src/core/ledger.ts";
 import { apportion, convertMinor, parseAmount } from "../src/core/money.ts";
@@ -92,6 +92,9 @@ import { TabPanel, type TabHost } from "./tab.ts";
 import { standLabel, viewCurrencies } from "./stats.ts";
 import { SPLIT4, choiceOf, homeSummary, otherOf, split4, split4Label, standingText, tabMemo, type Split4 } from "./tab-view.ts";
 import { SPLIT_MODES, amountText, readAs, shareWeight, splitByAmounts, splitByShares, stepShares, typedAmount, type SplitMode, type SplitRow } from "./split.ts";
+import { EntryEditor, FieldProblem, lockedMoney, peekAmount, readAmount, showProblem, textOf, type FixOf } from "./entry-edit.ts";
+import { dayField, type DayField } from "./day-field.ts";
+import { endProblem, fixedExpense, goneText, isEven, locksOf, ratesAfter, unchanged, type AutoRate, type MoneyFix } from "./fix.ts";
 import { TICK_KEY, TICK_SYNC_KEY, adoptTicks, compact, mergeSynced, parseTicks, reconcile, seenLine, startTicks, tickAll, tickDelta, tickTargets, ticker, ticksText, undoTicks, unionTicks, withTicks, type TickRow, type Ticks } from "./ticks.ts";
 
 const HISTORY_PAGE = 30;
@@ -219,7 +222,10 @@ const HISTORY_VIEW_KEY = "chit:history-view";
 /** The add form, built once per signed-in person; `refresh` brings its lists up to date without touching what is typed. */
 interface AddForm {
   det: HTMLDetailsElement;
+  /** what the card opens to (a fix puts it into the entry's card instead) */
+  body: HTMLElement;
   desc: HTMLInputElement;
+  save: HTMLButtonElement;
   refresh: (st: State) => void;
 }
 
@@ -355,6 +361,30 @@ class Dashboard {
   private readonly open = new Set<number>();
   /** imported-entry groups the person opened, by their newest seq */
   private readonly openGroups = new Set<number>();
+  /** Fix and Delete on an opened History card (web/entry-edit.ts): what is open there and typed survives a redraw */
+  private readonly editor = new EntryEditor({
+    state: () => this.data.state,
+    me: () => {
+      const st = this.data.state;
+      return st && !st.closed && this.data.ok ? (this.me()?.member ?? null) : null;
+    },
+    sign: (make, step) => this.signFresh(make, step),
+    expenseForm: (me, fix) => {
+      const f = this.buildAdd(me, fix);
+      return { el: f.body, first: f.desc, save: f.save, refresh: f.refresh };
+    },
+    ratesFor: (e, currency, day, step) => this.fixRates(e, currency, day, step),
+    rateLine: (st, e, currency, amount, day, again) => this.fixRateLine(st, e, currency, amount, day, again),
+    noRate: NO_RATE_NOW,
+    dayWord,
+    open: this.open,
+    redraw: (seq) => {
+      const st = this.data.state;
+      if (st) this.still(seq, () => this.renderHistory(st));
+    },
+    jump: (seq) => this.jump(seq),
+    say: (text) => this.say(text),
+  });
   private rec: { key: string; url: string; json: string; file: string; size: number } | null = null;
   /** why "trust the server's record" did not switch to it (acceptCurrent's answer), shown in the red banner */
   private acceptWhy: string | null = null;
@@ -668,6 +698,39 @@ class Dashboard {
     return `≈ ${money(got.converted, got.fx.to)} at ${day === localDay(new Date()) ? "today's market rate" : `the market rate of ${fmtDay(day)}`}`;
   }
 
+  /** A fix on the page: whether its day's market rate is looked up (as for a new entry: web/fix.ts ratesAfter), the
+   * table asked fresh before the passkey, as the add form does. */
+  private async fixRates(e: Entry, currency: Currency, day: Day, step: (t: string) => void): Promise<{ tried: boolean; auto: (st: State) => AutoRate }> {
+    const st0 = this.data.state;
+    const r = ratesAfter(e.body, currency, day);
+    const tried = !!st0 && this.autoRateOn && r.fresh && !r.kept.length && !!autoTarget(st0, { currency });
+    let table: MarketTable | null = null;
+    if (tried) {
+      step("Getting that day's market rate…");
+      table = await this.tableFor(day);
+    }
+    return { tried, auto: (st) => (c, amount, d) => this.autoFor(st, c, amount, d, table)?.fx };
+  }
+
+  /** What a fixed entry comes to in the main currency before signing: at the rate it keeps, or the one looked up. */
+  private fixRateLine(st: State, e: Entry, currency: Currency, amount: number | null, day: Day, again: () => void): string {
+    const r = ratesAfter(e.body, currency, day);
+    if (r.fresh && !r.kept.length) {
+      const line = this.autoLine(st, currency, amount, day, again);
+      // the old rate was of the old day (or currency): it goes, and the person sees that before signing
+      if (line || !e.body.fx?.length || !autoTarget(st, { currency })) return line;
+      return `No market rate known here for ${fmtDay(day)}: it saves without a rate and shows at that day's rate.`;
+    }
+    const f = r.kept[0];
+    if (!f || amount === null || f.charged !== undefined || f.lots?.length) return "";
+    try {
+      const v = convertMinor(amount, currency, f.to, f.rate);
+      return `≈ ${money(v, f.to)} at ${isAutoRate(f) ? `the market rate of ${fmtDay(day)}, as before` : `the rate given with it (${f.source}), kept`}`;
+    } catch {
+      return "";
+    }
+  }
+
   /** The table of `day` for the automatic rate: asked fresh from the server (today's may have moved since the page
    * loaded), within RATE_BUDGET_MS; a past day's kept one is used as it is. null: none, or no answer in time (the
    * entry is then signed without a rate). */
@@ -955,6 +1018,13 @@ class Dashboard {
 
   /** Build, sign (one passkey check), check locally, post. Returns the accepted event. `proofFor`: with a delegate that
    * adds the person's pasted connector link, its proof for exactly that delegate (made before the passkey tap). */
+  /** A fix or a delete: checked on the record as it is right now, so what changed meanwhile is said before any passkey. */
+  private async signFresh(make: (st: State) => EventBodyOf, step: (t: string) => void): Promise<SignedEvent> {
+    step("Getting the latest entries…");
+    if (await this.data.pullNow()) this.render();
+    return this.sign(make, step);
+  }
+
   private async sign(make: (st: State) => EventBodyOf, step: (t: string) => void, proofFor?: (ev: UnsignedEvent) => Promise<string>): Promise<SignedEvent> {
     const me = this.me();
     if (!me) throw new Error("Your passkey isn't linked on this phone. Use “This is me” first.");
@@ -1590,18 +1660,31 @@ class Dashboard {
     this.addEl.scrollIntoView({ behavior: motion(), block: "start" });
   }
 
-  private buildAdd(me: MemberId): AddForm {
+  /** The add form. `fix`: opened on an entry instead, to save a correction of it (web/entry-edit.ts): its values filled
+   * in, ids of its own ("fix-…"), and what it can't represent kept as it is and said (web/fix.ts). */
+  private buildAdd(me: MemberId, fix?: FixOf): AddForm {
     const today = () => localDay(new Date());
-    const desc = h("input", { class: "input", attrs: { id: "add-desc", type: "text", maxlength: "120", placeholder: "Taxi to the airport", autocomplete: "off", enterkeyhint: "next" } });
-    const amt = h("input", { class: "input amt-in", attrs: { id: "add-amt", type: "text", inputmode: "decimal", placeholder: "0.00", autocomplete: "off", enterkeyhint: "go" } });
-    const cur = h("select", { class: "select", attrs: { id: "add-cur", "aria-label": "Currency" } });
-    const payer = h("select", { class: "select", attrs: { id: "add-payer" } });
-    const kind = h("select", { class: "select", attrs: { id: "add-kind" } }, ...KINDS.map(([k]) => h("option", { attrs: { value: k } }, capital(k))));
+    const at = fix ? "fix" : "add";
+    const old = fix?.entry.body;
+    const locks = fix ? locksOf(fix.entry) : null;
+    // the record takes 200 characters; an assistant's description may be longer than the form's own 120
+    const desc = h("input", { class: "input", attrs: { id: `${at}-desc`, type: "text", maxlength: fix ? "200" : "120", placeholder: "Taxi to the airport", autocomplete: "off", enterkeyhint: "next" } });
+    const amt = h("input", { class: "input amt-in", attrs: { id: `${at}-amt`, type: "text", inputmode: "decimal", placeholder: "0.00", autocomplete: "off", enterkeyhint: "go" } });
+    const cur = h("select", { class: "select", attrs: { id: `${at}-cur`, "aria-label": "Currency" } });
+    const payer = h("select", { class: "select", attrs: { id: `${at}-payer` } });
+    const kind = h("select", { class: "select", attrs: { id: `${at}-kind` } }, ...KINDS.map(([k]) => h("option", { attrs: { value: k } }, capital(k))));
     kind.value = "other";
+    if (old) {
+      // a kind of its own ("museum"), or none at all, stays as it was unless another is picked
+      if (old.kind === undefined) kind.prepend(h("option", { attrs: { value: "" } }, "None"));
+      else if (!KINDS.some(([k]) => k === old.kind)) kind.append(h("option", { attrs: { value: old.kind } }, capital(old.kind)));
+      kind.value = old.kind ?? "";
+    }
     // the day as people say it ("Today", "Tue 8 Dec") on a field that opens the phone's own date picker; the real
     // date input lies over it, invisible, so a tap anywhere on the field reaches it
-    const day = h("input", { class: "date-native", attrs: { id: "add-day", type: "date", value: today() } });
-    const dayFace = h("span", { class: "date-face", attrs: { "aria-hidden": "true" } }, "Today");
+    const day = h("input", { class: "date-native", attrs: { id: `${at}-day`, type: "date", value: old?.date ?? today() } });
+    const dayFace = h("span", { class: "date-face", attrs: { "aria-hidden": "true" } }, old ? dayWord(old.date) : "Today");
+    const dayOr = () => (/^\d{4}-\d{2}-\d{2}$/.test(day.value) ? day.value : (old?.date ?? today()));
     const dayBox = h("span", "date-box", icon("calendar", "icon sm"), dayFace, day);
     day.addEventListener("click", () => {
       try {
@@ -1610,11 +1693,11 @@ class Dashboard {
         /* already open, or not allowed here: the input still takes the tap */
       }
     });
-    const chips = h("div", { class: "chips", attrs: { id: "add-split", role: "group", "aria-labelledby": "add-split-l" } });
+    const chips = h("div", { class: "chips", attrs: { id: `${at}-split`, role: "group", "aria-labelledby": `${at}-split-l` } });
     // two people (a tab; with TAB_WRITES, a group of two): four plain choices in place of "Paid by" and the chips
     let choice: Split4 = "me-even";
     let two: { other: MemberId; name: string } | null = null;
-    const seg4 = h("div", { class: "split4", attrs: { id: "add-split4", role: "radiogroup", "aria-label": "Who paid, and how it splits" } });
+    const seg4 = h("div", { class: "split4", attrs: { id: `${at}-split4`, role: "radiogroup", "aria-label": "Who paid, and how it splits" } });
     const drawSeg4 = () => {
       replaceKids(
         seg4,
@@ -1654,18 +1737,18 @@ class Dashboard {
     const typed: Record<"shares" | "amounts", Map<MemberId, string>> = { shares: new Map(), amounts: new Map() };
     const modeSeg = h(
       "div",
-      { class: "seg split-mode", attrs: { id: "add-mode", role: "group", "aria-labelledby": "add-split-l" } },
+      { class: "seg split-mode", attrs: { id: `${at}-mode`, role: "group", "aria-labelledby": `${at}-split-l` } },
       ...SPLIT_MODES.map(([v, label]) => h("button", { class: "seg-btn", attrs: { type: "button", "data-mode": v, "aria-pressed": String(v === mode) }, onclick: () => setMode(v) }, label)),
     );
-    const rowsEl = h("div", { class: "sp-rows", attrs: { id: "add-rows", role: "group", "aria-labelledby": "add-split-l", hidden: "" } });
-    const otherWay = h("button", { class: "linkish small", attrs: { type: "button", id: "add-other-way" }, onclick: () => setMode("shares") }, "Split by shares or amounts");
+    const rowsEl = h("div", { class: "sp-rows", attrs: { id: `${at}-rows`, role: "group", "aria-labelledby": `${at}-split-l`, hidden: "" } });
+    const otherWay = h("button", { class: "linkish small", attrs: { type: "button", id: `${at}-other-way` }, onclick: () => setMode("shares") }, "Split by shares or amounts");
     // AUTO_RATE: what it comes to in the main currency at the day's market rate, before signing
-    const autoEl = h("p", { class: "add-auto", attrs: { id: "add-auto", "aria-live": "polite" } });
+    const autoEl = h("p", { class: "add-auto", attrs: { id: `${at}-auto`, "aria-live": "polite" } });
     // "12,500" in a currency with three decimals: which of the two it was taken as, before signing
-    const readEl = h("p", { class: "add-auto", attrs: { id: "add-read", "aria-live": "polite", hidden: "" } });
+    const readEl = h("p", { class: "add-auto", attrs: { id: `${at}-read`, "aria-live": "polite", hidden: "" } });
     const moreSum = h("span", "more-sum");
-    const splitField = h("div", "field split-field", h("div", "split-head", h("span", { class: "field-l", attrs: { id: "add-split-l" } }, "Split"), modeSeg), chips, rowsEl, each, h("p", "add-hint", "A receipt with items? Tell your assistant."));
-    const payerField = h("label", { class: "field", attrs: { for: "add-payer" } }, h("span", null, "Paid by"), h("span", "sel", payer));
+    const splitField = h("div", "field split-field", h("div", "split-head", h("span", { class: "field-l", attrs: { id: `${at}-split-l` } }, "Split"), modeSeg), chips, rowsEl, each, h("p", "add-hint", "A receipt with items? Tell your assistant."));
+    const payerField = h("label", { class: "field", attrs: { for: `${at}-payer` } }, h("span", null, "Paid by"), h("span", "sel", payer));
     // the four choices sit right under the amount (no fold to open); the split's line goes with them
     const seg4Field = h("div", { class: "field split4-field", attrs: { hidden: "" } }, seg4, otherWay);
     const moreBody = h(
@@ -1674,8 +1757,8 @@ class Dashboard {
       h(
         "div",
         "add-row",
-        h("label", { class: "field", attrs: { for: "add-day" } }, h("span", null, "Day"), dayBox),
-        h("label", { class: "field", attrs: { for: "add-kind" } }, h("span", null, "Category"), h("span", "sel", kind)),
+        h("label", { class: "field", attrs: { for: `${at}-day` } }, h("span", null, "Day"), dayBox),
+        h("label", { class: "field", attrs: { for: `${at}-kind` } }, h("span", null, "Category"), h("span", "sel", kind)),
       ),
       splitField,
     );
@@ -1686,8 +1769,8 @@ class Dashboard {
       moreBody,
     );
     const status = statusLine();
-    status.id = "add-status";
-    const btn = button("Add with my passkey", "btn primary", "key");
+    status.id = `${at}-status`;
+    const btn = button(fix ? "Save with my passkey" : "Add with my passkey", "btn primary", "key");
     const det = h("details", "card add-card");
     det.addEventListener("toggle", () => this.root.classList.toggle("adding", det.open));
 
@@ -1704,7 +1787,20 @@ class Dashboard {
         return null;
       }
     };
-    const people = () => this.data.state?.members.filter((m) => m.removed_seq === null) ?? [];
+    // a fix keeps whoever the entry names, someone removed since too (the record allows that)
+    const named = new Set(old ? [...old.paid, ...old.owed].map((s) => s.m) : []);
+    const people = () => this.data.state?.members.filter((m) => m.removed_seq === null || named.has(m.id)) ?? [];
+    // a fix opens on the entry: its amount, who is in, and how it splits
+    if (old) amt.value = typedAmount(old.total, old.currency);
+    if (old && !locks?.money) {
+      for (const m of people()) picked.set(m.id, old.owed.some((s) => s.m === m.id));
+      // shares that aren't even, or (for two) all of it on the one who paid, are typed out as amounts
+      const self = old.owed.length === 1 && old.owed[0]!.m === old.paid[0]!.m && people().length === 2;
+      if (!isEven(old.owed) || self) {
+        mode = "amounts";
+        for (const s of old.owed) typed.amounts.set(s.m, typedAmount(s.amt, old.currency));
+      }
+    }
     const rowsOf = (k: "shares" | "amounts"): SplitRow[] => people().map((m) => ({ m: m.id, text: typed[k].get(m.id) ?? "" }));
     const rowInput = (m: MemberId) => rowsEl.querySelector<HTMLInputElement>(`[data-m="${m}"] .sp-in`);
     const setRow = (m: MemberId, text: string) => {
@@ -1728,7 +1824,7 @@ class Dashboard {
       replaceKids(
         rowsEl,
         ...list.map((m, i) => {
-          const id = `add-sp-${m.id}`;
+          const id = `${fix ? "fix" : "add"}-sp-${m.id}`; // (`at` here is where the typing was)
           const last = i === list.length - 1;
           const box = h("input", { class: "sp-in", attrs: { id, type: "text", inputmode: "decimal", autocomplete: "off", maxlength: "20", enterkeyhint: last ? "done" : "next", placeholder: k === "shares" ? "0" : typedAmount(0, cur.value || "USD") } });
           box.value = typed[k].get(m.id) ?? "";
@@ -1767,6 +1863,8 @@ class Dashboard {
       // for two it sits under the amount, where the four choices were; else in the fold
       if (two && splitField.parentElement === moreBody) seg4Field.after(splitField);
       else if (!two && splitField.parentElement !== moreBody) moreBody.append(splitField);
+      // a fix whose money stays as it is: no split to show (the card above has it)
+      if (locks?.money) seg4Field.hidden = splitField.hidden = true;
       // the one line on what it comes to goes with whichever split is shown
       if (four && each.parentElement !== seg4Field) otherWay.before(each);
       else if (!four && each.parentElement !== splitField) rowsEl.after(each);
@@ -1851,7 +1949,7 @@ class Dashboard {
       const ids = pickedIds();
       const st = this.data.state;
       const who = mode !== "even" ? (mode === "shares" ? "By shares" : "By amounts") : !ids.length ? "Nobody" : ids.length === all ? "Split evenly" : st ? andList(ids.map((m) => nameOf(st, m))) : `${ids.length} people`;
-      const d = /^\d{4}-\d{2}-\d{2}$/.test(day.value) ? dayWord(day.value) : "Today";
+      const d = dayWord(dayOr());
       dayFace.textContent = d;
       moreSum.textContent = `${d} · ${capital(kind.value)} · ${who}`;
       const total = amountOf();
@@ -1865,8 +1963,7 @@ class Dashboard {
           const theirs = sh.find((x) => x.m === two!.other)?.amt ?? 0;
           replaceKids(each, "Your share ", h("span", "amt-txt", money(mine, cur.value)), ` · ${two.name}'s `, h("span", "amt-txt", money(theirs, cur.value)));
         }
-        const date2 = /^\d{4}-\d{2}-\d{2}$/.test(day.value) ? day.value : today();
-        const line2 = st ? this.autoLine(st, cur.value, total, date2, summarize) : "";
+        const line2 = st ? rateLine(st, total, dayOr()) : "";
         autoEl.textContent = line2;
         autoEl.hidden = !line2;
         return;
@@ -1881,8 +1978,7 @@ class Dashboard {
       } else {
         replaceKids(each, ids.length ? "Split evenly between the people picked." : "Pick at least one person.");
       }
-      const date = /^\d{4}-\d{2}-\d{2}$/.test(day.value) ? day.value : today();
-      const line = st ? this.autoLine(st, cur.value, total, date, summarize) : "";
+      const line = st ? rateLine(st, total, dayOr()) : "";
       autoEl.textContent = line;
       autoEl.hidden = !line;
     };
@@ -1926,8 +2022,8 @@ class Dashboard {
 
     let listKey = "";
     const refresh = (st: State) => {
-      const live = st.members.filter((m) => m.removed_seq === null);
-      const own = this.leadCurrency(st);
+      const live = st.members.filter((m) => m.removed_seq === null || named.has(m.id));
+      const own = old?.currency ?? this.leadCurrency(st);
       const curs = [...new Set([...this.currencies(st), ...(own ? [own] : []), "USD", "EUR"])];
       const lead = own || curs[0]!;
       const key = JSON.stringify([live.map((m) => [m.id, m.name]), curs]);
@@ -1946,7 +2042,7 @@ class Dashboard {
         const option = (c: Currency) => h("option", { attrs: { value: c } }, c);
         replaceKids(cur, ...curs.map(option), h("optgroup", { attrs: { label: "All currencies" } }, ...CURRENCIES.filter((c) => !curs.includes(c)).map(option)));
         cur.value = ownPick ? keepCur : (curSet = lead);
-        const keepPayer = payer.value || me;
+        const keepPayer = payer.value || old?.paid[0]!.m || me;
         replaceKids(payer, ...live.map((m) => h("option", { attrs: { value: m.id } }, m.id === me ? `${m.name} (you)` : m.name)));
         payer.value = live.some((m) => m.id === keepPayer) ? keepPayer : me;
         replaceKids(
@@ -1954,7 +2050,7 @@ class Dashboard {
           ...live.map((m) =>
             h(
               "button",
-              { class: "pchip", attrs: { type: "button", "aria-pressed": String(picked.get(m.id) ?? true), "data-m": m.id } },
+              { class: "pchip", attrs: { type: "button", "aria-pressed": String(picked.get(m.id) ?? !old), "data-m": m.id } },
               avatar(st, m.id),
               h("span", "pchip-n", m.name),
               icon("check", "icon pchip-tick"),
@@ -1973,14 +2069,6 @@ class Dashboard {
       summarize();
     };
 
-    /** A problem with one field: it is marked, and the person is taken to it. */
-    class FieldProblem extends Error {
-      readonly field: HTMLElement;
-      constructor(field: HTMLElement, message: string) {
-        super(message);
-        this.field = field;
-      }
-    }
     const evenSplit = (total: number): Share[] => {
       const picks = pickedIds();
       if (!picks.length) throw new FieldProblem(chips, "Pick at least one person to split it with.");
@@ -2007,6 +2095,7 @@ class Dashboard {
     /** the entry just like this one the person was told about: a second tap adds it all the same */
     let twinOk = 0;
     btn.addEventListener("click", () => {
+      if (fix) return saveFix();
       for (const el of [desc, amt, chips, ...rowsEl.querySelectorAll(".sp-in")]) clearBad(el);
       void runBusy(
         btn,
@@ -2096,26 +2185,102 @@ class Dashboard {
       );
     });
 
-    det.append(
-      h("summary", null, h("span", "plus-dot", icon("plus", "icon sm")), h("span", null, "Add an expense")),
-      h(
-        "div",
-        "add-body",
-        h("label", { class: "field", attrs: { for: "add-desc" } }, h("span", null, "What was it?"), desc),
-        h(
-          "div",
-          "add-row add-money",
-          h("div", "field", h("label", { class: "field-l", attrs: { for: "add-amt" } }, "Amount"), h("div", "amt-box", amt, h("span", "sel cur-sel", cur))),
-          payerField,
-        ),
-        readEl,
-        seg4Field,
-        autoEl,
-        more,
-        h("div", "add-actions", btn, status),
-      ),
+    // a fix: the parts the add form has no field for, and its own way to save
+    const fixed = fix && old ? this.fixParts(fix, old, desc) : null;
+    const saveFix = () => {
+      if (!fix || !fixed) return;
+      const e = fix.entry;
+      for (const el of [desc, amt, chips, ...rowsEl.querySelectorAll(".sp-in"), ...fixed.fields]) clearBad(el);
+      void runBusy(
+        btn,
+        status,
+        async (step) => {
+          const text = fixed.desc();
+          if (!text) throw new FieldProblem(desc, "Say what it was first.");
+          const date = dayOr();
+          const last = fixed.end?.day();
+          const off = last === undefined ? null : endProblem(date, last);
+          if (off) throw new FieldProblem(fixed.end!.input, off);
+          let money: MoneyFix | undefined;
+          if (!locks?.money) {
+            const c = cur.value;
+            const total = readAmount(amt, c);
+            const four = two && mode === "even" ? split4(choice, me, two.other, total) : null;
+            const owed = four ? four.owed : mode === "even" ? evenSplit(total) : rowSplit(total, c);
+            money = { currency: c, total, paid: [{ m: four ? four.paid[0]!.m : payer.value, amt: total }], owed, evenly: mode === "even" };
+          }
+          const change = { desc: text, date, ...(last === undefined ? {} : { end_date: last }), kind: kind.value, place: fixed.place(), note: fixed.note(), ...(money ? { money } : {}) };
+          if (unchanged(e, fixedExpense(e, me, change, () => undefined))) throw new Error("Nothing changed yet, so there is nothing to sign.");
+          const { tried, auto } = await this.fixRates(e, money?.currency ?? e.body.currency, date, step);
+          const saved = await this.signFresh((st) => {
+            // on the record as it is now: never a correction of an entry that changed or went meanwhile
+            const gone = goneText(st, e.seq, me, (m) => nameOf(st, m));
+            if (gone) throw new Error(gone.text);
+            return { type: "expense", body: fixedExpense(e, me, change, auto(st)) };
+          }, step);
+          fix.done(saved.seq, tried && saved.type === "expense" && !saved.body.fx?.length ? ` ${NO_RATE_NOW}` : "");
+        },
+        (err) => {
+          if (err instanceof FieldProblem) {
+            showProblem(err, status);
+            if (err.field === chips) chips.querySelector<HTMLElement>(".pchip")?.focus();
+          }
+          setLabel(btn, err instanceof StaleError ? "Save again" : "Save with my passkey");
+          return describeError(err);
+        },
+      );
+    };
+    const rateLine = (st: State, total: number | null, date: string) =>
+      fix ? this.fixRateLine(st, fix.entry, cur.value, total, date, summarize) : this.autoLine(st, cur.value, total, date, summarize);
+
+    const moneyRow =
+      old && locks?.money
+        ? lockedMoney(money(old.total, old.currency), locks.money)
+        : h(
+            "div",
+            "add-row add-money",
+            h("div", "field", h("label", { class: "field-l", attrs: { for: `${at}-amt` } }, "Amount"), h("div", "amt-box", amt, old && locks?.currency ? h("span", "cur-fixed", old.currency) : h("span", "sel cur-sel", cur))),
+            payerField,
+          );
+    const body = h(
+      "div",
+      "add-body",
+      h("label", { class: "field", attrs: { for: `${at}-desc` } }, h("span", null, "What was it?"), desc),
+      moneyRow,
+      locks?.currency ? h("p", "add-hint", locks.currency) : null,
+      readEl,
+      seg4Field,
+      autoEl,
+      // a fix shows what is in the fold right away: the day is as likely to be wrong as the amount
+      fixed ? moreBody : more,
+      ...(fixed?.kids ?? []),
+      h("div", "add-actions", btn, fix?.cancel ?? null, status),
     );
-    return { det, desc, refresh };
+    // a fix: "Nothing changed yet" (or any other refusal) goes once something is changed
+    if (fix) for (const ev of ["input", "change"]) body.addEventListener(ev, () => btn.getAttribute("aria-busy") !== "true" && status.classList.contains("error") && setStatus(status, "", ""));
+    det.append(h("summary", null, h("span", "plus-dot", icon("plus", "icon sm")), h("span", null, "Add an expense")), body);
+    return { det, body, desc, save: btn, refresh };
+  }
+
+  /** What a fix adds to the add form: the last day of a stay, the place and the note (fields of their own), what it keeps
+   * as it is, and each typed text as it goes into the record (untouched: exactly what the entry says). */
+  private fixParts(fix: FixOf, old: FixOf["entry"]["body"], desc: HTMLInputElement) {
+    const place = h("input", { class: "input", attrs: { id: "fix-place", type: "text", maxlength: "120", autocomplete: "off" } }); // no example: it could pass for the entry's own
+    const note = h("textarea", { class: "input", attrs: { id: "fix-note", rows: "2", maxlength: "1000", autocomplete: "off" } });
+    const end = old.end_date !== undefined ? dayField("fix-end", old.end_date, dayWord, () => {}) : null;
+    return {
+      end,
+      fields: [place, note, ...(end ? [end.input] : [])],
+      desc: textOf(desc, old.desc, "The description", 200),
+      place: textOf(place, old.place, "The place", 120),
+      note: textOf(note, old.note, "The note", 1000),
+      kids: [
+        end ? h("label", { class: "field", attrs: { for: "fix-end" } }, h("span", null, "Last day"), end.box) : null,
+        h("label", { class: "field", attrs: { for: "fix-place" } }, h("span", null, "Place"), place),
+        h("label", { class: "field", attrs: { for: "fix-note" } }, h("span", null, "Note (everyone reads it)"), note),
+        fix.kept,
+      ],
+    };
   }
 
   private renderStanding(st: State, v: MoneyView, me: MemberId | null): void {
@@ -3408,6 +3573,7 @@ class Dashboard {
   }
 
   private renderHistory(st: State): void {
+    const focusBack = this.editor.holdFocus(); // before the rows are drawn: drawing them moves an open form
     const me = this.me()?.member ?? null;
     const is = ticker(this.freshTicks(st, me));
     const entryOf = new Map(st.entries.map((e) => [e.seq, e]));
@@ -3420,7 +3586,7 @@ class Dashboard {
       const share = e.body.owed.find((x) => x.m === me)?.amt ?? 0;
       return share > 0 ? `your share ${bare(share, e.body.currency)}` : null;
     };
-    const ctx: RowCtx = { ...this.rowCtx(st, me), owe };
+    const ctx: RowCtx = { ...this.rowCtx(st, me), owe, acts: (e) => this.editor.slot(st, e) };
     // each row under the day it happened (its own date; a note has none, so the day it was written), newest day
     // first; within a day, newest logged first
     type Row = HistRow;
@@ -3496,6 +3662,7 @@ class Dashboard {
       }
     }
     replaceKids(this.historyEl, ...kids);
+    focusBack();
     this.historyEl.classList.toggle("untouched", !this.hasTicked()); // no grey before the person's first tick
     this.historyEl.classList.toggle("recap", this.recap); // all in colour, no ticks: a recap
     this.afterHistory();
