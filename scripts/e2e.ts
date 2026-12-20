@@ -6,8 +6,10 @@
 // People: Ana (creates the group, invites on the dashboard with her passkey), Ben (joins), Cy (invited; her link is
 // re-issued, then she joins as the same member), Eli (invited, then cancelled), Dana (starts her own group with a
 // one-time create code). A fake Base node (JSON-RPC over node:http, in this process) stands in for the public one the
-// server looks crypto payments up on (CHAIN_LOOKUP, step u). Screenshots go to docs/screens/ with --screens, else to the temp folder. Then a second server, in this process, with market rates on
-// and a faked rate source (no network): the add form, Mark paid and a stalled source (steps r0-r5). Then tabs, two
+// server looks crypto payments up on (CHAIN_LOOKUP, step u). Fix, Delete and Mark paid for a part run in a group of
+// their own, "Bike trip" (steps y0-y2). Screenshots go to docs/screens/ with --screens, else to the temp folder. Then a second server, in this process, with market rates on
+// and a faked rate source (no network): the add form, Mark paid (also in the view in one currency) and a stalled source
+// (steps r0-r6). Then tabs, two
 // people and no group, on a third server with TAB_WRITES and MEMBER_TABS on (scripts/e2e-tabs.ts, steps t0-t10;
 // E2E_ONLY=tabs runs only those).
 // Everything temporary (DB, Chrome profile) lives in one temp folder that is deleted at the end, pass or fail.
@@ -1819,10 +1821,10 @@ async function stepD(ctx: Ctx, s: Seen): Promise<void> {
     // Together (the group's default, Ben + Cy count as one): every row has Mark paid, the party's too
     const together = await ana.eval<Json>(`(() => { const rows = [...document.querySelectorAll('ul.transfers > li.transfer')]; return { view: document.querySelector('.party-row .seg-btn[aria-pressed="true"]')?.textContent, rows: rows.length, marks: document.querySelectorAll('ul.transfers .t-mark').length, party: rows.filter((li) => [...li.querySelectorAll('.t-text > b')].some((b) => b.dataset.name.includes(' + '))).length, hint: document.querySelector('.settle-hint')?.textContent ?? '' }; })()`);
     check(together.view === "Together" && together.party > 0 && together.marks === together.rows && together.hint === "", "Together: every Settle up row has Mark paid, Ben + Cy's too; no line sends anyone to Per person", together);
-    // a converted view shows converted figures: a payment needs a real amount, so no Mark paid there
+    // the view in one currency: every row has Mark paid too (a payment in that currency, see step r6)
     await ana.eval(`(() => { document.querySelector('#show-in [data-cur="EUR"]').click(); return true; })()`);
-    const conv = await ana.eval<Json>(`({ marks: document.querySelectorAll('ul.transfers .t-mark').length, hint: document.querySelector('.settle-hint')?.textContent ?? '' })`);
-    check(conv.marks === 0 && conv.hint === "Switch to Each currency to mark a payment.", "in 'Show in EUR' no row offers Mark paid; the hint says to switch to Each currency", conv);
+    const conv = await ana.eval<Json>(`({ rows: document.querySelectorAll('ul.transfers > li.transfer').length, marks: document.querySelectorAll('ul.transfers .t-mark').length, hint: document.querySelector('.settle-hint')?.textContent ?? '' })`);
+    check(conv.rows > 0 && conv.marks === conv.rows && conv.hint === "", "in 'Show in EUR' every row offers Mark paid, with no line sending anyone elsewhere", conv);
     await ana.eval(`(() => { document.querySelector('#show-in [data-cur=""]').click(); return true; })()`);
 
     const g = await ok(anaMcp2, "chit_group");
@@ -2982,6 +2984,8 @@ async function stepD(ctx: Ctx, s: Seen): Promise<void> {
     check(/^Pay Ana 30\.00 EUR IBAN USDC on Base Pick one\./.test(sheet), "the card's Pay opens 'Pay Ana 30.00 EUR' with her ways", sheet);
     await ben.tap('li.transfer .t-way[data-kind="iban"]');
     await ben.tap({ button: "Mark paid", within: "li.transfer .t-sheet" });
+    const field = await ben.waitFor<string>("document.getElementById('t-amt')?.value || null", "the amount field after the sheet");
+    check(field === "30.00", "Mark paid from the sheet: the amount field, the whole prefilled", field);
     const b0 = (await ben.passkeys()).signCount;
     await ben.tap({ button: "Save with my passkey", within: "li.transfer" });
     const paid = await ben.waitFor<string>(errorOr(".settle-sec", "document.querySelector('.settle-sec > .status.ok')?.textContent.trim() || null"), "the payment saved", 30_000);
@@ -3149,6 +3153,8 @@ async function stepD(ctx: Ctx, s: Seen): Promise<void> {
     check(bill.desc === "Wine bill" && same(owes(bill), [["Ana", 7000], ["Ben", 3000], ["Cy", 5000]]), "the record: Ana 70.00, Ben 30.00, Cy 50.00", bill);
   });
 
+  await fixFlow(ctx, ana, ben);
+
   // ------------------------------------------------------------ f. tamper
   await step("f. Tamper: one amount changed in the stored JSON is caught: red banner on the phones, the server refuses", async () => {
     await stopProcess(ctx.server);
@@ -3268,6 +3274,255 @@ function fakeRateSource() {
 }
 
 /** 1 CLP in USD at 950 CLP per USD, as the fx format writes it (12 significant digits). */
+// ---------------------------------------------------------------- y. fix, delete and pay part, on the page
+
+/** Steps y0-y2 in a group of their own ("Bike trip": Ana, Ben joined), so no earlier step's numbers move. */
+async function fixFlow(ctx: Ctx, ana: Phone, ben: Phone): Promise<void> {
+  const shots = async (what: string, file: string, scope: string) => {
+    await ana.eval(`(() => { document.activeElement?.blur(); const el = document.querySelector(${JSON.stringify(scope)}); if (el) window.scrollTo(0, el.getBoundingClientRect().top + window.scrollY - 90); return true; })()`);
+    await sleep(400);
+    await reads(ana, what, scope);
+    if (!SHOTS) return;
+    for (const scheme of ["light", "dark"]) {
+      await ana.send("Emulation.setEmulatedMedia", { features: [{ name: "prefers-color-scheme", value: scheme }] });
+      await sleep(300);
+      await ana.screenshot(join(SHOTS, `${file}-${scheme}.png`));
+    }
+    // a panel taller than the screen: its end too (what is kept, the buttons)
+    const tall = await ana.eval<boolean>(`(() => { const el = document.querySelector(${JSON.stringify(scope)}); if (!el) return false; const r = el.getBoundingClientRect(); if (r.bottom <= innerHeight) return false; window.scrollTo(0, r.bottom + window.scrollY - innerHeight + 24); return true; })()`);
+    if (tall) {
+      await sleep(300);
+      await ana.screenshot(join(SHOTS, `${file}-end-dark.png`));
+      await ana.send("Emulation.setEmulatedMedia", { features: [{ name: "prefers-color-scheme", value: "light" }] });
+      await sleep(300);
+      await ana.screenshot(join(SHOTS, `${file}-end-light.png`));
+    }
+    await ana.send("Emulation.setEmulatedMedia", { features: [] });
+  };
+  const signs = async () => (await ana.passkeys()).signCount;
+  const shares = (list: Json[]) => Object.fromEntries(list.map((s) => [s.m, s.amt]));
+
+  const y0 = await step("y0. 'Bike trip': Ana creates it, Ben joins; Ana's assistant adds a dinner (20:30, a place, a note); Ben's adds tickets, a market receipt with items, and a payment to Ana", async () => {
+    await ana.goto(`${ctx.origin}/new#${ctx.env.createKey}`);
+    await ana.waitFor("document.querySelector('#g-name') && document.querySelector('#me-name')", "the create form");
+    await ana.type("#g-name", "Bike trip");
+    await ana.type("#me-name", "Ana");
+    await ana.tap({ button: "Create group" });
+    const link = await ana.waitFor<string>(errorOr("#app", "document.querySelector('.welcome .linkbox')?.textContent.trim() || null"), "Bike trip's connector link", 30_000);
+    must(!link.startsWith("ERROR"), "creating Bike trip worked", link);
+    const dash = await ana.eval<string>("location.href");
+    const join = await dashInvite(ana, "Ben");
+    await ben.goto(join);
+    await ben.waitFor(hasButton("Join"), "the Join button for Bike trip");
+    await ben.tap({ button: "Join" });
+    const benLink = await ben.waitFor<string>(errorOr("#app", "document.querySelector('.welcome .linkbox')?.textContent.trim() || null"), "Ben's connector link for Bike trip", 30_000);
+    must(!benLink.startsWith("ERROR"), "Ben joined Bike trip", benLink);
+    const bike = await connect(ctx, link);
+    const benAi = await connect(ctx, benLink);
+    const ids: Record<string, string> = Object.fromEntries(((await ok(bike, "chit_group")).data.members as Json[]).map((m) => [m.name, m.id]));
+    const add = async (c: Client, args: Json) => {
+      const r = await ok(c, "chit_add_expense", { currency: "EUR", ...args, confirmed: true });
+      must(r.data?.status === "recorded", `${args.desc} saved`, r.text);
+      return r.data.seq as number;
+    };
+    const dinner = await add(bike, { desc: "Dinner", total: "45", paid_by: "me", split_equally: ["me", "Ben"], time: "20:30", place: "Trattoria Roma", note: "Wine included", kind: "food" });
+    const tickets = await add(benAi, { desc: "Tickets", total: "30", paid_by: "me", split_equally: ["me", "Ana"], kind: "activities" });
+    const market = await add(benAi, { desc: "Market", total: "20", paid_by: "me", items: [{ label: "Bread", amount: "8", for: ["Ana"] }, { label: "Cheese", amount: "12", for: ["Ana", "Ben"] }], kind: "groceries" });
+    const pay = (await write(benAi, "chit_record_payment", { to: "Ana", currency: "EUR", amount: "10" })).done.data.seq as number;
+    return { link, dash, bike, benAi, ids, dinner, tickets, market, pay };
+  });
+  const { dash, bike, benAi, ids } = y0;
+  const head = async () => (await ok(bike, "chit_group")).data.head_seq as number;
+  const event = async (n: number): Promise<Json> => ((await ok(bike, "chit_record", { after_seq: n - 1, limit: 3 })).data.events as Json[]).find((e) => e.seq === n);
+  const openCard = async (n: number) => {
+    if (!(await ana.eval<boolean>(`!!document.querySelector('#e${n} > details')?.open`))) await ana.tap(`#e${n} > details > summary`);
+    await ana.waitFor(`document.querySelector('#e${n} > details')?.open || null`, `card #${n} to open`);
+  };
+  const said = (n: number) => ana.waitFor<string>(`(() => { const s = document.querySelector('#e${n} .ent-edit .status'); const t = s?.textContent.trim() ?? ''; return t && !/…$/.test(t) ? (s.classList.contains('error') ? 'ERROR: ' : '') + t : null; })()`, `the answer on card #${n}`, 30_000);
+
+  await step("y1. Fix and Delete on an opened History card: Ana's own dinner (nothing changed: nothing to sign; then a new amount and note, the time and place kept), Ben's tickets (said whose, deleted with a reason), the market receipt (amount locked, the name changes), Ben's payment (amount); a dinner Ben deletes meanwhile is said and nothing is signed", async () => {
+    await ana.goto(dash);
+    must((await dashboardReady(ana)).ok, "Bike trip verifies on Ana's phone");
+    await ana.tap('.tabs [data-tab="history"]');
+    const errs = ana.errors.length;
+    const s0 = await signs();
+    await openCard(y0.dinner);
+    const acts = await ana.eval<Json>(`[...document.querySelectorAll('#e${y0.dinner} .ent-acts button')].map((b) => ({ t: b.textContent.trim(), label: b.getAttribute('aria-label'), h: Math.round(b.getBoundingClientRect().height) }))`);
+    check(same(acts.map((a: Json) => a.t), ["Fix", "Delete"]) && same(acts.map((a: Json) => a.label), ["Fix Dinner", "Delete Dinner"]) && acts.every((a: Json) => a.h >= 44), "the opened card ends with Fix and Delete, 44 px or more, named for the entry", acts);
+    await ana.tap(`#e${y0.dinner} .ent-fix`);
+    const form = await ana.waitFor<Json>(
+      `(() => { const f = document.querySelector('#e${y0.dinner} .fix-form'); if (!f) return null; const v = (id) => document.getElementById(id)?.value ?? null; return { title: f.querySelector('.edit-t').textContent, who: f.querySelector('.edit-who')?.textContent ?? null, desc: v('fix-desc'), amt: v('fix-amt'), place: v('fix-place'), note: v('fix-note'), kept: [...f.querySelectorAll('.edit-kept')].map((p) => p.textContent), focus: document.activeElement?.id }; })()`,
+      "the fix form in the card",
+    );
+    check(
+      form.title === `Fix #${y0.dinner}` && form.who === null && form.desc === "Dinner" && form.amt === "45.00" && form.place === "Trattoria Roma" && form.note === "Wine included" && form.focus === "fix-desc",
+      `'Fix #${y0.dinner}': the add form with the dinner's values, the keyboard on its name; her own entry, so no line on whose it is`,
+      form,
+    );
+    check(same(form.kept, ["Kept as it is: the time, 20:30."]), "what the form doesn't show is named: 'Kept as it is: the time, 20:30.'", form.kept);
+    await ana.tap({ button: "Save with my passkey", within: `#e${y0.dinner}` });
+    const none = await said(y0.dinner);
+    check(none === "ERROR: Nothing changed yet, so there is nothing to sign." && (await signs()) === s0, "Save with nothing changed: 'Nothing changed yet, so there is nothing to sign.', no passkey", none);
+    await ana.type("#fix-amt", "48");
+    await ana.type("#fix-note", "Wine and tip included");
+    await shots("the fix form", "fix-form", `#e${y0.dinner} .fix-form`);
+    await ana.tap({ button: "Save with my passkey", within: `#e${y0.dinner}` });
+    const dinner2 = y0.pay + 1;
+    const saved = await said(dinner2);
+    check(saved === `Saved. It takes the place of #${y0.dinner}.`, `the new card says 'Saved. It takes the place of #${y0.dinner}.'`, saved);
+    check((await signs()) === s0 + 1, "one passkey signature");
+    const ev = await event(dinner2);
+    const old = await event(y0.dinner);
+    check(
+      ev?.type === "expense" && ev.body.replaces === y0.dinner && ev.body.total === 4800 && same(shares(ev.body.owed), { [ids.Ana]: 2400, [ids.Ben]: 2400 }) && same(shares(ev.body.paid), { [ids.Ana]: 4800 }),
+      `#${dinner2} replaces #${y0.dinner}: 48.00 EUR, still evenly (24.00 each), paid by Ana`,
+      ev?.body,
+    );
+    check(
+      ev && ev.body.time === "20:30" && ev.body.place === "Trattoria Roma" && ev.body.kind === "food" && ev.body.date === old.body.date && ev.body.desc === "Dinner" && ev.body.note === "Wine and tip included",
+      "the time, place, kind, day and name are kept; the note is the new one",
+      ev?.body,
+    );
+    check(await ana.eval<boolean>(`!!document.querySelector('#e${y0.dinner}.voided, .voided#e${y0.dinner}')`), `the old #${y0.dinner} stays, struck through`);
+
+    // someone else's entry: said whose it is; Cancel puts the keyboard back on Fix
+    await openCard(y0.tickets);
+    await ana.tap(`#e${y0.tickets} .ent-fix`);
+    const who = await ana.waitFor<string>(`document.querySelector('#e${y0.tickets} .fix-form .edit-who')?.textContent ?? null`, "the line on whose entry it is");
+    check(who === "Ben added this. Everyone sees that you changed it.", "Ben's entry: 'Ben added this. Everyone sees that you changed it.'", who);
+    await ana.tap({ button: "Cancel", within: `#e${y0.tickets} .fix-form` });
+    const back = await ana.waitFor<string>(`!document.querySelector('#e${y0.tickets} .fix-form') ? (document.activeElement?.className ?? '') : null`, "the form to close");
+    check(/ent-fix/.test(back), "Cancel closes it and the keyboard is back on Fix", back);
+    await ana.tap(`#e${y0.tickets} .ent-del`);
+    const del = await ana.waitFor<Json>(`(() => { const p = document.querySelector('#e${y0.tickets} .ent-edit'); if (!p || !p.querySelector('#del-${y0.tickets}-why')) return null; return { t: p.querySelector('.edit-t').textContent, sub: p.querySelector('.edit-sub').textContent, who: p.querySelector('.edit-who')?.textContent, buttons: [...p.querySelectorAll('.edit-btns button')].map((b) => b.textContent.trim()), focus: document.activeElement?.id }; })()`, "the delete panel");
+    check(
+      del.t === "Delete “Tickets”, 30.00 EUR?" && del.sub === "It stops counting and stays here, struck through." && del.who === "Ben added this. Everyone sees that you deleted it." && same(del.buttons, ["Delete with my passkey", "Keep it"]) && del.focus === `del-${y0.tickets}-why`,
+      "a small panel in the card: 'Delete “Tickets”, 30.00 EUR?', whose it is, an optional reason (keyboard there), Delete with my passkey / Keep it",
+      del,
+    );
+    await ana.type(`#del-${y0.tickets}-why`, "Logged twice");
+    await shots("the delete panel", "delete-panel", `#e${y0.tickets} .ent-edit`);
+    await ana.tap({ button: "Delete with my passkey", within: `#e${y0.tickets}` });
+    const gone = await said(y0.tickets);
+    check(gone === "Deleted. It no longer counts." && (await signs()) === s0 + 2, "'Deleted. It no longer counts.', one passkey signature", gone);
+    const v = await event(dinner2 + 1);
+    check(v?.type === "void" && same(v.body, { reason: "Logged twice", seq: y0.tickets }), "a void of the tickets with the reason given", v?.body);
+    check(await ana.eval<boolean>(`!!document.querySelector('#e${y0.tickets}.voided')`), "the tickets stay, struck through");
+
+    // a receipt with items: the money stays as it is, the name changes
+    await openCard(y0.market);
+    await ana.tap(`#e${y0.market} .ent-fix`);
+    const lock = await ana.waitFor<Json>(`(() => { const f = document.querySelector('#e${y0.market} .fix-form'); if (!f) return null; return { amt: f.querySelector('.fix-amt')?.textContent, why: f.querySelector('.fix-why')?.textContent, input: !!document.getElementById('fix-amt') }; })()`, "the locked amount");
+    check(
+      lock.amt === "20.00 EUR" && lock.why === "It's split by the items of a receipt, so the amount, who paid and the split stay as they are here. To change that, tell your assistant." && !lock.input,
+      "items: the amount shows as text, with one line why and the way to change it",
+      lock,
+    );
+    await shots("the fix form with the amount kept", "fix-locked", `#e${y0.market} .fix-form`);
+    await ana.type("#fix-desc", "Market, Saturday");
+    await ana.tap({ button: "Save with my passkey", within: `#e${y0.market}` });
+    const market2 = dinner2 + 2;
+    check((await said(market2)) === `Saved. It takes the place of #${y0.market}.`, "saved in its place");
+    const m0 = await event(y0.market);
+    const m1 = await event(market2);
+    const rest = (b: Json) => { const { desc: _d, replaces: _r, ...x } = b; return x; };
+    check(m1?.body.desc === "Market, Saturday" && m1.body.replaces === y0.market && same(rest(m1.body), rest(m0.body)), "only the name changed: items, total, who paid and the split are the old ones exactly", { old: m0?.body, now: m1?.body });
+
+    // Ben's payment: amount
+    await openCard(y0.pay);
+    await ana.tap(`#e${y0.pay} .ent-fix`);
+    const pf = await ana.waitFor<Json>(`(() => { const f = document.querySelector('#e${y0.pay} .fix-form'); if (!f || !document.getElementById('fix-amt')) return null; return { sub: f.querySelector('.edit-sub')?.textContent, who: f.querySelector('.edit-who')?.textContent, amt: document.getElementById('fix-amt').value }; })()`, "the payment's fix form");
+    check(pf.sub === "Ben paid you" && pf.who === "Ben added this. Everyone sees that you changed it." && pf.amt === "10.00", "a payment's form: who paid whom, whose it is, the amount", pf);
+    await shots("the payment's fix form", "fix-payment", `#e${y0.pay} .fix-form`);
+    await ana.type("#fix-amt", "12");
+    await ana.tap({ button: "Save with my passkey", within: `#e${y0.pay}` });
+    const pay2 = dinner2 + 3;
+    check((await said(pay2)) === `Saved. It takes the place of #${y0.pay}.`, "saved in its place");
+    const p0 = await event(y0.pay);
+    const p1 = await event(pay2);
+    const sorted = (o: Json) => Object.fromEntries(Object.entries(o).sort(([a], [b]) => (a < b ? -1 : 1)));
+    check(p1?.type === "payment" && same(p1.body, sorted({ ...p0.body, amount: 1200, replaces: y0.pay })), "the payment: 12.00 now, the rest as it was", { old: p0?.body, now: p1?.body });
+
+    // changed meanwhile: Ben's assistant deletes the dinner while Ana's form is open
+    await openCard(dinner2);
+    await ana.tap(`#e${dinner2} .ent-fix`);
+    await ana.waitFor("document.getElementById('fix-desc')", "the dinner's fix form again");
+    await ana.type("#fix-desc", "Dinner at Roma");
+    await write(benAi, "chit_void", { seq: dinner2, reason: "Paid twice" });
+    const h0 = await head();
+    const s1 = await signs();
+    // tapped in the page itself: the page may have heard of the delete already and put its line in the form's place
+    await ana.eval(`(() => { document.querySelector('#e${dinner2} .fix-form .add-actions .btn.primary')?.click(); return true; })()`);
+    const late = await said(dinner2);
+    check(late === `ERROR: Ben deleted #${dinner2} meanwhile. Nothing was signed.` && (await signs()) === s1 && (await head()) === h0, `'Ben deleted #${dinner2} meanwhile. Nothing was signed.': no passkey, nothing written`, late);
+    check(ana.errors.length === errs, "no console error on Ana's phone in all of it", ana.errors.slice(errs));
+  });
+
+  await step("y2. Mark paid for part of a row, on another day: the amount (the whole, prefilled) and the day; what is left, the request it closes; then more than owed says who then owes whom, and a day to come is pointed out", async () => {
+    await ok(bike, "chit_add_expense", { desc: "Hotel", currency: "EUR", total: "100", paid_by: "me", split_equally: ["me", "Ben"], confirmed: true });
+    const asked = await ok(bike, "chit_request_payment", { from: "Ben", confirmed: true });
+    check(asked.data?.status === "recorded", "Ana's assistant asks Ben to pay", asked.text);
+    await ana.goto(dash);
+    must((await dashboardReady(ana)).ok, "Bike trip verifies");
+    await ana.tap('.tabs [data-tab="money"]');
+    const row = await ana.waitFor<Json>(
+      `(() => { ${PAGE_HELPERS} const li = [...document.querySelectorAll('ul.transfers > li.transfer.markable')].find((l) => l.querySelectorAll('.t-text > b')[0]?.dataset.name === 'Ben'); if (!li) return null; li.querySelector('.t-mark').setAttribute('data-e2e', 'mark-part'); return { amount: amt(li.querySelector(':scope > .amt').textContent) }; })()`,
+      "the row 'Ben → you'",
+    );
+    check(row.amount === 2400, "Ben owes Ana 24.00 EUR", row);
+    const CONF = `(() => { const r = document.querySelector('.transfer.paying'); if (!r) return null; return { q: r.querySelector('.t-q').textContent.replace(/\\s+/g, ' ').trim(), amt: document.getElementById('t-amt')?.value, h: Math.round(document.querySelector('.t-money')?.getBoundingClientRect().height ?? 0), day: document.querySelector('.t-pair .date-face')?.textContent, lines: [...r.querySelectorAll('.t-line')].map((p) => p.textContent) }; })()`;
+    const h0 = await head();
+    const s0 = await signs();
+    await ana.tap('[data-e2e="mark-part"]');
+    const c0 = await ana.waitFor<Json>(CONF, "the confirm");
+    const day0 = dayText(await ana.eval<string>(LOCAL_DAY));
+    const closes = `This closes your request of ${day0}, whatever the amount.`;
+    check(c0.q === "Ben paid you 24.00 EUR today?" && c0.amt === "24.00" && c0.day === "Today" && c0.h >= 44, "the confirm: the whole amount prefilled, the day Today", c0);
+    check(same(c0.lines, [closes]), `the open request is named: '${closes}'`, c0.lines);
+    await ana.type("#t-amt", "20");
+    const yesterday = await ana.eval<string>("(() => { const d = new Date(); d.setDate(d.getDate() - 1); return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0'); })()");
+    await ana.eval(`(() => { const i = document.getElementById('t-day'); i.value = ${JSON.stringify(yesterday)}; i.dispatchEvent(new Event('input', { bubbles: true })); return true; })()`);
+    const c1 = await ana.eval<Json>(CONF);
+    check(c1.q === "Ben paid you 20.00 EUR yesterday?" && c1.day === "Yesterday", "'Ben paid you 20.00 EUR yesterday?'", c1);
+    check(same(c1.lines, ["4.00 EUR left after this.", `${closes} You can ask again for the rest.`]), "'4.00 EUR left after this.' and the request line", c1.lines);
+    await shots("Mark paid for a part", "mark-part", ".transfer.paying");
+    check((await signs()) === s0 && (await head()) === h0, "nothing signed yet");
+    await ana.tap({ button: "Save with my passkey", within: ".transfer.paying" });
+    const done = await ana.waitFor<string>(errorOr(".settle-sec", "document.querySelector('.settle-sec > .status.ok')?.textContent.trim() || null"), "the payment saved", 30_000);
+    check(done === "Saved: Ben paid you 20.00 EUR. It's in History under Yesterday.", "'Saved: Ben paid you 20.00 EUR. It's in History under Yesterday.'", done);
+    check((await signs()) === s0 + 1, "one passkey signature");
+    const ev = await event(h0 + 1);
+    check(ev?.type === "payment" && same(ev.body, { amount: 2000, currency: "EUR", date: yesterday, from: ids.Ben, to: ids.Ana }), "a payment of 20.00 EUR, Ben to Ana, dated yesterday", ev?.body);
+    check(!/\nAsked:/.test((await ok(bike, "chit_group")).text), "the request is answered");
+    await sleep(900);
+    const left = await ana.waitFor<Json>(
+      `(() => { ${PAGE_HELPERS} const li = [...document.querySelectorAll('ul.transfers > li.transfer.markable')].find((l) => l.querySelectorAll('.t-text > b')[0]?.dataset.name === 'Ben'); if (!li) return null; li.querySelector('.t-mark').setAttribute('data-e2e', 'mark-part'); return { amount: amt(li.querySelector(':scope > .amt').textContent) }; })()`,
+      "the row with what is left",
+    );
+    check(left.amount === 400, "Settle up: Ben → you 4.00 EUR", left);
+
+    // more than owed, a day to come, an amount not readable: said; Cancel writes nothing
+    await ana.tap('[data-e2e="mark-part"]');
+    await ana.waitFor(CONF, "the confirm again");
+    await ana.type("#t-amt", "9");
+    const over = await ana.eval<Json>(CONF);
+    check(over.q === "Ben paid you 9.00 EUR today?" && same(over.lines, ["That's 5.00 EUR more than owed: you then owe Ben 5.00 EUR."]), "'That's 5.00 EUR more than owed: you then owe Ben 5.00 EUR.'", over);
+    const tomorrow = await ana.eval<string>("(() => { const d = new Date(); d.setDate(d.getDate() + 1); return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0'); })()");
+    await ana.eval(`(() => { const i = document.getElementById('t-day'); i.value = ${JSON.stringify(tomorrow)}; i.dispatchEvent(new Event('input', { bubbles: true })); return true; })()`);
+    const later = await ana.eval<Json>(CONF);
+    check(later.lines.includes("That day hasn't come yet."), "a day to come: 'That day hasn't come yet.'", later.lines);
+    await shots("Mark paid for more than owed", "mark-over", ".transfer.paying");
+    await ana.type("#t-amt", "abc");
+    const bad = await ana.eval<Json>(CONF);
+    check(bad.q === "How much did Ben pay you?", "an amount it can't read: 'How much did Ben pay you?'", bad.q);
+    await ana.tap({ button: "Cancel", within: ".transfer.paying" });
+    await ana.waitFor("!document.querySelector('.transfer.paying')", "the confirm to close");
+    check((await head()) === h0 + 1, "Cancel writes nothing");
+    await bike.close();
+    await benAi.close();
+  });
+}
+
 const CLP_USD = "0.00105263157895";
 const DAY_SOURCE = "market rate (fawazahmed0 currency-api)";
 const LOCAL_DAY = "(() => { const d = new Date(); return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0'); })()";
@@ -3422,6 +3677,45 @@ async function ratesFlow(ctx: Ctx, tmp: string): Promise<void> {
     const rates = [...seenAna, ...seenBen].filter((r) => r.url.startsWith(`${origin}/api/rates`));
     check(rates.length > 0 && rates.every((r) => r.referrerPolicy === "no-referrer"), "the page asked its own server for the day's table, with no referrer", rates.slice(0, 4));
     await quiet("after both writes");
+  });
+
+  await step("r6. In the view in USD (the main currency), Ana marks 'Ben → you' paid: the confirm says it is saved as a payment in USD beside what is open in CLP; one signature writes 15.00 USD with no rate; the USD view is even, Each currency shows what stands", async () => {
+    await ok(anaMcp, "chit_add_expense", { desc: "Lunch", currency: "CLP", total: "19000", paid_by: "me", split_equally: ["me", "Ben"], confirmed: true });
+    await ok(anaMcp, "chit_add_expense", { desc: "Museum", currency: "USD", total: "10", paid_by: "me", split_equally: ["me", "Ben"], confirmed: true });
+    await ana.goto(r1.dash);
+    await ratesReady(ana);
+    await ana.tap('.tabs [data-tab="money"]');
+    await ana.eval("(() => { document.querySelector('#show-in [data-cur=\"USD\"]').click(); return true; })()");
+    const row = await ana.waitFor<Json>(
+      `(() => { ${PAGE_HELPERS} const li = [...document.querySelectorAll('ul.transfers > li.transfer.markable')].find((l) => l.dataset.cur === 'USD'); if (!li) return null; li.querySelector('.t-mark').setAttribute('data-e2e', 'mark-conv'); return { amount: amt(li.querySelector(':scope > .amt').textContent), text: li.querySelector(':scope > .amt').textContent.replace(/\\s+/g, ' ').trim() }; })()`,
+      "the USD row in the view in USD",
+    );
+    check(row.amount === 1500, "the view in USD: Ben → you 15.00 USD (10.00 from the lunch in CLP, 5.00 from the museum)", row);
+    const before = (await ok(anaMcp, "chit_group")).data.head_seq as number;
+    await ana.tap('[data-e2e="mark-conv"]');
+    const c = await ana.waitFor<Json>("(() => { const r = document.querySelector('.transfer.paying'); if (!r) return null; return { q: r.querySelector('.t-q').textContent.replace(/\\s+/g, ' ').trim(), lines: [...r.querySelectorAll('.t-line')].map((p) => p.textContent), auto: r.querySelector('.t-auto')?.hidden === false ? r.querySelector('.t-auto').textContent : '' }; })()", "the confirm");
+    check(c.q === "Ben paid you 15.00 USD today?" && same(c.lines, ["It's saved as a payment of 15.00 USD, beside what is open in CLP under Each currency."]) && c.auto === "", "the confirm says what is recorded: 'It's saved as a payment of 15.00 USD, beside what is open in CLP under Each currency.'", c);
+    await reads(ana, "Mark paid in the view in one currency", ".transfer.paying");
+    if (SHOTS) {
+      await ana.eval("(() => { document.activeElement?.blur(); const r = document.querySelector('.transfer.paying'); window.scrollTo(0, r.getBoundingClientRect().top + window.scrollY - 140); return true; })()");
+      for (const scheme of ["light", "dark"]) {
+        await ana.send("Emulation.setEmulatedMedia", { features: [{ name: "prefers-color-scheme", value: scheme }] });
+        await sleep(300);
+        await ana.screenshot(join(SHOTS, `mark-conv-${scheme}.png`));
+      }
+      await ana.send("Emulation.setEmulatedMedia", { features: [] });
+    }
+    await ana.tap({ button: "Save with my passkey", within: ".transfer.paying" });
+    const said = await ana.waitFor<string>(errorOr(".settle-sec", "document.querySelector('.settle-sec > .status.ok')?.textContent.trim() || null"), "the payment to be saved", 30_000);
+    check(said === "Saved: Ben paid you 15.00 USD. It's in History under Today.", "the line under Settle up", said);
+    const ev = await recorded(before + 1);
+    check(ev?.type === "payment" && same(ev.body, { amount: 1500, currency: "USD", date: today, from: "m2", to: "m1" }), "a payment of 15.00 USD, Ben to Ana, with no rate (USD is the main currency)", ev?.body);
+    const bal = await ok(anaMcp, "chit_balances");
+    const conv = bal.data.converted?.currency === "USD" && ((bal.data.converted?.net ?? []) as Json[]).every((r) => r.amount === 0);
+    const each = Object.fromEntries((((await ok(anaMcp, "chit_balances", { each_currency: true })).data.currencies ?? []) as Json[]).map((x) => [x.currency, netMap(x.net)]));
+    check(conv && each.CLP?.Ana === 9500 && each.USD?.Ana === -1000, "chit_balances: even in USD; in each currency Ben still owes 9,500 CLP and Ana owes him 10.00 USD", { converted: bal.data.converted?.net, each });
+    await ana.eval("(() => { document.querySelector('#show-in [data-cur=\"\"]').click(); return true; })()");
+    await ana.tap('.tabs [data-tab="history"]');
   });
 
   await step("r5. The rate source stalls (never answers): an expense added by hand saves without a rate within about 3 s and says 'No market rate right now'; an assistant's write the same", async () => {

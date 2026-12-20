@@ -7,6 +7,7 @@
 //   t5  Dana opens the link: what she sees; joins with the passkey she already has: one signature
 //   t6  the assistant: a write with no group on a link in two ledgers is refused; with group "Dana" it is saved
 //   t7  home: People (Dana, where Ana stands) and Groups
+//   t7b Dana fixes the name of Ana's lunch on its card; Delete's panel speaks of the two of them; Keep it
 //   t8  Ana closes it: one signature; nothing more; her link stops there; readable
 //   t9  a fresh one with the balance, in every currency; Dana joins and marks a payment
 //   t11 (run before t10) the assistant's own link, opened in another browser of Ana's: one signature, the assistant can
@@ -288,6 +289,39 @@ export async function tabsFlow(kit: TabKit, tmp: string): Promise<void> {
       await shot(ana, "01-home", () => top(ana));
     });
 
+    // ------------------------------------------------------------ t7b
+    await step("t7b. Dana fixes the name of Ana's lunch on its History card (Fix, the form, one signature); the line on whose it is speaks of the two of them; Delete on the taxi opens its panel, Keep it writes nothing", async () => {
+      must((await kit.dashboardReady(dana)).ok, "Dana's tab verifies");
+      await openTab(dana, "history");
+      const find = (desc: string) => `(() => { const e = [...document.querySelectorAll('.history-sec article.entry:not(.voided)')].find((a) => a.querySelector('summary .desc')?.textContent.trim() === ${JSON.stringify(desc)}); return e ? Number(e.id.slice(1)) : null; })()`;
+      const lunch = await dana.waitFor<number>(find("Lunch"), "the lunch in Dana's History");
+      await dana.tap(`#e${lunch} > details > summary`);
+      await dana.waitFor(`document.querySelector('#e${lunch} .ent-fix') || null`, "Fix on the opened card");
+      await dana.tap(`#e${lunch} .ent-fix`);
+      const who = await dana.waitFor<string>(`document.querySelector('#e${lunch} .fix-form .edit-who')?.textContent ?? null`, "the fix form");
+      check(who === "Ana added this, and sees that you changed it.", "'Ana added this, and sees that you changed it.'", who);
+      await noGroupWordIn(dana, `#e${lunch} .fix-form`);
+      await dana.type("#fix-desc", "Lunch at Rita's");
+      await shot(dana, "07b-fix-tab", () => scrollTo(dana, `#e${lunch} .fix-form`, 90));
+      const s0 = await signs(dana);
+      await dana.tap({ button: "Save with my passkey", within: `#e${lunch}` });
+      const said = await dana.waitFor<string>(`(() => { const t = document.querySelector('.ent-said .status')?.textContent.trim() ?? ''; const e = document.querySelector('.fix-form .status.error')?.textContent.trim(); return e ? 'ERROR: ' + e : t || null; })()`, "the fix saved", 30_000);
+      check(said === `Saved. It takes the place of #${lunch}.` && (await signs(dana)) === s0 + 1, "saved in its place, one signature", said);
+      const g = await kit.ok(anaMcp, "chit_history", { group: "Dana", limit: 5 });
+      const now = (g.data.entries as Json[]).find((e) => e.replaces === lunch);
+      check(now?.desc === "Lunch at Rita's" && now.total === 2400 && now.actor_name === "Dana", "the record: 'Lunch at Rita's', 24.00 EUR as before, by Dana", now);
+      const taxi = await dana.waitFor<number>(find("Taxi"), "the taxi in Dana's History");
+      await dana.tap(`#e${taxi} > details > summary`);
+      await dana.waitFor(`document.querySelector('#e${taxi} .ent-del') || null`, "Delete on the taxi");
+      await dana.tap(`#e${taxi} .ent-del`);
+      const del = await dana.waitFor<string>(`document.querySelector('#e${taxi} .ent-edit .edit-who')?.textContent ?? null`, "the delete panel");
+      check(del === "Ana added this, and sees that you deleted it.", "'Ana added this, and sees that you deleted it.'", del);
+      await noGroupWordIn(dana, `#e${taxi} .ent-edit`);
+      await dana.tap({ button: "Keep it", within: `#e${taxi}` });
+      await dana.waitFor(`!document.querySelector('#e${taxi} .ent-edit') || null`, "the panel to close");
+      check((await signs(dana)) === s0 + 1, "Keep it signs nothing");
+    });
+
     // ------------------------------------------------------------ t8
     const old = await step("t8. Ana closes it in Settings: a plain confirm, one signature; nothing more can be added; her link stops there (and goes on in Flat); readable", async () => {
       const before = await kit.ok(anaMcp, "chit_balances", { group: "Dana", together: [] });
@@ -313,6 +347,11 @@ export async function tabsFlow(kit: TabKit, tmp: string): Promise<void> {
       check((await signs(ana)) === s0 + 1, "one passkey signature");
       check(!(await ana.eval<boolean>("!!document.querySelector('.add-card')")), "no add form on a closed tab");
       await shot(ana, "11-closed", () => top(ana));
+      await openTab(ana, "history");
+      const first = await ana.eval<number>("Number(document.querySelector('.history-sec article.entry:not(.voided)')?.id.slice(1) ?? 0)");
+      await ana.tap(`#e${first} > details > summary`);
+      await ana.waitFor(`document.querySelector('#e${first} > details')?.open || null`, "a card to open on the closed tab");
+      check(!(await ana.eval<boolean>(`!!document.querySelector('#e${first} .ent-acts')`)), "a closed tab: an opened card offers neither Fix nor Delete");
       const g = await kit.ok(anaMcp, "chit_group");
       check(g.data.groups === undefined && g.data.name === "Flat", "Ana's link: one ledger again (Flat), the closed tab gone from it", g.text.split("\n")[0]);
       await noGroupWord(ana, "the closed tab");
