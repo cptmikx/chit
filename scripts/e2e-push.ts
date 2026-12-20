@@ -519,6 +519,9 @@ async function main(): Promise<void> {
       // Ana gets what changes her balance (the default): Ben joining isn't said
       check(p.body === "45.00 USD · Your share: 22.50 USD", "body: the amount and Ana's share; not that Ben joined", p.body);
       check(p.url === `/g/${g.id}?entry=${ben.seq}` && p.tag === `chit-${g.id}`, "it opens the group at that entry; tagged by group", p);
+      // the service answers before the server logs that answer: wait for the line (a slow CI machine shows the gap)
+      const sent = () => logs.some((l) => l.route === "push" && l.service === "test" && l.status === 201);
+      for (const t1 = Date.now(); !sent() && Date.now() - t1 < 5_000; ) await sleep(50);
       const logged = JSON.stringify(logs);
       check(!logged.includes(anaDev.endpoint) && !logged.includes("Dinner") && logs.some((l) => l.route === "push" && l.service === "test" && l.status === 201), "the server logged the send without endpoint or text", logs.filter((l) => l.route === "push"));
       return p;
