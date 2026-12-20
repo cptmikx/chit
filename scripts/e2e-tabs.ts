@@ -339,6 +339,15 @@ export async function tabsFlow(kit: TabKit, tmp: string): Promise<void> {
         q,
       );
       await shot(ana, "10-close-confirm", () => scrollTo(ana, ".tab-close-sec", 60));
+      // meanwhile Dana has a fix of the lunch open on her phone
+      await openTab(dana, "history");
+      const river = await dana.waitFor<number>("(() => { const e = [...document.querySelectorAll('.history-sec article.entry:not(.voided)')].find((a) => a.querySelector('summary .desc')?.textContent.trim() === 'Lunch by the river'); return e ? Number(e.id.slice(1)) : null; })()", "the lunch in Dana's History");
+      if (!(await dana.eval<boolean>(`!!document.querySelector('#e${river} > details')?.open`))) await dana.tap(`#e${river} > details > summary`);
+      await dana.waitFor(`document.querySelector('#e${river} .ent-fix') || null`, "Fix on Dana's card");
+      await dana.tap(`#e${river} .ent-fix`);
+      await dana.waitFor("document.getElementById('fix-desc')", "Dana's fix form");
+      await dana.type("#fix-desc", "Lunch by the lake");
+      const d0 = await signs(dana);
       const s0 = await signs(ana);
       await ana.tap({ button: "Close it with my passkey" });
       const banner = await ana.waitFor<string>(kit.errorOr(".tab-close-sec", "document.querySelector('.tab-closed')?.innerText.replace(/\\s+/g, ' ').trim() || null"), "the closed banner", 30_000);
@@ -352,6 +361,13 @@ export async function tabsFlow(kit: TabKit, tmp: string): Promise<void> {
       await ana.tap(`#e${first} > details > summary`);
       await ana.waitFor(`document.querySelector('#e${first} > details')?.open || null`, "a card to open on the closed tab");
       check(!(await ana.eval<boolean>(`!!document.querySelector('#e${first} .ent-acts')`)), "a closed tab: an opened card offers neither Fix nor Delete");
+      // Dana saves her fix after the close (tapped in the page: it may have heard of the close already): said in its place, no passkey
+      await dana.eval(`(() => { document.querySelector('#e${river} .fix-form .add-actions .btn.primary')?.click(); return true; })()`);
+      const late = await dana.waitFor<string>(`document.querySelector('#e${river} .ent-said .status')?.textContent.trim() || null`, "what Dana's card says", 30_000);
+      check(late === "Ana closed this tab, so nothing more can be added. Nothing was signed." && (await signs(dana)) === d0, "Dana's fix, saved after the close: 'Ana closed this tab, so nothing more can be added. Nothing was signed.', no passkey", late);
+      await openTab(ana, "money");
+      const settle = await ana.eval<Json>("({ rows: document.querySelectorAll('ul.transfers > li.transfer').length, marks: document.querySelectorAll('ul.transfers .t-mark').length })");
+      check(settle.rows > 0 && settle.marks === 0, "Settle up on the closed tab: the balances, and no Mark paid (nothing more can be added)", settle);
       const g = await kit.ok(anaMcp, "chit_group");
       check(g.data.groups === undefined && g.data.name === "Flat", "Ana's link: one ledger again (Flat), the closed tab gone from it", g.text.split("\n")[0]);
       await noGroupWord(ana, "the closed tab");
@@ -510,6 +526,47 @@ export async function tabsFlow(kit: TabKit, tmp: string): Promise<void> {
       await openTab(ana, "history");
       const form = await ana.waitFor<Json>("(() => { const p = document.querySelector('#add-payer'); if (!p.getClientRects().length) return null; return { payer: p.selectedOptions[0].textContent, amt: document.querySelector('#add-amt').value, sum: document.querySelector('.more-sum').textContent, on: [...document.querySelectorAll('#add-split .pchip[aria-pressed=\"true\"]')].map((c) => c.querySelector('.pchip-n').textContent) }; })()", "the ordinary form, three people");
       check(form.payer === "Dana" && form.amt === "30" && JSON.stringify(form.on) === '["Ana"]' && /Ana$/.test(form.sum), "paid by Dana, only Ana in, the amount still there", form);
+    });
+
+    await step("t9h. Flat of three: 10.00 split three ways says who has the odd cent; Ana's keys (paid by her, all hers) stay all hers through a fix while Eli's invite is cancelled and Flat becomes two: the money is signed exactly as it was", async () => {
+      // the add form t9g left typed: all three in, 10.00
+      await ana.type("#add-amt", "10");
+      const flip = (who: string[]) => ana.eval(`(() => { for (const c of document.querySelectorAll('#add-split .pchip')) if (${JSON.stringify(who)}.includes(c.querySelector('.pchip-n').textContent)) c.click(); return true; })()`);
+      await flip(["Dana", "Eli"]);
+      const three = await ana.eval<string>("document.querySelector('.add-card .add-each')?.textContent.replace(/\\s+/g, ' ').trim() ?? ''");
+      check(/^3\.33 ([A-Z]{3}) each, split evenly between 3 \(Ana 3\.34 \1\)$/.test(three), "'3.33 each, split evenly between 3 (Ana 3.34)', not 3.34 each", three);
+      await flip(["Dana", "Eli"]);
+      await ana.type("#add-amt", "30");
+      const keys = await kit.ok(anaMcp, "chit_add_expense", { group: "Flat", desc: "Keys", currency: "EUR", total: "10", paid_by: "me", split_equally: ["me"], confirmed: true });
+      must(keys.data?.status === "recorded", "Ana's assistant logs the keys, all hers", keys.text);
+      const seq = keys.data.seq as number;
+      const record = async (n: number) => ((await kit.ok(anaMcp, "chit_record", { group: "Flat", after_seq: n - 1, limit: 3 })).data.events as Json[]).find((e) => e.seq === n);
+      const was = await record(seq);
+      await ana.goto(t1.flat);
+      must((await kit.dashboardReady(ana)).ok, "Flat verifies");
+      await openTab(ana, "history");
+      await ana.waitFor(`document.querySelector('#e${seq} > details') || null`, "the keys in History");
+      await ana.tap(`#e${seq} > details > summary`);
+      await ana.waitFor(`document.querySelector('#e${seq} .ent-fix') || null`, "Fix on the keys");
+      await ana.tap(`#e${seq} .ent-fix`);
+      await ana.waitFor("document.getElementById('fix-desc')", "the keys' fix form");
+      await ana.type("#fix-desc", "Keys, two copies");
+      // Eli's invite cancelled while the form is open: Flat is two again
+      await openTab(ana, "group");
+      const cancelled = await ana.eval<boolean>("(() => { const li = [...document.querySelectorAll('ul.members > li.member')].find((l) => l.querySelector('.m-name')?.firstChild?.textContent === 'Eli'); const b = li && [...li.querySelectorAll('button')].find((x) => x.textContent.trim() === 'Cancel invite'); if (!b) return false; b.click(); return true; })()");
+      must(cancelled, "Eli has 'Cancel invite'");
+      await ana.waitFor("(() => { const t = [...document.querySelectorAll('ul.members > li.member')].map((l) => l.innerText.replace(/\\s+/g, ' ')).join(' | '); return /Eli invite cancelled/.test(t) || null; })()", "Eli's invite cancelled", 30_000);
+      await openTab(ana, "history");
+      const form = await ana.waitFor<Json>(`(() => { const f = document.querySelector('#e${seq} .fix-form'); if (!f) return null; return { desc: document.getElementById('fix-desc').value, four: !f.querySelector('.split4-field').hidden, rows: [...f.querySelectorAll('.sp-rows:not([hidden]) .sp-in')].map((i) => i.value) }; })()`, "the fix form after Flat became two");
+      check(form.desc === "Keys, two copies" && !form.four && JSON.stringify(form.rows.filter(Boolean)) === '["10.00"]', "the form keeps what was typed, and the keys as all Ana's (by amounts, not 'half each')", form);
+      await shot(ana, "12c-fix-two-now", () => scrollTo(ana, `#e${seq} .fix-form`, 90));
+      const s0 = await signs(ana);
+      await ana.eval(`(() => { document.querySelector('#e${seq} .fix-form .add-actions .btn.primary')?.click(); return true; })()`);
+      const said = await ana.waitFor<string>(`(() => { const t = document.querySelector('.ent-said .status')?.textContent.trim() ?? ''; const e = document.querySelector('#e${seq} .fix-form .status.error')?.textContent.trim(); return e ? 'ERROR: ' + e : t || null; })()`, "the fix saved", 30_000);
+      check(said === `Saved. It takes the place of #${seq}.` && (await signs(ana)) === s0 + 1, "saved, one signature", said);
+      const now = ((await kit.ok(anaMcp, "chit_record", { group: "Flat", after_seq: seq, limit: 5 })).data.events as Json[]).find((e) => e.body?.replaces === seq);
+      const rest = (b: Json) => { const { desc: _d, replaces: _r, ...x } = b; return JSON.stringify(Object.entries(x).sort()); };
+      check(now?.body.desc === "Keys, two copies" && now.body.replaces === seq && rest(now.body) === rest(was.body), "the correction: the new name, and the money byte for byte as it was (paid by Ana, all Ana's)", { was: was?.body, now: now?.body });
     });
 
     // ------------------------------------------------------------ t10

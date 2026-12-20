@@ -3248,11 +3248,11 @@ async function stepD(ctx: Ctx, s: Seen): Promise<void> {
 
 /**
  * The public rate source for the rates-on run, faked: one fixed USD-based table for every day (1 USD = 950 CLP), the
- * latest table the same. `stalled`: no answer at all; a request ends only when its own timeout aborts it. Nothing
+ * latest table the same. `noDays`: days with no file (404: no market rate that day). `stalled`: no answer at all; a request ends only when its own timeout aborts it. Nothing
  * here reaches the network; the server under test gets it as its fetch (StartOptions.marketFetch), no env var.
  */
 function fakeRateSource() {
-  const state = { stalled: false, asked: [] as string[] };
+  const state = { stalled: false, asked: [] as string[], noDays: new Set<string>() };
   const usd: Record<string, number> = { usd: 1, clp: 950, eur: 0.95, ars: 1450 };
   for (let i = 0; i < 100; i++) usd[`x${String.fromCharCode(97 + Math.floor(i / 26))}${String.fromCharCode(97 + (i % 26))}`] = 2 + i;
   const fetchImpl = ((url: unknown, init?: RequestInit) => {
@@ -3268,7 +3268,7 @@ function fakeRateSource() {
       return Promise.resolve(new Response(JSON.stringify({ result: "success", base_code: "USD", time_last_update_unix: Math.floor(Date.now() / 1000), rates })));
     }
     const day = /currency-api@(\d{4}-\d{2}-\d{2})\//.exec(u)?.[1] ?? /^https:\/\/(\d{4}-\d{2}-\d{2})\.currency-api\.pages\.dev\//.exec(u)?.[1];
-    return Promise.resolve(day ? new Response(JSON.stringify({ date: day, usd })) : new Response("Not found", { status: 404 }));
+    return Promise.resolve(day && !state.noDays.has(day) ? new Response(JSON.stringify({ date: day, usd })) : new Response("Not found", { status: 404 }));
   }) as typeof fetch;
   return { state, fetchImpl };
 }
@@ -3518,6 +3518,71 @@ async function fixFlow(ctx: Ctx, ana: Phone, ben: Phone): Promise<void> {
     await ana.tap({ button: "Cancel", within: ".transfer.paying" });
     await ana.waitFor("!document.querySelector('.transfer.paying')", "the confirm to close");
     check((await head()) === h0 + 1, "Cancel writes nothing");
+  });
+
+  await step("y3. What the fix form says is what it signs, and what happens meanwhile stops it before the passkey: the odd cent of an even split stays with whoever had it, and says so; no connection: nothing signed, no passkey; a browser that can't sign: no Fix or Delete; an archived group: saving or deleting reopens it, said first", async () => {
+    const snacks = (await ok(bike, "chit_add_expense", { desc: "Snacks", currency: "EUR", total: "10.01", paid_by: "me", owed: [{ who: "me", amount: "5.00" }, { who: "Ben", amount: "5.01" }], confirmed: true })).data.seq as number;
+    await ana.goto(dash);
+    must((await dashboardReady(ana)).ok, "Bike trip verifies");
+    await ana.tap('.tabs [data-tab="history"]');
+    const s0 = await signs();
+    const h0 = await head();
+    await openCard(snacks);
+    await ana.tap(`#e${snacks} .ent-fix`);
+    const EACH = `document.querySelector('#e${snacks} .fix-form .add-each')?.textContent.replace(/\\s+/g, ' ').trim() || null`;
+    const each0 = await ana.waitFor<string>(EACH, "the line on each one's share");
+    check(each0 === "5.00 EUR each, split evenly between 2 (Ben 5.01 EUR)", "10.01 split 5.00 / 5.01: the form says so, the odd cent with Ben as signed (not 5.01 each)", each0);
+    await ana.type("#fix-amt", "10.03");
+    const each1 = await ana.waitFor<string>(`(() => { const t = ${EACH}; return t && t !== ${JSON.stringify(each0)} ? t : null; })()`, "the line for 10.03");
+    check(each1 === "5.01 EUR each, split evenly between 2 (Ana 5.02 EUR)", "10.03: 'Ana 5.02, 5.01 each'", each1);
+    await shots("the fix form's split line", "fix-cents", `#e${snacks} .fix-form .add-each`);
+
+    // no connection when Save is tapped: the latest entries can't be fetched, so nothing is signed and no passkey asked
+    await ana.send("Network.emulateNetworkConditions", { offline: true, latency: 0, downloadThroughput: -1, uploadThroughput: -1 });
+    try {
+      await ana.tap({ button: "Save with my passkey", within: `#e${snacks}` });
+      const off = await said(snacks);
+      check(off.startsWith("ERROR: ") && (await signs()) === s0, "offline: an error in the form, and no passkey asked", off);
+    } finally {
+      await ana.send("Network.emulateNetworkConditions", { offline: false, latency: 0, downloadThroughput: -1, uploadThroughput: -1 });
+    }
+    check((await head()) === h0, "nothing written");
+    await ana.tap({ button: "Save with my passkey", within: `#e${snacks}` });
+    const snacks2 = h0 + 1;
+    check((await said(snacks2)) === `Saved. It takes the place of #${snacks}.` && (await signs()) === s0 + 1, "back online, saved with one passkey signature");
+    const ev = await event(snacks2);
+    check(ev?.body.total === 1003 && same(shares(ev.body.owed), { [ids.Ana]: 502, [ids.Ben]: 501 }), "signed just as the form said: Ana 5.02, Ben 5.01", ev?.body);
+
+    // a browser that can't make or use a passkey: no Fix or Delete it could never finish
+    const { identifier } = await ana.send("Page.addScriptToEvaluateOnNewDocument", { source: "delete window.PublicKeyCredential;" });
+    try {
+      await ana.goto(dash);
+      must((await dashboardReady(ana)).ok, "Bike trip verifies there too");
+      await ana.tap('.tabs [data-tab="history"]');
+      await openCard(snacks2);
+      check(!(await ana.eval<boolean>(`!!document.querySelector('#e${snacks2} .ent-acts')`)), "a browser that can't sign: the opened card has no Fix or Delete");
+    } finally {
+      await ana.send("Page.removeScriptToEvaluateOnNewDocument", { identifier });
+    }
+
+    // archived: still writable, and the first fix or delete reopens it; the panel says so before the passkey
+    await write(bike, "chit_note", { text: "Archived: the trip is over", archive: true });
+    await ana.goto(dash);
+    must((await dashboardReady(ana)).ok, "Bike trip verifies, archived");
+    await ana.tap('.tabs [data-tab="history"]');
+    await openCard(snacks2);
+    await ana.tap(`#e${snacks2} .ent-fix`);
+    const fixWho = await ana.waitFor<string[]>(`(() => { const f = document.querySelector('#e${snacks2} .fix-form'); return f ? [...f.querySelectorAll('.edit-who')].map((p) => p.textContent) : null; })()`, "the archived fix form");
+    check(same(fixWho, ["This group is archived: saving it reopens the group."]), "Fix: 'This group is archived: saving it reopens the group.'", fixWho);
+    await shots("the fix form in an archived group", "fix-archived", `#e${snacks2} .fix-form`);
+    await ana.tap({ button: "Cancel", within: `#e${snacks2} .fix-form` });
+    await ana.waitFor(`!document.querySelector('#e${snacks2} .fix-form') || null`, "the form to close");
+    await ana.tap(`#e${snacks2} .ent-del`);
+    const delWho = await ana.waitFor<string[]>(`(() => { const p = document.querySelector('#e${snacks2} .ent-edit'); return p && p.querySelector('#del-${snacks2}-why') ? [...p.querySelectorAll('.edit-who')].map((x) => x.textContent) : null; })()`, "the archived delete panel");
+    check(same(delWho, ["This group is archived: deleting it reopens the group."]), "Delete: 'This group is archived: deleting it reopens the group.'", delWho);
+    await ana.tap({ button: "Keep it", within: `#e${snacks2}` });
+    check((await signs()) === s0 + 1 && (await head()) === snacks2 + 1, "nothing more signed (the archive note is the one new entry)");
+    await write(bike, "chit_note", { text: "Reopened", archive: false });
     await bike.close();
     await benAi.close();
   });
@@ -3714,6 +3779,43 @@ async function ratesFlow(ctx: Ctx, tmp: string): Promise<void> {
     const conv = bal.data.converted?.currency === "USD" && ((bal.data.converted?.net ?? []) as Json[]).every((r) => r.amount === 0);
     const each = Object.fromEntries((((await ok(anaMcp, "chit_balances", { each_currency: true })).data.currencies ?? []) as Json[]).map((x) => [x.currency, netMap(x.net)]));
     check(conv && each.CLP?.Ana === 9500 && each.USD?.Ana === -1000, "chit_balances: even in USD; in each currency Ben still owes 9,500 CLP and Ana owes him 10.00 USD", { converted: bal.data.converted?.net, each });
+    await ana.eval("(() => { document.querySelector('#show-in [data-cur=\"\"]').click(); return true; })()");
+    await ana.tap('.tabs [data-tab="history"]');
+  });
+
+  await step("r7. A ferry in EUR on a day with no market rate shows apart in the view in USD; Mark paid on it says plainly that in USD the row stays open and the payment counts beside it at today's rate, and that Each currency settles it", async () => {
+    const day = new Date(Date.parse(`${today}T00:00:00Z`) - 9 * 86_400_000).toISOString().slice(0, 10);
+    src.state.noDays.add(day);
+    const ferry = await ok(anaMcp, "chit_add_expense", { desc: "Ferry", currency: "EUR", total: "20", paid_by: "me", split_equally: ["me", "Ben"], date: day, confirmed: true });
+    check(ferry.data?.status === "recorded" && ferry.data.entry.fx === undefined, "the ferry is saved with no rate (none for its day)", ferry.data?.entry);
+    await ana.goto(r1.dash);
+    await ratesReady(ana);
+    await ana.tap('.tabs [data-tab="money"]');
+    await ana.eval("(() => { document.querySelector('#show-in [data-cur=\"USD\"]').click(); return true; })()");
+    const row = await ana.waitFor<Json>(
+      `(() => { ${PAGE_HELPERS} const li = [...document.querySelectorAll('ul.transfers > li.transfer.markable')].find((l) => l.dataset.cur === 'EUR'); if (!li) return null; li.querySelector('.t-mark').setAttribute('data-e2e', 'mark-apart'); return { amount: amt(li.querySelector(':scope > .amt').textContent) }; })()`,
+      "the EUR row apart in the view in USD",
+    );
+    check(row.amount === 1000, "the view in USD: the ferry's 'Ben → you 10.00 EUR' apart, as no rate is known for its day", row);
+    const before = (await ok(anaMcp, "chit_group")).data.head_seq as number;
+    await ana.tap('[data-e2e="mark-apart"]');
+    const c = await ana.waitFor<Json>("(() => { const r = document.querySelector('.transfer.paying'); const l = r && [...r.querySelectorAll('.t-line')].map((p) => p.textContent); return l && l.length ? { q: r.querySelector('.t-q').textContent.replace(/\\s+/g, ' ').trim(), lines: l } : null; })()", "the confirm with its lines");
+    const apart = /^This row has no rate for its day, so in USD it stays open as it is\. The payment counts there at today's rate, as (\d+\.\d\d) USD: Ben is then owed \1 USD in all there\. Under Each currency it settles this row\.$/;
+    check(c.q === "Ben paid you 10.00 EUR today?" && c.lines.length === 1 && apart.test(c.lines[0]), "the confirm says the EUR row stays open in USD, the payment counts beside it (Ben then owed its USD amount there), and Each currency settles it", c);
+    await reads(ana, "Mark paid on a row apart", ".transfer.paying");
+    if (SHOTS) {
+      await ana.eval("(() => { document.activeElement?.blur(); const r = document.querySelector('.transfer.paying'); window.scrollTo(0, r.getBoundingClientRect().top + window.scrollY - 140); return true; })()");
+      for (const scheme of ["light", "dark"]) {
+        await ana.send("Emulation.setEmulatedMedia", { features: [{ name: "prefers-color-scheme", value: scheme }] });
+        await sleep(300);
+        await ana.screenshot(join(SHOTS, `mark-apart-${scheme}.png`));
+      }
+      await ana.send("Emulation.setEmulatedMedia", { features: [] });
+    }
+    await ana.tap({ button: "Cancel", within: ".transfer.paying" });
+    await ana.waitFor("!document.querySelector('.transfer.paying')", "the confirm to close");
+    check((await ok(anaMcp, "chit_group")).data.head_seq === before, "Cancel writes nothing");
+    src.state.noDays.delete(day);
     await ana.eval("(() => { document.querySelector('#show-in [data-cur=\"\"]').click(); return true; })()");
     await ana.tap('.tabs [data-tab="history"]');
   });
