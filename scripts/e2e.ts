@@ -2717,7 +2717,8 @@ async function stepD(ctx: Ctx, s: Seen): Promise<void> {
     // Ana's Group tab: the card, nothing listed yet
     const CARD = "(() => { const c = document.querySelector('.pt-sec'); return c && c.getClientRects().length ? c.innerText.replace(/\\s+/g, ' ').trim() : null; })()";
     const empty = await ana.waitFor<string>(CARD, "the Ways to pay me card");
-    check(/^Ways to pay me Everyone in the group sees these\. Only your passkey can change them\. None yet\. Add how people can pay you back\. Add a way$/.test(empty), "the card: who sees it, who can change it, none yet, Add a way", empty);
+    check(/^Ways to pay me Everyone in the group sees these\. Only your passkey can change them\. Set them for all your groups and tabs at once on the start page\. None yet\. Add how people can pay you back\. Add a way$/.test(empty), "the card: who sees it, who can change it, the line to the start page (this phone knows her in other groups), none yet, Add a way", empty);
+    check((await ana.eval<string | null>("document.querySelector('.pt-sec .pt-all a')?.getAttribute('href') ?? null")) === "/#ways", "that line links to the start page's Ways to pay me");
     const s0 = (await ana.passkeys()).signCount;
     // Revolut: typed with its @, kept without
     await ana.tap({ button: "Add a way", within: ".pt-sec" });

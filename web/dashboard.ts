@@ -4570,6 +4570,8 @@ class Dashboard {
         "div",
         "card pt-card",
         h("p", "pt-sub", `${this.w("Everyone in the group sees these.", "You both see these.")} Only your passkey can change them.`),
+        // the same list everywhere: the start page saves it to every group and tab ticked there (web/ways-all.ts)
+        listAll().length > 1 ? h("p", "pt-all", h("a", { attrs: { href: "/#ways" } }, this.w("Set them for all your groups and tabs at once", "Set them everywhere at once")), " on the start page.") : null,
         list,
         ...tail,
         f.dirty ? h("div", "pt-btns", f.save, undo) : null,
