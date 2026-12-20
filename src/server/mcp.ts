@@ -220,7 +220,7 @@ const INSTRUCTIONS_TEXT = `Chit: a shared expense ledger for one group of friend
 - Any currency is fine: currency = the one paid in; fx is optional. When a rate is wanted and the person does not say how, use the first that applies and say which: (1) what the bank charged: fx charged; (2) paid in cash: fx cash_from "auto" (the payer's cash sources); (3) a rate you look up for that day: fx rate with its source; {{NORATE}}
 - Cash: "I withdrew 1M ARS, the bank says 400 EUR with the fee" -> chit_cash (splits nothing). "Paid cash" -> fx [{cash_from: "auto"}]. Don't ask whether something was paid in cash.
 - Saving: a clear, simple ask ("taxi 12k, split three ways, I paid", "delete the last one", a payment, a note, cash taken out) is ONE call with confirmed: true; ask nothing, then say in one line what was saved and any default you assumed. Call without confirmed (a preview, nothing saved) only when you had to guess something that changes who owes what (an unclear split, a receipt split by item, an amount you could not read, which entry is meant), and always for chit_import and chit_amend: show the preview as it is, short, and end with "OK?", no other question in that turn and no "shall I save it?" speech; on any yes, repeat the call with confirmed: true and the preview's confirm_token, then say what was saved in one line. If the person told you to just log things without checking, never stop at a preview (chit_import and chit_amend still need one). A result that starts "Not saved: needs a look" is a preview: show it and end with "OK?". "Already saved as #N" means it is saved: say so, and never send it again with allow_duplicate unless the person says it really is a second one. If a result says something changed since the preview, show the new preview and ask again.
-- Fixes, when the person asks: any member may fix or void any entry. chit_history finds it; send replaces: <its seq> with only what changes (everything you leave out is kept from that entry); only remove it: chit_void ("delete the last one": seq "last").
+- Fixes, when the person asks: any member may fix or void any entry. chit_history finds it; send replaces: <its seq> with only what changes (everything you leave out is kept from that entry); only remove it: chit_void ("delete the last one": seq "last"). On the dashboard they can do it themselves too: Fix and Delete on the entry's card in History; Mark paid on Settle up takes a part of a row, or another day.
 - For the same correction across many entries (adding someone to past entries, re-splitting a period), list the entries with chit_history, pick them by what the person said, and send them in one chit_amend so they see one preview.
 - Carrying balances into another group ("move what's left into the new trip's group", when the person has both groups connected): preview BOTH sides first. In the old group, one chit_record_payment per open balance that brings it to zero, note "carried over to <new group>, not paid". In the new group, the same amounts as opening balances with imported: "carried over from <old group>, record <its check code>". Match people by name, show the mapping, and stop and ask if someone is missing in the new group.
 - To show everything in a currency the group did not record rates for, look up today's rate, pass it in \`rates\` with its source, and say which rate you used.
@@ -935,7 +935,7 @@ function groupTools(ctx: McpContext): ToolSet {
   async function sign(state: State, draft: Draft): Promise<SignedEvent> {
     // a connector link can be shared: it never sets where anyone is paid (the fold refuses it too: passkey-only), and
     // says how a payment was made only while PAY_TO_WRITES is on (an older app cannot read it)
-    if ((draft as { type: string }).type === "pay_to") throw new InputError("ways to be paid are set on the dashboard's Group tab, with the person's own passkey.");
+    if ((draft as { type: string }).type === "pay_to") throw new InputError("ways to be paid are set on the dashboard's Group tab, or for all of the person's groups at once on the start page, with their own passkey.");
     if (!payToOn && "via" in draft.body) throw new InputError("how a payment was made (via) is not switched on on this server.");
     const unsigned = {
       v: 1,
@@ -1312,7 +1312,7 @@ function groupTools(ctx: McpContext): ToolSet {
           "Tell the person this first.",
         ways.length
           ? `  ${asker}'s ways to be paid (signed by ${asker}'s passkey; give them exactly as here): ${ways.map(wayText).join(" · ")}`
-          : `  ${asker} has listed no ways to be paid: they add them on the dashboard's Group tab, or say how in person.`,
+          : `  ${asker} has listed no ways to be paid: they add them on the dashboard's Group tab (or the start page, for all their groups at once), or say how in person.`,
       );
       toData.push({ seq: r.seq, by: r.by, by_name: asker, at: r.ts, owed: owed.rows.map((x) => ({ amount: x.amt, currency: x.cur, formatted: money(x.amt, x.cur) })), ways });
     }

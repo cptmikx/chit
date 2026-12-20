@@ -38,8 +38,9 @@ Four rules shape everything:
    itself (where the browser allows it).
 2. **No balance without a record.** Balances are computed from the entries, on the server and again on each phone.
    To change who owes what, you append an entry. There is no other door.
-3. **Everyone can fix everything, in the open.** Any member can correct or void any entry, by telling their assistant
-   (the page itself can't yet). The fix is a new signed entry; the old one stays visible, struck through.
+3. **Everyone can fix everything, in the open.** Any member can correct or delete any entry, by telling their
+   assistant or with Fix and Delete on the entry's card. The fix is a new signed entry; the old one stays visible,
+   struck through.
 4. **The server is a dumb shelf.** It keeps entries in order and stores no member's signing key. Your connector link is
    one, and passes through the server each time your assistant uses it (see [Status](#status)).
 
@@ -58,7 +59,8 @@ Also in the box:
   then follow on a phone it knows, and each can be turned off.
 - **Tick off what you've seen.** A private mark in History, the same on each of your devices. The others in the
   group never see it. With tick sync on, the server keeps it, outside the record, so whoever runs the server could.
-- **Ways to pay, and asking for it.** List your Revolut tag, IBAN or USDC address, signed by your passkey. "Ask to pay"
+- **Ways to pay, and asking for it.** List your Revolut tag, IBAN or USDC address, signed by your passkey, in one group
+  or from the start page in all of them at once (one passkey check for each). "Ask to pay"
   tells the person who owes you, with your details ready to copy. Chit never moves money itself, and "paid" means someone
   said so.
 - **Where you stand, across everything.** The start page adds up all your groups and tabs, worked out on your phone.

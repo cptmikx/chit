@@ -1,10 +1,10 @@
 // /g/<group>#<view key>: the verified dashboard.
 import { rateText } from "../src/core/show.ts";
-import type { CryptoWay, Currency, EventBodyOf, Member, MemberId, Net, OpenRequest, PayVia, PayWay, Share, SignedEvent, State, Transfer, UnsignedEvent } from "../src/core/types.ts";
+import type { CryptoWay, Currency, Day, Entry, EventBodyOf, Member, MemberId, Net, OpenRequest, PayVia, PayWay, Share, SignedEvent, State, Transfer, UnsignedEvent } from "../src/core/types.ts";
 import { applyEvent, groupFingerprint, ledgerFingerprint, membershipLog } from "../src/core/chain.ts";
 import { b64, canonical, nameKey, unb64 } from "../src/core/codec.ts";
 import { ed25519PublicKey } from "../src/core/crypto.ts";
-import { allConverted, autoFx, autoTarget, marketDays, marketRate, notConverted, nothingConverts, viewIn, type DayTables, type MarketTable, type ViewIn } from "../src/core/convert.ts";
+import { allConverted, autoFx, autoTarget, isAutoRate, marketDays, marketRate, notConverted, nothingConverts, viewIn, type DayTables, type MarketTable, type ViewIn } from "../src/core/convert.ts";
 import { dayRange } from "../src/core/show.ts";
 import { balances, cashLots, mainCurrencyOf, mergeNet, simplify } from "../src/core/ledger.ts";
 import { apportion, convertMinor, parseAmount } from "../src/core/money.ts";
@@ -92,6 +92,10 @@ import { TabPanel, type TabHost } from "./tab.ts";
 import { standLabel, viewCurrencies } from "./stats.ts";
 import { SPLIT4, choiceOf, homeSummary, otherOf, split4, split4Label, standingText, tabMemo, type Split4 } from "./tab-view.ts";
 import { SPLIT_MODES, amountText, readAs, shareWeight, splitByAmounts, splitByShares, stepShares, typedAmount, type SplitMode, type SplitRow } from "./split.ts";
+import { EntryEditor, FieldProblem, lockedMoney, peekAmount, readAmount, showProblem, textOf, type FixOf } from "./entry-edit.ts";
+import { dayField, type DayField } from "./day-field.ts";
+import { endProblem, evenParts, fixedExpense, goneText, isEven, locksOf, owedAfter, ratesAfter, unchanged, type AutoRate, type MoneyFix } from "./fix.ts";
+import { afterPaying, afterText, apartText, openElsewhere, paidApart } from "./pay-part.ts";
 import { TICK_KEY, TICK_SYNC_KEY, adoptTicks, compact, mergeSynced, parseTicks, reconcile, seenLine, startTicks, tickAll, tickDelta, tickTargets, ticker, ticksText, undoTicks, unionTicks, withTicks, type TickRow, type Ticks } from "./ticks.ts";
 
 const HISTORY_PAGE = 30;
@@ -219,7 +223,10 @@ const HISTORY_VIEW_KEY = "chit:history-view";
 /** The add form, built once per signed-in person; `refresh` brings its lists up to date without touching what is typed. */
 interface AddForm {
   det: HTMLDetailsElement;
+  /** what the card opens to (a fix puts it into the entry's card instead) */
+  body: HTMLElement;
   desc: HTMLInputElement;
+  save: HTMLButtonElement;
   refresh: (st: State) => void;
 }
 
@@ -287,6 +294,12 @@ interface PayConfirm {
    * once its Mark paid was tapped: the confirm then carries the way (a prefilled note, the transaction for crypto,
    * and `via`, the way as it was shown) */
   sheet?: { picked: PayPick | null; marking: boolean; note: HTMLInputElement; tx: HTMLInputElement };
+  /** how much was paid (the row's whole amount until the person types another: `typed`), and on which day */
+  amt: HTMLInputElement;
+  typed: boolean;
+  day: DayField;
+  /** the confirm's lines as last drawn, said again as the amount or the day change */
+  sync?: () => void;
 }
 
 /** One way of a payee (or of one person in a payee party) on the pay sheet. */
@@ -355,6 +368,32 @@ class Dashboard {
   private readonly open = new Set<number>();
   /** imported-entry groups the person opened, by their newest seq */
   private readonly openGroups = new Set<number>();
+  /** Fix and Delete on an opened History card (web/entry-edit.ts): what is open there and typed survives a redraw */
+  private readonly editor = new EntryEditor({
+    state: () => this.data.state,
+    me: () => {
+      const st = this.data.state;
+      // a browser that can't sign gets no Fix or Delete it could never finish
+      return st && !st.closed && this.data.ok && !passkeyProblem() ? (this.me()?.member ?? null) : null;
+    },
+    self: () => this.me()?.member ?? null,
+    sign: (make, step) => this.signFresh(make, step),
+    expenseForm: (me, fix) => {
+      const f = this.buildAdd(me, fix);
+      return { el: f.body, first: f.desc, save: f.save, refresh: f.refresh };
+    },
+    ratesFor: (e, currency, day, step) => this.fixRates(e, currency, day, step),
+    rateLine: (st, e, currency, amount, day, again) => this.fixRateLine(st, e, currency, amount, day, again),
+    noRate: NO_RATE_NOW,
+    dayWord,
+    open: this.open,
+    redraw: (seq) => {
+      const st = this.data.state;
+      if (st) this.still(seq, () => this.renderHistory(st));
+    },
+    jump: (seq) => this.jump(seq),
+    say: (text) => this.say(text),
+  });
   private rec: { key: string; url: string; json: string; file: string; size: number } | null = null;
   /** why "trust the server's record" did not switch to it (acceptCurrent's answer), shown in the red banner */
   private acceptWhy: string | null = null;
@@ -668,6 +707,39 @@ class Dashboard {
     return `≈ ${money(got.converted, got.fx.to)} at ${day === localDay(new Date()) ? "today's market rate" : `the market rate of ${fmtDay(day)}`}`;
   }
 
+  /** A fix on the page: whether its day's market rate is looked up (as for a new entry: web/fix.ts ratesAfter), the
+   * table asked fresh before the passkey, as the add form does. */
+  private async fixRates(e: Entry, currency: Currency, day: Day, step: (t: string) => void): Promise<{ tried: boolean; auto: (st: State) => AutoRate }> {
+    const st0 = this.data.state;
+    const r = ratesAfter(e.body, currency, day);
+    const tried = !!st0 && this.autoRateOn && r.fresh && !r.kept.length && !!autoTarget(st0, { currency });
+    let table: MarketTable | null = null;
+    if (tried) {
+      step("Getting that day's market rate…");
+      table = await this.tableFor(day);
+    }
+    return { tried, auto: (st) => (c, amount, d) => this.autoFor(st, c, amount, d, table)?.fx };
+  }
+
+  /** What a fixed entry comes to in the main currency before signing: at the rate it keeps, or the one looked up. */
+  private fixRateLine(st: State, e: Entry, currency: Currency, amount: number | null, day: Day, again: () => void): string {
+    const r = ratesAfter(e.body, currency, day);
+    if (r.fresh && !r.kept.length) {
+      const line = this.autoLine(st, currency, amount, day, again);
+      // the old rate was of the old day (or currency): it goes, and the person sees that before signing
+      if (line || !e.body.fx?.length || !autoTarget(st, { currency })) return line;
+      return `No market rate known here for ${fmtDay(day)}: it saves without a rate and shows at that day's rate.`;
+    }
+    const f = r.kept[0];
+    if (!f || amount === null || f.charged !== undefined || f.lots?.length) return "";
+    try {
+      const v = convertMinor(amount, currency, f.to, f.rate);
+      return `≈ ${money(v, f.to)} at ${isAutoRate(f) ? `the market rate of ${fmtDay(day)}, as before` : `the rate given with it (${f.source}), kept`}`;
+    } catch {
+      return "";
+    }
+  }
+
   /** The table of `day` for the automatic rate: asked fresh from the server (today's may have moved since the page
    * loaded), within RATE_BUDGET_MS; a past day's kept one is used as it is. null: none, or no answer in time (the
    * entry is then signed without a rate). */
@@ -955,6 +1027,15 @@ class Dashboard {
 
   /** Build, sign (one passkey check), check locally, post. Returns the accepted event. `proofFor`: with a delegate that
    * adds the person's pasted connector link, its proof for exactly that delegate (made before the passkey tap). */
+  /** A fix or a delete: checked on the record as it is right now, so what changed meanwhile is said before any passkey. */
+  private async signFresh(make: (st: State) => EventBodyOf, step: (t: string) => void): Promise<SignedEvent> {
+    step("Getting the latest entries…");
+    if (await this.data.pullNow()) this.render();
+    // nothing is signed on an older copy: a pull that failed stops here, before any passkey
+    if (this.data.pullError) throw new Error(this.data.pullError);
+    return this.sign(make, step);
+  }
+
   private async sign(make: (st: State) => EventBodyOf, step: (t: string) => void, proofFor?: (ev: UnsignedEvent) => Promise<string>): Promise<SignedEvent> {
     const me = this.me();
     if (!me) throw new Error("Your passkey isn't linked on this phone. Use “This is me” first.");
@@ -971,6 +1052,8 @@ class Dashboard {
       }
       if (!this.data.ok) throw new Error("The record didn't check out on this phone, so signing is off until that is fixed.");
       const st = this.data.state!;
+      // the record takes nothing after a close: said before the passkey, not after it
+      if (st.closed) throw new Error("This tab is closed, so nothing more can be added. Nothing was signed.");
       const ev = {
         v: 1,
         group: this.data.group,
@@ -1590,18 +1673,31 @@ class Dashboard {
     this.addEl.scrollIntoView({ behavior: motion(), block: "start" });
   }
 
-  private buildAdd(me: MemberId): AddForm {
+  /** The add form. `fix`: opened on an entry instead, to save a correction of it (web/entry-edit.ts): its values filled
+   * in, ids of its own ("fix-…"), and what it can't represent kept as it is and said (web/fix.ts). */
+  private buildAdd(me: MemberId, fix?: FixOf): AddForm {
     const today = () => localDay(new Date());
-    const desc = h("input", { class: "input", attrs: { id: "add-desc", type: "text", maxlength: "120", placeholder: "Taxi to the airport", autocomplete: "off", enterkeyhint: "next" } });
-    const amt = h("input", { class: "input amt-in", attrs: { id: "add-amt", type: "text", inputmode: "decimal", placeholder: "0.00", autocomplete: "off", enterkeyhint: "go" } });
-    const cur = h("select", { class: "select", attrs: { id: "add-cur", "aria-label": "Currency" } });
-    const payer = h("select", { class: "select", attrs: { id: "add-payer" } });
-    const kind = h("select", { class: "select", attrs: { id: "add-kind" } }, ...KINDS.map(([k]) => h("option", { attrs: { value: k } }, capital(k))));
+    const at = fix ? "fix" : "add";
+    const old = fix?.entry.body;
+    const locks = fix ? locksOf(fix.entry) : null;
+    // the record takes 200 characters; an assistant's description may be longer than the form's own 120
+    const desc = h("input", { class: "input", attrs: { id: `${at}-desc`, type: "text", maxlength: fix ? "200" : "120", placeholder: "Taxi to the airport", autocomplete: "off", enterkeyhint: "next" } });
+    const amt = h("input", { class: "input amt-in", attrs: { id: `${at}-amt`, type: "text", inputmode: "decimal", placeholder: "0.00", autocomplete: "off", enterkeyhint: "go" } });
+    const cur = h("select", { class: "select", attrs: { id: `${at}-cur`, "aria-label": "Currency" } });
+    const payer = h("select", { class: "select", attrs: { id: `${at}-payer` } });
+    const kind = h("select", { class: "select", attrs: { id: `${at}-kind` } }, ...KINDS.map(([k]) => h("option", { attrs: { value: k } }, capital(k))));
     kind.value = "other";
+    if (old) {
+      // a kind of its own ("museum"), or none at all, stays as it was unless another is picked
+      if (old.kind === undefined) kind.prepend(h("option", { attrs: { value: "" } }, "None"));
+      else if (!KINDS.some(([k]) => k === old.kind)) kind.append(h("option", { attrs: { value: old.kind } }, capital(old.kind)));
+      kind.value = old.kind ?? "";
+    }
     // the day as people say it ("Today", "Tue 8 Dec") on a field that opens the phone's own date picker; the real
     // date input lies over it, invisible, so a tap anywhere on the field reaches it
-    const day = h("input", { class: "date-native", attrs: { id: "add-day", type: "date", value: today() } });
-    const dayFace = h("span", { class: "date-face", attrs: { "aria-hidden": "true" } }, "Today");
+    const day = h("input", { class: "date-native", attrs: { id: `${at}-day`, type: "date", value: old?.date ?? today() } });
+    const dayFace = h("span", { class: "date-face", attrs: { "aria-hidden": "true" } }, old ? dayWord(old.date) : "Today");
+    const dayOr = () => (/^\d{4}-\d{2}-\d{2}$/.test(day.value) ? day.value : (old?.date ?? today()));
     const dayBox = h("span", "date-box", icon("calendar", "icon sm"), dayFace, day);
     day.addEventListener("click", () => {
       try {
@@ -1610,11 +1706,11 @@ class Dashboard {
         /* already open, or not allowed here: the input still takes the tap */
       }
     });
-    const chips = h("div", { class: "chips", attrs: { id: "add-split", role: "group", "aria-labelledby": "add-split-l" } });
+    const chips = h("div", { class: "chips", attrs: { id: `${at}-split`, role: "group", "aria-labelledby": `${at}-split-l` } });
     // two people (a tab; with TAB_WRITES, a group of two): four plain choices in place of "Paid by" and the chips
     let choice: Split4 = "me-even";
     let two: { other: MemberId; name: string } | null = null;
-    const seg4 = h("div", { class: "split4", attrs: { id: "add-split4", role: "radiogroup", "aria-label": "Who paid, and how it splits" } });
+    const seg4 = h("div", { class: "split4", attrs: { id: `${at}-split4`, role: "radiogroup", "aria-label": "Who paid, and how it splits" } });
     const drawSeg4 = () => {
       replaceKids(
         seg4,
@@ -1654,18 +1750,18 @@ class Dashboard {
     const typed: Record<"shares" | "amounts", Map<MemberId, string>> = { shares: new Map(), amounts: new Map() };
     const modeSeg = h(
       "div",
-      { class: "seg split-mode", attrs: { id: "add-mode", role: "group", "aria-labelledby": "add-split-l" } },
+      { class: "seg split-mode", attrs: { id: `${at}-mode`, role: "group", "aria-labelledby": `${at}-split-l` } },
       ...SPLIT_MODES.map(([v, label]) => h("button", { class: "seg-btn", attrs: { type: "button", "data-mode": v, "aria-pressed": String(v === mode) }, onclick: () => setMode(v) }, label)),
     );
-    const rowsEl = h("div", { class: "sp-rows", attrs: { id: "add-rows", role: "group", "aria-labelledby": "add-split-l", hidden: "" } });
-    const otherWay = h("button", { class: "linkish small", attrs: { type: "button", id: "add-other-way" }, onclick: () => setMode("shares") }, "Split by shares or amounts");
+    const rowsEl = h("div", { class: "sp-rows", attrs: { id: `${at}-rows`, role: "group", "aria-labelledby": `${at}-split-l`, hidden: "" } });
+    const otherWay = h("button", { class: "linkish small", attrs: { type: "button", id: `${at}-other-way` }, onclick: () => setMode("shares") }, "Split by shares or amounts");
     // AUTO_RATE: what it comes to in the main currency at the day's market rate, before signing
-    const autoEl = h("p", { class: "add-auto", attrs: { id: "add-auto", "aria-live": "polite" } });
+    const autoEl = h("p", { class: "add-auto", attrs: { id: `${at}-auto`, "aria-live": "polite" } });
     // "12,500" in a currency with three decimals: which of the two it was taken as, before signing
-    const readEl = h("p", { class: "add-auto", attrs: { id: "add-read", "aria-live": "polite", hidden: "" } });
+    const readEl = h("p", { class: "add-auto", attrs: { id: `${at}-read`, "aria-live": "polite", hidden: "" } });
     const moreSum = h("span", "more-sum");
-    const splitField = h("div", "field split-field", h("div", "split-head", h("span", { class: "field-l", attrs: { id: "add-split-l" } }, "Split"), modeSeg), chips, rowsEl, each, h("p", "add-hint", "A receipt with items? Tell your assistant."));
-    const payerField = h("label", { class: "field", attrs: { for: "add-payer" } }, h("span", null, "Paid by"), h("span", "sel", payer));
+    const splitField = h("div", "field split-field", h("div", "split-head", h("span", { class: "field-l", attrs: { id: `${at}-split-l` } }, "Split"), modeSeg), chips, rowsEl, each, h("p", "add-hint", "A receipt with items? Tell your assistant."));
+    const payerField = h("label", { class: "field", attrs: { for: `${at}-payer` } }, h("span", null, "Paid by"), h("span", "sel", payer));
     // the four choices sit right under the amount (no fold to open); the split's line goes with them
     const seg4Field = h("div", { class: "field split4-field", attrs: { hidden: "" } }, seg4, otherWay);
     const moreBody = h(
@@ -1674,8 +1770,8 @@ class Dashboard {
       h(
         "div",
         "add-row",
-        h("label", { class: "field", attrs: { for: "add-day" } }, h("span", null, "Day"), dayBox),
-        h("label", { class: "field", attrs: { for: "add-kind" } }, h("span", null, "Category"), h("span", "sel", kind)),
+        h("label", { class: "field", attrs: { for: `${at}-day` } }, h("span", null, "Day"), dayBox),
+        h("label", { class: "field", attrs: { for: `${at}-kind` } }, h("span", null, "Category"), h("span", "sel", kind)),
       ),
       splitField,
     );
@@ -1686,13 +1782,14 @@ class Dashboard {
       moreBody,
     );
     const status = statusLine();
-    status.id = "add-status";
-    const btn = button("Add with my passkey", "btn primary", "key");
+    status.id = `${at}-status`;
+    const btn = button(fix ? "Save with my passkey" : "Add with my passkey", "btn primary", "key");
     const det = h("details", "card add-card");
     det.addEventListener("toggle", () => this.root.classList.toggle("adding", det.open));
 
     // what the people chips say; kept across refreshes by member id (someone new starts picked)
     const picked = new Map<MemberId, boolean>();
+    let moneyTouched = false;
     const pickedIds = () => [...chips.querySelectorAll<HTMLElement>(".pchip")].filter((c) => c.getAttribute("aria-pressed") === "true").map((c) => c.dataset.m!);
     const amountOf = (): number | null => {
       const raw = amountText(amt.value, cur.value);
@@ -1704,7 +1801,20 @@ class Dashboard {
         return null;
       }
     };
-    const people = () => this.data.state?.members.filter((m) => m.removed_seq === null) ?? [];
+    // a fix keeps whoever the entry names, someone removed since too (the record allows that)
+    const named = new Set(old ? [...old.paid, ...old.owed].map((s) => s.m) : []);
+    const people = () => this.data.state?.members.filter((m) => m.removed_seq === null || named.has(m.id)) ?? [];
+    // a fix opens on the entry: its amount, who is in, and how it splits
+    if (old) amt.value = typedAmount(old.total, old.currency);
+    if (old && !locks?.money) {
+      for (const m of people()) picked.set(m.id, old.owed.some((s) => s.m === m.id));
+      // shares that aren't even, or (for two) all of it on the one who paid, are typed out as amounts
+      const self = old.owed.length === 1 && old.owed[0]!.m === old.paid[0]!.m && people().length === 2;
+      if (!isEven(old.owed) || self) {
+        mode = "amounts";
+        for (const s of old.owed) typed.amounts.set(s.m, typedAmount(s.amt, old.currency));
+      }
+    }
     const rowsOf = (k: "shares" | "amounts"): SplitRow[] => people().map((m) => ({ m: m.id, text: typed[k].get(m.id) ?? "" }));
     const rowInput = (m: MemberId) => rowsEl.querySelector<HTMLInputElement>(`[data-m="${m}"] .sp-in`);
     const setRow = (m: MemberId, text: string) => {
@@ -1728,7 +1838,7 @@ class Dashboard {
       replaceKids(
         rowsEl,
         ...list.map((m, i) => {
-          const id = `add-sp-${m.id}`;
+          const id = `${fix ? "fix" : "add"}-sp-${m.id}`; // (`at` here is where the typing was)
           const last = i === list.length - 1;
           const box = h("input", { class: "sp-in", attrs: { id, type: "text", inputmode: "decimal", autocomplete: "off", maxlength: "20", enterkeyhint: last ? "done" : "next", placeholder: k === "shares" ? "0" : typedAmount(0, cur.value || "USD") } });
           box.value = typed[k].get(m.id) ?? "";
@@ -1767,6 +1877,8 @@ class Dashboard {
       // for two it sits under the amount, where the four choices were; else in the fold
       if (two && splitField.parentElement === moreBody) seg4Field.after(splitField);
       else if (!two && splitField.parentElement !== moreBody) moreBody.append(splitField);
+      // a fix whose money stays as it is: no split to show (the card above has it)
+      if (locks?.money) seg4Field.hidden = splitField.hidden = true;
       // the one line on what it comes to goes with whichever split is shown
       if (four && each.parentElement !== seg4Field) otherWay.before(each);
       else if (!four && each.parentElement !== splitField) rowsEl.after(each);
@@ -1851,7 +1963,7 @@ class Dashboard {
       const ids = pickedIds();
       const st = this.data.state;
       const who = mode !== "even" ? (mode === "shares" ? "By shares" : "By amounts") : !ids.length ? "Nobody" : ids.length === all ? "Split evenly" : st ? andList(ids.map((m) => nameOf(st, m))) : `${ids.length} people`;
-      const d = /^\d{4}-\d{2}-\d{2}$/.test(day.value) ? dayWord(day.value) : "Today";
+      const d = dayWord(dayOr());
       dayFace.textContent = d;
       moreSum.textContent = `${d} · ${capital(kind.value)} · ${who}`;
       const total = amountOf();
@@ -1860,13 +1972,12 @@ class Dashboard {
         if (total === null) replaceKids(each, choice.endsWith("even") ? "Half each." : choice === "me-all" ? `All of it is ${two.name}'s share.` : "All of it is your share.");
         else {
           const meId = me;
-          const sh = split4(choice, meId, two.other, total).owed;
+          const sh = owedNow(total) ?? split4(choice, meId, two.other, total).owed;
           const mine = sh.find((x) => x.m === meId)?.amt ?? 0;
           const theirs = sh.find((x) => x.m === two!.other)?.amt ?? 0;
           replaceKids(each, "Your share ", h("span", "amt-txt", money(mine, cur.value)), ` · ${two.name}'s `, h("span", "amt-txt", money(theirs, cur.value)));
         }
-        const date2 = /^\d{4}-\d{2}-\d{2}$/.test(day.value) ? day.value : today();
-        const line2 = st ? this.autoLine(st, cur.value, total, date2, summarize) : "";
+        const line2 = st ? rateLine(st, total, dayOr()) : "";
         autoEl.textContent = line2;
         autoEl.hidden = !line2;
         return;
@@ -1874,15 +1985,17 @@ class Dashboard {
       // what each one's share comes to, as soon as there is an amount
       if (mode !== "even") sayRows(total);
       else if (total !== null && ids.length > 1) {
-        const hi = Math.max(...apportion(total, ids.map(() => 1)));
-        replaceKids(each, h("span", "amt-txt", money(hi, cur.value)), ` each, split evenly between ${ids.length}`);
+        // the shares as they will be signed: who has the odd cent is said
+        const sh = owedNow(total) ?? ids.map((m, i) => ({ m, amt: apportion(total, ids.map(() => 1))[i]! }));
+        const p = evenParts(sh);
+        const more = p.more.length && st ? [` (${andList(p.more.map((m) => nameOf(st, m)))} `, h("span", "amt-txt", money(p.hi, cur.value)), ")"] : [];
+        replaceKids(each, h("span", "amt-txt", money(p.lo, cur.value)), ` each, split evenly between ${sh.length}`, ...more);
       } else if (total !== null && ids.length === 1) {
         replaceKids(each, "All of it on ", st ? nameOf(st, ids[0]!) : "one person", ": ", h("span", "amt-txt", money(total, cur.value)));
       } else {
         replaceKids(each, ids.length ? "Split evenly between the people picked." : "Pick at least one person.");
       }
-      const date = /^\d{4}-\d{2}-\d{2}$/.test(day.value) ? day.value : today();
-      const line = st ? this.autoLine(st, cur.value, total, date, summarize) : "";
+      const line = st ? rateLine(st, total, dayOr()) : "";
       autoEl.textContent = line;
       autoEl.hidden = !line;
     };
@@ -1901,6 +2014,19 @@ class Dashboard {
     day.addEventListener("change", summarize);
     day.addEventListener("input", summarize);
     kind.addEventListener("change", summarize);
+    // a fix keeps the entry's money to the byte until the person touches it: a form drawn anew under them (someone left,
+    // the four choices came or went) is no change of theirs. Only a person's own input fires these; on capture, so
+    // what each control redraws already counts it
+    for (const [el, ev] of [[amt, "input"], [cur, "change"], [payer, "change"], [chips, "click"], [seg4, "click"], [modeSeg, "click"], [otherWay, "click"], [rowsEl, "input"], [rowsEl, "click"]] as const) {
+      el.addEventListener(ev, () => (moneyTouched = true), true);
+    }
+    seg4.addEventListener(
+      "keydown",
+      (ev) => {
+        if (ev.key.startsWith("Arrow")) moneyTouched = true;
+      },
+      true,
+    );
     chips.addEventListener("click", (ev) => {
       const chip = (ev.target as Element).closest<HTMLElement>(".pchip");
       if (!chip) return;
@@ -1926,8 +2052,8 @@ class Dashboard {
 
     let listKey = "";
     const refresh = (st: State) => {
-      const live = st.members.filter((m) => m.removed_seq === null);
-      const own = this.leadCurrency(st);
+      const live = st.members.filter((m) => m.removed_seq === null || named.has(m.id));
+      const own = old?.currency ?? this.leadCurrency(st);
       const curs = [...new Set([...this.currencies(st), ...(own ? [own] : []), "USD", "EUR"])];
       const lead = own || curs[0]!;
       const key = JSON.stringify([live.map((m) => [m.id, m.name]), curs]);
@@ -1946,7 +2072,7 @@ class Dashboard {
         const option = (c: Currency) => h("option", { attrs: { value: c } }, c);
         replaceKids(cur, ...curs.map(option), h("optgroup", { attrs: { label: "All currencies" } }, ...CURRENCIES.filter((c) => !curs.includes(c)).map(option)));
         cur.value = ownPick ? keepCur : (curSet = lead);
-        const keepPayer = payer.value || me;
+        const keepPayer = payer.value || old?.paid[0]!.m || me;
         replaceKids(payer, ...live.map((m) => h("option", { attrs: { value: m.id } }, m.id === me ? `${m.name} (you)` : m.name)));
         payer.value = live.some((m) => m.id === keepPayer) ? keepPayer : me;
         replaceKids(
@@ -1954,7 +2080,7 @@ class Dashboard {
           ...live.map((m) =>
             h(
               "button",
-              { class: "pchip", attrs: { type: "button", "aria-pressed": String(picked.get(m.id) ?? true), "data-m": m.id } },
+              { class: "pchip", attrs: { type: "button", "aria-pressed": String(picked.get(m.id) ?? !old), "data-m": m.id } },
               avatar(st, m.id),
               h("span", "pchip-n", m.name),
               icon("check", "icon pchip-tick"),
@@ -1964,7 +2090,14 @@ class Dashboard {
       } else if (cur.value === curSet && lead !== curSet && curs.includes(lead)) {
         cur.value = curSet = lead; // nothing picked by hand: follow the group's leading currency
       }
-      if (o && !two && mode === "even") choice = choiceOf(payer.value, pickedIds().filter((m) => live.some((x) => x.id === m)), me, o.id); // and back
+      if (o && !two && mode === "even") {
+        // and back. All of it the payer's own is none of the four choices: typed out as amounts, never made half each
+        const picks = pickedIds().filter((m) => live.some((x) => x.id === m));
+        if (picks.length === 1 && picks[0] === payer.value) {
+          if (!typed.amounts.get(payer.value)) typed.amounts.set(payer.value, old && !moneyTouched ? typedAmount(old.total, old.currency) : amt.value.trim());
+          mode = "amounts";
+        } else choice = choiceOf(payer.value, picks, me, o.id);
+      }
       const was = two ? `${two.other}:${two.name}` : "";
       two = o ? { other: o.id, name: o.name } : null;
       if ((two ? `${two.other}:${two.name}` : "") !== was) drawSeg4();
@@ -1973,14 +2106,6 @@ class Dashboard {
       summarize();
     };
 
-    /** A problem with one field: it is marked, and the person is taken to it. */
-    class FieldProblem extends Error {
-      readonly field: HTMLElement;
-      constructor(field: HTMLElement, message: string) {
-        super(message);
-        this.field = field;
-      }
-    }
     const evenSplit = (total: number): Share[] => {
       const picks = pickedIds();
       if (!picks.length) throw new FieldProblem(chips, "Pick at least one person to split it with.");
@@ -2007,6 +2132,7 @@ class Dashboard {
     /** the entry just like this one the person was told about: a second tap adds it all the same */
     let twinOk = 0;
     btn.addEventListener("click", () => {
+      if (fix) return saveFix();
       for (const el of [desc, amt, chips, ...rowsEl.querySelectorAll(".sp-in")]) clearBad(el);
       void runBusy(
         btn,
@@ -2096,26 +2222,111 @@ class Dashboard {
       );
     });
 
-    det.append(
-      h("summary", null, h("span", "plus-dot", icon("plus", "icon sm")), h("span", null, "Add an expense")),
-      h(
-        "div",
-        "add-body",
-        h("label", { class: "field", attrs: { for: "add-desc" } }, h("span", null, "What was it?"), desc),
-        h(
-          "div",
-          "add-row add-money",
-          h("div", "field", h("label", { class: "field-l", attrs: { for: "add-amt" } }, "Amount"), h("div", "amt-box", amt, h("span", "sel cur-sel", cur))),
-          payerField,
-        ),
-        readEl,
-        seg4Field,
-        autoEl,
-        more,
-        h("div", "add-actions", btn, status),
-      ),
+    // a fix: the parts the add form has no field for, and its own way to save
+    const fixed = fix && old ? this.fixParts(fix, old, desc) : null;
+    /** The money as it will be signed: from the form, or (a fix) the entry's own while the person hasn't touched it. */
+    const formMoney = (total: number): MoneyFix => {
+      const c = cur.value;
+      const four = two && mode === "even" ? split4(choice, me, two.other, total) : null;
+      const owed = four ? four.owed : mode === "even" ? evenSplit(total) : rowSplit(total, c);
+      return { currency: c, total, paid: [{ m: four ? four.paid[0]!.m : payer.value, amt: total }], owed, evenly: mode === "even" };
+    };
+    const touchedMoney = (total: number): MoneyFix | undefined => (locks?.money || (fix && !moneyTouched) ? undefined : formMoney(total));
+    /** Who owes what, exactly as it will be signed; null while the form can't say yet. */
+    const owedNow = (total: number): Share[] | null => {
+      try {
+        return fix ? owedAfter(fix.entry, touchedMoney(total)) : formMoney(total).owed;
+      } catch {
+        return null;
+      }
+    };
+    const saveFix = () => {
+      if (!fix || !fixed) return;
+      const e = fix.entry;
+      for (const el of [desc, amt, chips, ...rowsEl.querySelectorAll(".sp-in"), ...fixed.fields]) clearBad(el);
+      void runBusy(
+        btn,
+        status,
+        async (step) => {
+          const text = fixed.desc();
+          if (!text) throw new FieldProblem(desc, "Say what it was first.");
+          const date = dayOr();
+          const last = fixed.end?.day();
+          const off = last === undefined ? null : endProblem(date, last);
+          if (off) throw new FieldProblem(fixed.end!.input, off);
+          const money = locks?.money ? undefined : touchedMoney(readAmount(amt, cur.value));
+          const change = { desc: text, date, ...(last === undefined ? {} : { end_date: last }), kind: kind.value, place: fixed.place(), note: fixed.note(), ...(money ? { money } : {}) };
+          if (unchanged(e, fixedExpense(e, me, change, () => undefined))) throw new Error("Nothing changed yet, so there is nothing to sign.");
+          const { tried, auto } = await this.fixRates(e, money?.currency ?? e.body.currency, date, step);
+          const saved = await this.signFresh((st) => {
+            // on the record as it is now: never a correction of an entry that changed or went meanwhile
+            const gone = goneText(st, e.seq, me, (m) => nameOf(st, m), e.hash);
+            if (gone) throw new Error(gone.text);
+            return { type: "expense", body: fixedExpense(e, me, change, auto(st)) };
+          }, step);
+          fix.done(saved.seq, tried && saved.type === "expense" && !saved.body.fx?.length ? ` ${NO_RATE_NOW}` : "");
+        },
+        (err) => {
+          if (err instanceof FieldProblem) {
+            showProblem(err, status);
+            if (err.field === chips) chips.querySelector<HTMLElement>(".pchip")?.focus();
+          }
+          setLabel(btn, err instanceof StaleError ? "Save again" : "Save with my passkey");
+          return describeError(err);
+        },
+      );
+    };
+    const rateLine = (st: State, total: number | null, date: string) =>
+      fix ? this.fixRateLine(st, fix.entry, cur.value, total, date, summarize) : this.autoLine(st, cur.value, total, date, summarize);
+
+    const moneyRow =
+      old && locks?.money
+        ? lockedMoney(money(old.total, old.currency), locks.money)
+        : h(
+            "div",
+            "add-row add-money",
+            h("div", "field", h("label", { class: "field-l", attrs: { for: `${at}-amt` } }, "Amount"), h("div", "amt-box", amt, old && locks?.currency ? h("span", "cur-fixed", old.currency) : h("span", "sel cur-sel", cur))),
+            payerField,
+          );
+    const body = h(
+      "div",
+      "add-body",
+      h("label", { class: "field", attrs: { for: `${at}-desc` } }, h("span", null, "What was it?"), desc),
+      moneyRow,
+      locks?.currency ? h("p", "add-hint", locks.currency) : null,
+      readEl,
+      seg4Field,
+      autoEl,
+      // a fix shows what is in the fold right away: the day is as likely to be wrong as the amount
+      fixed ? moreBody : more,
+      ...(fixed?.kids ?? []),
+      h("div", "add-actions", btn, fix?.cancel ?? null, status),
     );
-    return { det, desc, refresh };
+    // a fix: "Nothing changed yet" (or any other refusal) goes once something is changed
+    if (fix) for (const ev of ["input", "change"]) body.addEventListener(ev, () => btn.getAttribute("aria-busy") !== "true" && status.classList.contains("error") && setStatus(status, "", ""));
+    det.append(h("summary", null, h("span", "plus-dot", icon("plus", "icon sm")), h("span", null, "Add an expense")), body);
+    return { det, body, desc, save: btn, refresh };
+  }
+
+  /** What a fix adds to the add form: the last day of a stay, the place and the note (fields of their own), what it keeps
+   * as it is, and each typed text as it goes into the record (untouched: exactly what the entry says). */
+  private fixParts(fix: FixOf, old: FixOf["entry"]["body"], desc: HTMLInputElement) {
+    const place = h("input", { class: "input", attrs: { id: "fix-place", type: "text", maxlength: "120", autocomplete: "off" } }); // no example: it could pass for the entry's own
+    const note = h("textarea", { class: "input", attrs: { id: "fix-note", rows: "2", maxlength: "1000", autocomplete: "off" } });
+    const end = old.end_date !== undefined ? dayField("fix-end", old.end_date, dayWord, () => {}) : null;
+    return {
+      end,
+      fields: [place, note, ...(end ? [end.input] : [])],
+      desc: textOf(desc, old.desc, "The description", 200),
+      place: textOf(place, old.place, "The place", 120),
+      note: textOf(note, old.note, "The note", 1000),
+      kids: [
+        end ? h("label", { class: "field", attrs: { for: "fix-end" } }, h("span", null, "Last day"), end.box) : null,
+        h("label", { class: "field", attrs: { for: "fix-place" } }, h("span", null, "Place"), place),
+        h("label", { class: "field", attrs: { for: "fix-note" } }, h("span", null, "Note (everyone reads it)"), note),
+        fix.kept,
+      ],
+    };
   }
 
   private renderStanding(st: State, v: MoneyView, me: MemberId | null): void {
@@ -2147,34 +2358,36 @@ class Dashboard {
       return;
     }
     const any = v.cards.some((c) => c.transfers.length);
-    // "Mark paid" needs a real amount in a real currency: only in "Each currency", only for a member signed in here.
-    // On a party's row ("Ben + Cy → you") the confirm asks which of them paid (or got it)
-    const canMark = !!me && this.data.ok;
+    // "Mark paid" for a member signed in here, in any view: a payment is a real amount in a real currency, and in a view
+    // in one currency it is one in that currency (with the rate rules of any entry: none in the main currency, else that
+    // day's market rate into it), so it moves that view by exactly what was paid. On a party's row ("Ben + Cy → you")
+    // the confirm asks which of them paid (or got it)
+    // a closed tab takes nothing more (the fold's rule): no Mark paid, Pay, Ask to pay or ways to add there
+    const canMark = !!me && this.data.ok && !st.closed;
     let open = false;
     let index = 0;
     const asked = new Set<string>();
     let askOpen = false;
     const extra = (li: HTMLElement, t: Transfer, c: MoneyCard) => {
-      const key = `${c.cur}|${t.from}|${t.to}`;
+      // a row of the view in one currency is another row than the same currency's own (its amount differs)
+      const key = `${c.cur}${c.conv ? "*" : ""}|${t.from}|${t.to}`;
       li.dataset.key = key;
       const at = index++;
       // Ask to pay (REQUEST_WRITES): on a row someone owes me, in any view (a request names no amount), once a pair
       if (canMark && this.requestOn && this.askRow(st, li, t, me!, asked)) askOpen = true;
-      if (!canMark || v.to || c.conv || c.left) return;
+      if (!canMark) return;
       if (this.pay?.key === key) {
         open = true;
         this.pay.index = at;
       }
       // Pay (PAY_TO_WRITES): on a row I pay (or my party does), to someone who listed ways to be paid
       const payable = this.payToOn && hasMe(t.from, me) && this.payWaysOf(st, t.to).length > 0;
-      this.markPaid(st, li, t, c.cur, me!, key, payable);
+      this.markPaid(st, li, t, c.cur, me!, key, payable, c, c.left ? v.cards.find((x) => x.conv) : undefined);
     };
     const list = any ? transferList(st, v.cards, me, extra) : h("p", "settle-none", icon("check", "icon sm"), "All square: nobody owes anybody.");
     // the row it was open on is gone (paid by someone else, or the view changed): nothing left to confirm
     if (this.pay && !open && !payBusy(this.pay)) this.pay = null;
     if (this.ask && !askOpen && !this.ask.busy) this.ask = null;
-    // one quiet line, so the first view stays as it was
-    const hint = canMark && any && v.to ? "Switch to Each currency to mark a payment." : null;
     // someone owes me and I list no ways to be paid: say where they go (the Group tab), one tap away
     let ways: HTMLElement | null = null;
     if (canMark && this.payToOn && v.cards.some((c) => c.transfers.some((t) => hasMe(t.to, me))) && !(st.members.find((x) => x.id === me)?.pay_to?.ways.length)) {
@@ -2187,13 +2400,14 @@ class Dashboard {
       ways = h("p", "settle-ways", "They can't see how to pay you yet (Revolut, IBAN, crypto). ", go);
     }
     // the payments first; "Show in" under them changes how they (and the balances) are shown
-    replaceKids(this.settleEl, h("h2", null, "Settle up"), list, hint ? h("p", "settle-hint", hint) : null, ways, this.settleStatus, this.showInField(st));
+    replaceKids(this.settleEl, h("h2", null, "Settle up"), list, ways, this.settleStatus, this.showInField(st));
   }
 
   /** A quiet "Mark paid" at the end of a Settle up row; when it is the open one, the confirm inside the row. A payment
    * is always between two members, so on a party's side ("Ben + Cy") the confirm asks which of them paid, or got it:
    * the party's balance moves the same either way. */
-  private markPaid(st: State, li: HTMLElement, t: Transfer, cur: Currency, me: MemberId, key: string, payable = false): void {
+  /** `conv`: on a row the view in one currency shows apart (no rate for its day), that view's own card */
+  private markPaid(st: State, li: HTMLElement, t: Transfer, cur: Currency, me: MemberId, key: string, payable: boolean, card: MoneyCard, conv?: MoneyCard): void {
     const p = this.pay?.key === key ? this.pay : null;
     if (payable) {
       const pay = h("button", { class: "t-mark t-pay", attrs: { type: "button", "data-key": key, "aria-expanded": String(!!p?.sheet) } }, "Pay");
@@ -2215,14 +2429,58 @@ class Dashboard {
       return;
     }
     const way = p.sheet?.picked ?? null;
-    // the question names who is picked so far ("Ben + Cy paid you …" until one of them is); save waits for the picks
+    // the amount follows the row until the person types another (a part of it, or more)
+    if (!p.typed) p.amt.value = typedAmount(t.amount, cur);
+    // the question names who is picked so far ("Ben + Cy paid you …" until one of them is), the amount and the day;
+    // save waits for the picks
     const q = h("p", "t-q");
     // AUTO_RATE: "≈ 32.11 USD at today's market rate", before signing
-    const autoText = this.autoLine(st, cur, t.amount, localDay(new Date()));
+    const auto = h("p", "t-auto");
+    const lines = h("div", "t-lines");
     const sync = () => {
-      replaceKids(q, `${capital(sayName(st, p.pick.from ?? t.from, me))} paid ${sayName(st, p.pick.to ?? t.to, me)} `, h("span", "amt-txt", money(t.amount, cur)), " today?");
+      const a = peekAmount(p.amt, cur);
+      const day = p.day.day();
+      const word = dayWord(day);
+      const when = word === "Today" || word === "Yesterday" ? word.toLowerCase() : `on ${word}`;
+      const payer = capital(sayName(st, p.pick.from ?? t.from, me));
+      const payee = sayName(st, p.pick.to ?? t.to, me);
+      if (a === null) replaceKids(q, `How much did ${payer === "You" ? "you" : payer} pay ${payee}?`);
+      else replaceKids(q, `${payer} paid ${payee} `, h("span", "amt-txt", money(a, cur)), ` ${when}?`);
+      const said: string[] = [];
+      const read = readAs(p.amt.value, cur);
+      if (read) said.push(read);
+      if (day > localDay(new Date())) said.push("That day hasn't come yet.");
+      // a row the view shows apart: the payment converts at its own day's rate, so in the view it stands beside this
+      // row and doesn't settle it. Said plainly, with what it comes to there (and nothing until its day's table is known)
+      let apart: ReturnType<typeof paidApart> = null;
+      if (conv && a !== null && this.showIn) {
+        if (this.dayLookup(day) === undefined) this.fetchDays([day], sync);
+        const fx = this.autoFor(st, cur, a, day)?.fx;
+        const body = { from: (p.pick.from ?? t.from).split("+")[0]!, to: (p.pick.to ?? t.to).split("+")[0]!, currency: cur, amount: a, date: day, ...(fx ? { fx: [fx] } : {}) };
+        apart = paidApart(body, this.showIn, this.dayLookup, conv, t);
+      }
+      if (apart) said.push(apartText(apart, this.showIn, day, localDay(new Date()), sayName(st, t.from, me)));
+      // a part, or more than owed: what is left, or who then owes whom (sides as the row has them)
+      else if (apart === null && a !== null && a !== t.amount) said.push(afterText(afterPaying(card.net, t, a), cur, sayName(st, t.from, me), sayName(st, t.to, me)));
+      // the view in one currency: what will be recorded, and what it stands beside in "Each currency"
+      if (card.conv && a !== null) {
+        const other = openElsewhere(st, t.from, t.to, cur);
+        said.push(`It's saved as a payment of ${money(a, cur)}${other.length ? `, beside what is open in ${andList(other)} under Each currency` : ""}.`);
+      }
+      // an open request between the two sides closes with any payment (the fold's rule)
+      const r = requestBetween(st, (p.pick.to ?? t.to).split("+")[0]!, (p.pick.from ?? t.from).split("+")[0]!);
+      if (r) {
+        const asker = r.by === me ? "you" : nameOf(st, r.by);
+        const rest = a !== null && a < t.amount ? ` ${capital(asker)} can ask again for the rest.` : "";
+        said.push(`This closes ${r.by === me ? "your" : `${asker}'s`} request of ${fmtDay(localDay(new Date(r.ts)))}, whatever the amount.${rest}`);
+      }
+      replaceKids(lines, ...said.map((x) => h("p", "t-line", x)));
+      const rate = this.autoLine(st, cur, a, day, sync);
+      if (auto.textContent !== rate) auto.textContent = rate;
+      auto.hidden = !rate;
       if (!payBusy(p)) p.save.disabled = !p.pick.from || !p.pick.to;
     };
+    p.sync = sync;
     const who = (side: "from" | "to") => {
       const id = side === "from" ? t.from : t.to;
       if (!isParty(id)) return null;
@@ -2251,9 +2509,15 @@ class Dashboard {
       "div",
       { class: "t-confirm", attrs: { role: "group", "aria-label": "Mark this payment as paid" } },
       q,
-      autoText ? h("p", "t-auto", autoText) : null,
       who("from"),
       way ? null : who("to"),
+      h(
+        "div",
+        "t-pair",
+        h("label", { class: "field t-field", attrs: { for: "t-amt" } }, h("span", null, "Amount"), h("span", "t-money", p.amt, h("span", "t-cur", cur))),
+        h("label", { class: "field t-field", attrs: { for: "t-day" } }, h("span", null, "Day"), p.day.box),
+      ),
+      h("div", { class: "t-said", attrs: { "aria-live": "polite" } }, lines, auto),
       // from the pay sheet: the way it went (kept with the payment as it was shown), a note, the transaction
       way && p.sheet
         ? h(
@@ -2294,6 +2558,9 @@ class Dashboard {
       li: null,
       index: -1,
       pick: { from: side(t.from), to: side(t.to) },
+      amt: h("input", { class: "input t-in", attrs: { id: "t-amt", type: "text", inputmode: "decimal", autocomplete: "off", enterkeyhint: "done" } }),
+      typed: false,
+      day: dayField("t-day", localDay(new Date()), dayWord, () => p.sync?.()),
       ...(sheet
         ? {
             sheet: {
@@ -2308,6 +2575,17 @@ class Dashboard {
     // one way listed: picked already
     const ways = sheet && this.data.state ? this.payWaysOf(this.data.state, t.to) : [];
     if (p.sheet && ways.length === 1) this.pickWay(p, ways[0]!);
+    p.status.id = "t-status";
+    p.amt.addEventListener("input", () => {
+      p.typed = true;
+      p.amt.removeAttribute("aria-invalid");
+      p.sync?.();
+    });
+    p.amt.addEventListener("keydown", (ev) => {
+      if (ev.key !== "Enter" || ev.isComposing) return;
+      ev.preventDefault();
+      p.save.click();
+    });
     this.pay = p;
     setStatus(this.settleStatus, "", "");
     p.save.addEventListener("click", () => this.savePay(p));
@@ -2326,19 +2604,20 @@ class Dashboard {
     (p.save.disabled ? p.li?.querySelector<HTMLElement>('.t-who[aria-pressed="false"]') : p.save)?.focus();
   }
 
-  /** Sign the payment the row shows, exactly as the assistant's chit_record_payment writes one: from, to, currency,
-   * amount, date (today). */
+  /** Sign the payment the confirm says, exactly as the assistant's chit_record_payment writes one: from, to, currency,
+   * amount (the row's whole, a part, or more), date (today unless another was picked). */
   private savePay(p: PayConfirm): void {
     const t = p.t;
     const cur = p.cur;
     const { from, to } = p.pick;
     if (!t || !cur || !from || !to || this.pay !== p) return;
-    const date = localDay(new Date());
+    const date = p.day.day();
     const way = p.sheet?.marking ? p.sheet.picked : null;
     void runBusy(
       p.save,
       p.status,
       async (step) => {
+        const amount = readAmount(p.amt, cur);
         // from the pay sheet: the note and the transaction are checked before the passkey, as the record checks them
         let note = "";
         let tx = "";
@@ -2354,12 +2633,12 @@ class Dashboard {
             if (tx && !note.includes(tx)) note = note ? `${note} · tx ${tx}` : `tx ${tx}`;
           }
         }
-        // AUTO_RATE: today's table, asked fresh, before the passkey
+        // AUTO_RATE: that day's table, asked fresh, before the passkey
         const st0 = this.data.state;
         let table: MarketTable | null = null;
         const tried = !!st0 && this.autoRateOn && !!autoTarget(st0, { currency: cur });
         if (tried) {
-          step("Getting today's market rate…");
+          step(date === localDay(new Date()) ? "Getting today's market rate…" : "Getting that day's market rate…");
           table = await this.tableFor(date);
         }
         const paid = await this.sign((st) => {
@@ -2373,9 +2652,9 @@ class Dashboard {
             if (!now) throw new WaysChanged(`${capital(nameOf(st, way.member))} just changed their ways to be paid. Look at them again, then pay.`);
             via = viaOf(now.way, tx || undefined);
           }
-          // one payment between the two members, for the row's whole amount (a party's balance moves the same whoever of it is picked)
-          const auto = this.autoFor(st, cur, t.amount, date, table);
-          const body = { from, to, currency: cur, amount: t.amount, date, ...(note ? { note } : {}), ...(via ? { via } : {}) };
+          // one payment between the two members, for the amount given (a party's balance moves the same whoever of it is picked)
+          const auto = this.autoFor(st, cur, amount, date, table);
+          const body = { from, to, currency: cur, amount, date, ...(note ? { note } : {}), ...(via ? { via } : {}) };
           return { type: "payment", body: auto ? { ...body, fx: [auto.fx] } : body };
         }, step);
         const pinned = paid.type === "payment" && !!paid.body.fx?.length;
@@ -2387,11 +2666,12 @@ class Dashboard {
         setStatus(
           this.settleStatus,
           "ok",
-          `Saved: ${capital(sayName(st, from, me))} paid ${sayName(st, to, me)} ${money(t.amount, cur)}${way ? ` (${wayLabel(way.way)})` : ""}. It's in History under ${dayWord(date)}.${tried && !pinned ? ` ${NO_RATE_NOW}` : ""}`,
+          `Saved: ${capital(sayName(st, from, me))} paid ${sayName(st, to, me)} ${money(amount, cur)}${way ? ` (${wayLabel(way.way)})` : ""}. It's in History under ${dayWord(date)}.${tried && !pinned ? ` ${NO_RATE_NOW}` : ""}`,
         );
         this.leave(ghost, p.index, p.key);
       },
       (err) => {
+        if (err instanceof FieldProblem) showProblem(err, p.status);
         setLabel(p.save, err instanceof StaleError ? "Save again" : "Save with my passkey");
         const msg = describeError(err);
         // the payee's list changed under the confirm (or the record says the way is not on it): back to the sheet,
@@ -3408,6 +3688,7 @@ class Dashboard {
   }
 
   private renderHistory(st: State): void {
+    const focusBack = this.editor.holdFocus(); // before the rows are drawn: drawing them moves an open form
     const me = this.me()?.member ?? null;
     const is = ticker(this.freshTicks(st, me));
     const entryOf = new Map(st.entries.map((e) => [e.seq, e]));
@@ -3420,7 +3701,7 @@ class Dashboard {
       const share = e.body.owed.find((x) => x.m === me)?.amt ?? 0;
       return share > 0 ? `your share ${bare(share, e.body.currency)}` : null;
     };
-    const ctx: RowCtx = { ...this.rowCtx(st, me), owe };
+    const ctx: RowCtx = { ...this.rowCtx(st, me), owe, acts: (e) => this.editor.slot(st, e) };
     // each row under the day it happened (its own date; a note has none, so the day it was written), newest day
     // first; within a day, newest logged first
     type Row = HistRow;
@@ -3496,6 +3777,7 @@ class Dashboard {
       }
     }
     replaceKids(this.historyEl, ...kids);
+    focusBack();
     this.historyEl.classList.toggle("untouched", !this.hasTicked()); // no grey before the person's first tick
     this.historyEl.classList.toggle("recap", this.recap); // all in colour, no ticks: a recap
     this.afterHistory();
@@ -4288,6 +4570,8 @@ class Dashboard {
         "div",
         "card pt-card",
         h("p", "pt-sub", `${this.w("Everyone in the group sees these.", "You both see these.")} Only your passkey can change them.`),
+        // the same list everywhere: the start page saves it to every group and tab ticked there (web/ways-all.ts)
+        listAll().length > 1 ? h("p", "pt-all", h("a", { attrs: { href: "/#ways" } }, this.w("Set them for all your groups and tabs at once", "Set them everywhere at once")), " on the start page.") : null,
         list,
         ...tail,
         f.dirty ? h("div", "pt-btns", f.save, undo) : null,
@@ -4606,15 +4890,24 @@ class Dashboard {
     });
   }
 
-  /** The Each currency row (parties together) that is exactly a request's figure, if Settle up has one: then Pay can
-   * open its sheet. A figure in the main currency that mixes several currencies has none. */
-  private requestRow(st: State, mySide: string, theirSide: string, owed: Owed): { cur: Currency; amount: number } | null {
+  /** The Settle up row (parties together) that is exactly a request's figure, if there is one: then Pay can open its
+   * sheet. In Each currency, or for a figure in the main currency that mixes several currencies, in the view in it. */
+  private requestRow(st: State, mySide: string, theirSide: string, owed: Owed): { cur: Currency; amount: number; conv?: true } | null {
     if (owed.rows.length !== 1) return null;
     const { amt, cur } = owed.rows[0]!;
     const net = balances(st)[cur];
-    if (!net) return null;
-    const hit = simplify(st.together.length ? mergeNet(net, st.together) : net).find((t) => t.from === mySide && t.to === theirSide && t.amount === amt);
-    return hit ? { cur, amount: amt } : null;
+    const hit = net && simplify(st.together.length ? mergeNet(net, st.together) : net).find((t) => t.from === mySide && t.to === theirSide && t.amount === amt);
+    if (hit) return { cur, amount: amt };
+    // a figure in the main currency made of several currencies: the view in that currency may have it as one row, and
+    // a payment can be marked there now
+    if (cur !== mainCurrencyOf(st)?.currency) return null;
+    try {
+      const cv = viewIn(st, cur, {}, this.dayLookup);
+      const row = simplify(st.together.length ? mergeNet(cv.net, st.together) : cv.net).find((t) => t.from === mySide && t.to === theirSide && t.amount === amt);
+      return row ? { cur, amount: amt, conv: true } : null;
+    } catch {
+      return null;
+    }
   }
 
   /**
@@ -4656,7 +4949,7 @@ class Dashboard {
           action = button(payable ? "Pay" : "Mark paid", "btn primary rq-pay");
           action.setAttribute("aria-expanded", String(open));
           // Settle up has that very figure as one row: its sheet (or Mark paid); else the ways here, in full
-          action.addEventListener("click", () => (exact ? this.payRequest(r, exact.cur, payable) : this.toggleRequestPay(r.seq, payable)));
+          action.addEventListener("click", () => (exact ? this.payRequest(r, exact.cur, payable, !!exact.conv) : this.toggleRequestPay(r.seq, payable)));
           if (open && !exact) action = null;
         }
         const card = h(
@@ -4764,11 +5057,11 @@ class Dashboard {
     return `≈ ${bare(sum, into)} ${token} at today's rate (all of ${owes})`;
   }
 
-  /** Settle up in Each currency with parties together, scrolled to. */
-  private toSettle(st: State): void {
+  /** Settle up in Each currency (or in `showIn`) with parties together, scrolled to. */
+  private toSettle(st: State, showIn: Currency = ""): void {
     this.setTab("money");
-    if (this.showIn || this.perPerson) {
-      this.showIn = "";
+    if (this.showIn !== showIn || this.perPerson) {
+      this.showIn = showIn;
       this.showInPicked = true;
       this.perPerson = false;
       this.renderMoney(st);
@@ -4778,13 +5071,13 @@ class Dashboard {
   }
 
   /** Pay from a request's card when Settle up has its figure as one row: that row's pay sheet (or Mark paid), in Each
-   * currency with parties together. */
-  private payRequest(r: OpenRequest, cur: Currency, payable: boolean): void {
+   * currency with parties together, or (`conv`) in the view in that currency. */
+  private payRequest(r: OpenRequest, cur: Currency, payable: boolean, conv = false): void {
     const st = this.data.state;
     const me = this.me()?.member;
     if (!st || !me) return;
-    this.toSettle(st);
-    const key = `${cur}|${sideKey(st, me)}|${sideKey(st, r.by)}`;
+    this.toSettle(st, conv ? cur : "");
+    const key = `${cur}${conv ? "*" : ""}|${sideKey(st, me)}|${sideKey(st, r.by)}`;
     const row = this.settleEl.querySelector<HTMLElement>(`li[data-key="${CSS.escape(key)}"]`);
     if (!row) return;
     row.querySelector<HTMLButtonElement>(payable ? ".t-pay" : ".t-markpaid")?.click();

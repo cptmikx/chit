@@ -33,8 +33,9 @@ Four rules shape everything else:
   `src/core/ledger.ts`). To change who owes what, you append an event. There is no other door. (A total shown in one
   currency also uses market rates for entries that carry no rate of their own: a view, which can change once a day's
   table comes in, never a record.)
-- **Everyone can update everything, in the open.** Any member can void or correct any entry. A fix is a new signed
-  event on top; the old one stays visible as "voided" or "replaced by #N".
+- **Everyone can update everything, in the open.** Any member can void or correct any entry, through their assistant
+  or with Fix and Delete on the entry's card. A fix is a new signed event on top; the old one stays visible as
+  "voided" or "replaced by #N".
 - **The server is a dumb shelf.** It stores events in order and refuses ones that do not apply, using the same
   `applyEvent` the phones run. It stores no member's signing key; a connector link is one, and passes through it on each
   call (section 6). `foldLog` in `src/core/chain.ts` folds the same events from any other ordered log.
@@ -415,7 +416,7 @@ with a source that reads like it is refused ("that source text is reserved for t
 within [1e-9, 1e9]), and kept for good only once corroborated: no fiat currency more than 3x off a kept day a week
 around it, else off the independent latest table; with neither to ask, it is used for an hour only. Up to 5 currencies
 far off are left out of that day; more make the table disagree as a whole ([SELF_HOST.md](SELF_HOST.md) has the
-details). A phone keeps at most 60 corroborated past days (the oldest fetched go first). The dashboard's add form and "Mark paid" do the
+details). A phone keeps at most 60 corroborated past days (the oldest fetched go first). The dashboard's add form, "Mark paid" and a fix on the page do the
 same before the passkey signs, showing "≈ 32.11 USD at today's market rate" first. Entries saved earlier with no rate
 are not changed; a person who wants them pinned says so, and `chit_amend` with `pin_rate: true` per entry records each
 one's own day's rate as a normal correction (the preview lists each rate and day; one yes; imported history is
