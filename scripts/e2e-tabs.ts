@@ -769,7 +769,9 @@ export async function tabsFlow(kit: TabKit, tmp: string): Promise<void> {
       check(!gone.card && !gone.sums.length && gone.kept === 0, "and nothing is worked out for a passkey that isn't in the records", gone);
     });
 
-    await step("t11e. Ways to pay me, once for all: Ana makes 'Lake weekend'; her start page lists her groups and tabs, the closed tab left out and said why; one Revolut tag, saved to each ticked one with one passkey check each (a second tap does nothing); a cancelled check stops the rest; every dashboard then shows it, and its Group tab points to the start page", async () => {
+    await step("t11e. Ways to pay me, once for all: Ana makes 'Lake weekend'; her start page lists her groups and tabs, the closed tab left out and said why; with a way half typed there is no Save; one Revolut tag, saved to each ticked one with one passkey check each (a second tap does nothing); the tab she unticked stays unticked; Flat, changed on her laptop meanwhile, isn't replaced unseen while the others save, and Replace says what it overwrites; a cancelled check stops the rest; every dashboard then shows it, and its Group tab points to the start page", async () => {
+      // her laptop, opened before Lake weekend's passkey exists (it signs in to Flat with the one she has there)
+      const laptop = await otherBrowser(ana, "Ana's laptop (ways)");
       await ana.goto(`${origin}/new#${env.createKey}`);
       await ana.waitFor("document.querySelector('#g-name')", "the create form");
       await ana.type("#g-name", "Lake weekend");
@@ -780,7 +782,10 @@ export async function tabsFlow(kit: TabKit, tmp: string): Promise<void> {
       await ana.goto(`${origin}/`);
       await ana.waitFor("document.querySelector('#ways > summary') || null", "'Ways to pay me' on the start page");
       await ana.tap("#ways > summary");
-      const WHERE = "(() => { const l = [...document.querySelectorAll('.ways-where > li')]; if (!l.length) return null; return l.map((li) => ({ g: li.dataset.g, name: li.querySelector('.ways-name').firstChild.textContent, tab: !!li.querySelector('.ways-tab'), kind: li.className.replace('ways-at ', ''), on: li.querySelector('input').checked, off: li.querySelector('input').disabled, line: li.querySelector('.ways-line').textContent })); })()";
+      const WHERE = "(() => { const l = [...document.querySelectorAll('.ways-where > li')]; if (!l.length) return null; return l.map((li) => ({ g: li.dataset.g, name: li.querySelector('.ways-name').firstChild.textContent, tab: !!li.querySelector('.ways-tab:not(.ways-also)'), kind: li.className.replace('ways-at ', ''), on: li.querySelector('input').checked, off: li.querySelector('input').disabled, line: li.querySelector('.ways-line').textContent, now: li.querySelector('.ways-line + .ways-line')?.textContent ?? null, replace: li.querySelector('.ways-replace')?.textContent ?? null })); })()";
+      const DONE = "(() => { const s = document.querySelector('#ways-body > .status'); return s && (s.classList.contains('ok') || s.classList.contains('error')) ? s.textContent.trim() : null; })()";
+      const SAY = "document.getElementById('ways-say')?.textContent ?? ''";
+      const tick = (g: string) => ana.eval(`(() => { document.querySelector('#ways input[data-g="${g}"]').click(); return true; })()`);
       const listed = await ana.waitFor<Json[]>(WHERE, "her groups and tabs, looked at", 30_000);
       const closed = listed.filter((x) => x.kind === "out");
       const open = listed.filter((x) => x.kind !== "out");
@@ -790,6 +795,9 @@ export async function tabsFlow(kit: TabKit, tmp: string): Promise<void> {
         listed,
       );
       check(closed.length >= 1 && closed.every((x) => x.off && !x.on && x.line === "Closed: nothing more can be added."), "the closed tab with Dana: left out, 'Closed: nothing more can be added.'", closed);
+      const flat = open.find((x) => x.name === "Flat" && !x.tab);
+      const cy = open.find((x) => x.name === "Cy" && x.tab);
+      must(!!flat && !!cy && open[0]?.g === flat.g, "Flat first, and her tab with Cy", open);
       await ana.tap("#ways .pt-open");
       await ana.waitFor("document.getElementById('pt-handle') || null", "the Revolut field");
       await ana.type("#pt-handle", "anatravels");
@@ -797,32 +805,74 @@ export async function tabsFlow(kit: TabKit, tmp: string): Promise<void> {
       await ana.waitFor("document.querySelector('#ways .pt-list .pt-way') || null", "the tag on the list");
       const ticked = await ana.eval<Json[]>(WHERE);
       check(ticked.filter((x) => x.kind !== "out").every((x) => x.on && !x.off), "with the tag on the list, every open one is ticked", ticked);
+      const many = (n: number, one: string) => (n ? `${n} ${one}${n === 1 ? "" : "s"}` : "");
+      const sayFor = (groups: number, tabs: number) => `Saves to ${[many(groups, "group"), many(tabs, "tab")].filter(Boolean).join(" and ")}: your phone asks for your passkey up to ${groups + tabs} times, once for each.`;
       const groups = open.filter((x) => !x.tab).length;
       const tabs = open.length - groups;
-      const say = await ana.eval<string>("document.getElementById('ways-say')?.textContent ?? ''");
-      const many = (n: number, one: string) => (n ? `${n} ${one}${n === 1 ? "" : "s"}` : "");
-      check(say === `Saves to ${[many(groups, "group"), many(tabs, "tab")].filter(Boolean).join(" and ")}: your phone asks for your passkey ${open.length} times, one for each.`, "said before the tap: where it goes and how many passkey checks", say);
+      const say = await ana.eval<string>(SAY);
+      check(say === sayFor(groups, tabs), "said before the tap: where it goes, and up to how many passkey checks", say);
+      // a way half typed: no Save until it is added or cancelled (a list emptied to retype one is never signed by a slip)
+      await ana.tap("#ways .pt-open");
+      await ana.waitFor("document.getElementById('pt-handle') || null", "the add form again");
+      await ana.type("#pt-handle", "anaother");
+      const waiting = await ana.eval<Json>(`({ save: !!document.querySelector('#ways .pt-save'), say: ${SAY} })`);
+      check(!waiting.save && waiting.say === "Add this way or cancel it, then save.", "a way half typed: no Save, 'Add this way or cancel it, then save.'", waiting);
+      await ana.tap({ button: "Cancel", within: "#ways" });
+      await ana.waitFor("document.querySelector('#ways .pt-save') || null", "Save back once the way is cancelled");
+      // the tab with Cy unticked by hand
+      await tick(cy.g);
+      check((await ana.eval<string>(SAY)) === sayFor(groups, tabs - 1), "the tab with Cy unticked: one passkey check fewer", await ana.eval<string>(SAY));
       await shot(ana, "12d-ways-all", () => scrollTo(ana, "#ways", 12));
+      // meanwhile, on her laptop, Flat gets another list
+      await openTab(laptop, "group");
+      await laptop.waitFor("document.querySelector('.pt-sec .pt-open') || null", "the laptop's Ways to pay me card");
+      await laptop.tap({ button: "Add a way", within: ".pt-sec" });
+      await laptop.type("#pt-handle", "analaptop");
+      await laptop.tap({ button: "Add", within: ".pt-sec" });
+      await laptop.tap({ button: "Save with my passkey", within: ".pt-sec" });
+      const elsewhere = await laptop.waitFor<string>(kit.errorOr(".pt-sec", "document.querySelector('.pt-sec .status.ok')?.textContent.trim() || null"), "the laptop's list saved in Flat", 30_000);
+      must(/^Saved\./.test(elsewhere), "Flat has the laptop's list", elsewhere);
       const s0 = await signs(ana);
       // two taps in a row: the second does nothing
       await ana.eval("(() => { const b = document.querySelector('#ways .pt-save'); b.click(); b.click(); return true; })()");
-      const done = await ana.waitFor<string>("(() => { const s = document.querySelector('#ways-body > .status'); return s && (s.classList.contains('ok') || s.classList.contains('error')) ? s.textContent.trim() : null; })()", "every place saved", 90_000);
-      check(done === `Saved in all ${open.length}.` && (await signs(ana)) === s0 + open.length, `'Saved in all ${open.length}.', one passkey check for each, not two`, { done, signs: (await signs(ana)) - s0 });
+      const done = await ana.waitFor<string>(DONE, "every ticked place tried", 90_000);
+      const tried = open.length - 1;
+      check(done === `Saved in ${tried - 1}. Not saved: Flat. Why is said beside each.` && (await signs(ana)) === s0 + tried - 1, `Flat not saved, the other ${tried - 1} saved with one passkey check each, not two`, { done, signs: (await signs(ana)) - s0 });
       const after = await ana.eval<Json[]>(WHERE);
-      check(after.filter((x) => x.kind !== "out").every((x) => x.line === "Saved." && !x.on), "beside each: 'Saved.', and nothing left ticked", after);
+      const at = (g: string) => after.find((x) => x.g === g) ?? {};
+      check(
+        at(flat.g).line === "Changed on another device meanwhile, so nothing was signed there." && at(flat.g).now === "Flat has others now: Revolut @analaptop." && at(flat.g).replace === "Replace" && !at(flat.g).on,
+        "Flat, changed on her laptop meanwhile: not replaced unseen; what is there now, and Replace",
+        at(flat.g),
+      );
+      check(after.filter((x) => x.kind !== "out" && x.g !== flat.g && x.g !== cy.g).every((x) => x.line === "Saved." && !x.on), "the others: 'Saved.'", after);
+      check(at(cy.g).kind === "none" && !at(cy.g).on && at(cy.g).line === "No ways there yet.", "the tab with Cy, unticked by hand, stays unticked after the save", at(cy.g));
       await shot(ana, "12e-ways-saved", () => scrollTo(ana, ".ways-where", 60));
-      // the list cleared, and the first passkey check cancelled (as the phone answers a cancel): the rest aren't asked
+      // Replace in Flat, and the tab with Cy ticked: those two
+      await ana.eval(`(() => { document.querySelector('#ways li[data-g="${flat.g}"] .ways-replace').click(); return true; })()`);
+      await tick(cy.g);
+      check((await ana.eval<string>(SAY)) === sayFor(1, 1), "Flat and the tab with Cy ticked", await ana.eval<string>(SAY));
+      const s1 = await signs(ana);
+      await ana.tap("#ways .pt-save");
+      const done2 = await ana.waitFor<string>(DONE, "Flat and the tab with Cy saved", 60_000);
+      check(done2 === "Saved in all 2." && (await signs(ana)) === s1 + 2, "'Saved in all 2.': replaced in Flat, added in the tab with Cy", { done2, signs: (await signs(ana)) - s1 });
+      // the list cleared, and the first passkey check cancelled (as the phone answers a cancel or a timeout): the rest aren't asked
       await ana.tap("#ways .pt-remove");
       await ana.waitFor("document.querySelector('#ways .pt-save') || null", "Save, with the cleared list to save");
+      check((await ana.eval<string>(SAY)) === sayFor(groups, tabs).replace("Saves to", "Clears your ways in"), "an emptied list says it clears them", await ana.eval<string>(SAY));
       await ana.eval("(() => { window.__get = navigator.credentials.get.bind(navigator.credentials); navigator.credentials.get = () => Promise.reject(new DOMException('The operation either timed out or was not allowed.', 'NotAllowedError')); return true; })()");
-      const s1 = await signs(ana);
+      const s2 = await signs(ana);
       try {
         await ana.eval("(() => { document.querySelector('#ways .pt-save').click(); return true; })()");
         const stop = await ana.waitFor<string>("(() => { const s = document.querySelector('#ways-body > .status'); return s && s.classList.contains('error') ? s.textContent.trim() : null; })()", "saving to stop", 60_000);
         const lines = (await ana.eval<Json[]>(WHERE)).filter((x) => x.kind !== "out").map((x) => x.line);
         check(
-          lines[0] === "The passkey check was cancelled, so nothing was signed here." && lines.slice(1).every((l: string) => l === "Not asked: you cancelled a passkey check before it.") && (await signs(ana)) === s1 && /^not in /.test(stop),
-          "a cancelled passkey check stops the rest: nothing signed, the others not asked, each said",
+          lines[0] === "The passkey check was cancelled or timed out, so nothing was signed here." &&
+            lines.slice(1).every((l: string) => l === "Not asked: a passkey check before it was cancelled or timed out.") &&
+            (await signs(ana)) === s2 &&
+            stop.startsWith("Not saved: Flat. Not asked: ") &&
+            stop.endsWith(" Why is said beside each."),
+          "a cancelled (or timed out) passkey check stops the rest: nothing signed, the others not asked, each said and counted",
           { stop, lines },
         );
       } finally {
