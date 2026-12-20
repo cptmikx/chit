@@ -2159,3 +2159,26 @@ textarea.input { min-height: 68px; line-height: 1.4; resize: vertical; }
 .t-said, .t-lines { display: grid; gap: 4px; }
 .t-said .t-auto { margin: 0; color: var(--pill-ink); }
 .t-line { margin: 0; font-size: 14px; line-height: 1.45; color: var(--pill-ink); }
+
+/* "Ways to pay me" for all groups at once, on the start page (web/ways-all.ts); its list and add box are the Group
+   tab's (.pt-*). The Group tab links to it in one quiet line. */
+.home-ways { margin-top: 18px; }
+details.ways-fold { padding: 0; border: 1px solid var(--rule); border-radius: 16px; background: var(--surface); }
+details.ways-fold > summary { justify-content: flex-start; padding: 0 14px; gap: 8px; }
+details.ways-fold > summary::after { margin-left: auto; }
+details.ways-fold[open] { padding: 0 14px 14px; }
+.ways-card { padding: 0; border: 0; background: none; box-shadow: none; }
+.ways-h { margin: 18px 0 8px; font-size: 15px; }
+.ways-where { list-style: none; margin: 0; padding: 0; display: grid; gap: 8px; }
+.ways-at { display: grid; gap: 2px; }
+.check.ways-check { display: flex; width: 100%; box-sizing: border-box; }
+.ways-check:has(input:disabled) { cursor: default; background: var(--surface-2); border-color: var(--rule); }
+.ways-name { flex: 1; min-width: 0; font-weight: 600; overflow-wrap: anywhere; }
+.ways-tab { font-weight: 400; color: var(--ink-3); }
+.ways-sub { display: flex; flex-wrap: wrap; align-items: center; gap: 0 12px; padding: 0 2px 0 12px; }
+.ways-line { margin: 0; font-size: 13px; line-height: 1.4; color: var(--ink-2); }
+.ways-line.status { margin: 0; font-size: 13px; }
+.ways-at.out .ways-line { color: var(--ink-3); }
+.linkish.small.ways-replace { margin-top: 0; min-height: 44px; }
+.ways-say { margin: 14px 0 0; font-size: 14px; line-height: 1.4; color: var(--ink-2); }
+.ways-say:empty { display: none; }
