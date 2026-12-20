@@ -185,9 +185,14 @@ export interface Gone {
 }
 
 /** Why the entry can't be fixed or deleted any more, in words; null while it is live. `name`: a member as the page calls
- * them. */
-export function goneText(st: State, seq: number, me: MemberId | null, name: (m: MemberId) => string): Gone | null {
-  const v = st.entries.find((x) => x.seq === seq)?.voided;
+ * them. `hash`: the entry as it was opened, so a record replaced meanwhile (the group rebuilt it, and this page took the
+ * server's) never gets a fix or a delete meant for another entry under the same number. */
+export function goneText(st: State, seq: number, me: MemberId | null, name: (m: MemberId) => string, hash?: string): Gone | null {
+  // a closed tab takes nothing more (the fold's rule), whoever closed it
+  if (st.closed) return { mine: false, text: `${st.closed.actor === me ? "You" : name(st.closed.actor)} closed this tab, so nothing more can be added. Nothing was signed.` };
+  const x = st.entries.find((e) => e.seq === seq);
+  if (!x || (hash !== undefined && x.hash !== hash)) return { mine: false, text: `#${seq} is another entry now: the record was replaced. Nothing was signed.` };
+  const v = x.voided;
   if (!v) return null;
   const mine = v.actor === me;
   const now = v.replaced_by;

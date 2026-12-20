@@ -37,8 +37,11 @@ export interface FixOf {
 /** What Fix and Delete need of the dashboard. */
 export interface EditHost {
   state: () => State | null;
-  /** who can sign here now: null for nobody, on a closed tab, and while the record doesn't check out */
+  /** who can sign here now: null for nobody, on a closed tab, on a browser that can't sign, and while the record doesn't
+   * check out */
   me: () => MemberId | null;
+  /** who this device is, whether or not they can sign now */
+  self: () => MemberId | null;
   sign: (make: (st: State) => EventBodyOf, step: (t: string) => void) => Promise<SignedEvent>;
   /** the add form, opened on an expense */
   expenseForm: (me: MemberId, fix: FixOf) => FixForm;
@@ -119,6 +122,8 @@ export function textOf(el: HTMLInputElement | HTMLTextAreaElement, old: string |
 
 interface Edit {
   seq: number;
+  /** the entry as it was opened: a record replaced meanwhile may hold another entry under the same number */
+  hash: string;
   /** "said": only what happened, once it is saved or the entry went meanwhile */
   kind: "fix" | "delete" | "said";
   el: HTMLElement;
@@ -140,11 +145,16 @@ export class EntryEditor {
   /** What an opened card ends with: Fix and Delete, or the one of them that is open. */
   slot(st: State, e: Entry): HTMLElement | null {
     const me = this.host.me();
-    if (!me) return null;
+    // the tab closed under an open form: said in its place, not just gone (nothing more can be signed there)
+    if (!me && st.closed && this.edit?.seq === e.seq && this.edit.kind !== "said") {
+      const self = this.host.self();
+      this.tell(e.seq, "error", goneText(st, e.seq, self, (m) => nameOf(st, m))!.text);
+    }
+    if (!me) return this.edit?.seq === e.seq && this.edit.kind === "said" ? this.edit.el : null;
     let x = this.edit?.seq === e.seq ? this.edit : null;
     if (x?.kind === "said" && !this.host.open.has(e.seq)) x = this.edit = null; // read, and the card closed since
     if (x && x.kind !== "said") {
-      const gone = goneText(st, e.seq, me, (m) => nameOf(st, m));
+      const gone = goneText(st, e.seq, me, (m) => nameOf(st, m), x.hash);
       // the person's own save lands in the record a moment before it is said here
       if (gone && !(gone.mine && busy(x))) {
         this.tell(e.seq, gone.mine ? "ok" : "error", gone.text);
@@ -201,20 +211,25 @@ export class EntryEditor {
   private tell(seq: number, kind: "ok" | "error", text: string): void {
     const p = statusLine();
     setStatus(p, kind, text);
-    this.edit = { seq, kind: "said", el: h("div", { class: "ent-edit ent-said", attrs: { tabindex: "-1" } }, p) };
+    this.edit = { seq, hash: this.edit?.hash ?? "", kind: "said", el: h("div", { class: "ent-edit ent-said", attrs: { tabindex: "-1" } }, p) };
     this.host.open.add(seq);
     this.host.say(text);
   }
 
   /** The target as the record has it at the moment of signing: never sign on one that changed or went. */
-  private mustBeLive(st: State, seq: number, me: MemberId): void {
-    const gone = goneText(st, seq, me, (m) => nameOf(st, m));
+  private mustBeLive(st: State, e: Entry, me: MemberId): void {
+    const gone = goneText(st, e.seq, me, (m) => nameOf(st, m), e.hash);
     if (gone) throw new Error(gone.text);
   }
 
   private label(btn: HTMLButtonElement, err: unknown, plain: string, again: string): string {
     setLabel(btn, err instanceof StaleError ? again : plain);
     return describeError(err);
+  }
+
+  /** An archived group stays writable, and the first new money reopens it (the fold's rule): said before signing. */
+  private reopens(st: State, did: string): HTMLElement | null {
+    return st.archived ? h("p", "edit-who", `This group is archived: ${did} it reopens the group.`) : null;
   }
 
   /** Someone else's entry: said before it is touched, as everyone will see it. */
@@ -243,6 +258,7 @@ export class EntryEditor {
       h("h4", { class: "edit-t", attrs: { id: `${id}-t` } }, `Delete ${what}?`),
       h("p", "edit-sub", `It stops counting and stays here, struck through.${b.replaces !== undefined ? ` It took the place of #${b.replaces}, which doesn't come back.` : ""}`),
       this.whose(st, e, me, "deleted"),
+      this.reopens(st, "deleting"),
       h("label", { class: "field", attrs: { for: reason.id } }, h("span", null, "Why? (optional, everyone can read it)"), reason),
       h("div", "edit-btns", save, cancel),
       status,
@@ -266,7 +282,7 @@ export class EntryEditor {
         async (step) => {
           const text = why() || NO_REASON;
           await this.host.sign((now) => {
-            this.mustBeLive(now, e.seq, me);
+            this.mustBeLive(now, e, me);
             return { type: "void", body: { seq: e.seq, reason: text } };
           }, step);
           this.tell(e.seq, "ok", "Deleted. It no longer counts.");
@@ -279,7 +295,7 @@ export class EntryEditor {
         },
       );
     });
-    this.show({ seq: e.seq, kind: "delete", el, save }, reason);
+    this.show({ seq: e.seq, hash: e.hash, kind: "delete", el, save }, reason);
   }
 
   // ---------------------------------------------------------------- fix
@@ -310,9 +326,10 @@ export class EntryEditor {
       { class: "ent-edit fix-form", attrs: { role: "group", "aria-labelledby": `fix-${e.seq}-t` } },
       h("h4", { class: "edit-t", attrs: { id: `fix-${e.seq}-t` } }, `Fix #${e.seq}`),
       this.whose(st, e, me, "changed"),
+      this.reopens(st, "saving"),
       form.el,
     );
-    this.show({ seq: e.seq, kind: "fix", el, save: form.save, ...(form.refresh ? { refresh: form.refresh } : {}) }, form.first);
+    this.show({ seq: e.seq, hash: e.hash, kind: "fix", el, save: form.save, ...(form.refresh ? { refresh: form.refresh } : {}) }, form.first);
   }
 
   /** A payment's form: the amount, the day, a note. Who paid whom, and how it was paid, stay. */
@@ -358,7 +375,7 @@ export class EntryEditor {
           if (unchanged(e, fixedPayment(e, me, fix, () => undefined))) throw new Error("Nothing changed yet, so there is nothing to sign.");
           const { tried, auto: rate } = await this.host.ratesFor(e, cur, fix.date, step);
           const saved = await this.host.sign((st) => {
-            this.mustBeLive(st, e.seq, me);
+            this.mustBeLive(st, e, me);
             return { type: "payment", body: fixedPayment(e, me, fix, rate(st)) };
           }, step);
           done(saved.seq, tried && saved.type === "payment" && !saved.body.fx?.length ? ` ${this.host.noRate}` : "");

@@ -373,8 +373,10 @@ class Dashboard {
     state: () => this.data.state,
     me: () => {
       const st = this.data.state;
-      return st && !st.closed && this.data.ok ? (this.me()?.member ?? null) : null;
+      // a browser that can't sign gets no Fix or Delete it could never finish
+      return st && !st.closed && this.data.ok && !passkeyProblem() ? (this.me()?.member ?? null) : null;
     },
+    self: () => this.me()?.member ?? null,
     sign: (make, step) => this.signFresh(make, step),
     expenseForm: (me, fix) => {
       const f = this.buildAdd(me, fix);
@@ -1029,6 +1031,8 @@ class Dashboard {
   private async signFresh(make: (st: State) => EventBodyOf, step: (t: string) => void): Promise<SignedEvent> {
     step("Getting the latest entries…");
     if (await this.data.pullNow()) this.render();
+    // nothing is signed on an older copy: a pull that failed stops here, before any passkey
+    if (this.data.pullError) throw new Error(this.data.pullError);
     return this.sign(make, step);
   }
 
@@ -1048,6 +1052,8 @@ class Dashboard {
       }
       if (!this.data.ok) throw new Error("The record didn't check out on this phone, so signing is off until that is fixed.");
       const st = this.data.state!;
+      // the record takes nothing after a close: said before the passkey, not after it
+      if (st.closed) throw new Error("This tab is closed, so nothing more can be added. Nothing was signed.");
       const ev = {
         v: 1,
         group: this.data.group,
@@ -2221,7 +2227,7 @@ class Dashboard {
           const { tried, auto } = await this.fixRates(e, money?.currency ?? e.body.currency, date, step);
           const saved = await this.signFresh((st) => {
             // on the record as it is now: never a correction of an entry that changed or went meanwhile
-            const gone = goneText(st, e.seq, me, (m) => nameOf(st, m));
+            const gone = goneText(st, e.seq, me, (m) => nameOf(st, m), e.hash);
             if (gone) throw new Error(gone.text);
             return { type: "expense", body: fixedExpense(e, me, change, auto(st)) };
           }, step);

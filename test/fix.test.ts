@@ -229,3 +229,26 @@ test("changed or deleted meanwhile: said in words, by whom, and nothing to sign"
   assert.deepEqual(goneText(g.state, b, "m2", name), { mine: true, text: `You changed #${b} already: #${by} is in its place.` });
   await assert.rejects(save(g, g.admin, "expense", fixedExpense(entry(g, b), "m1", { ...asIs(full), desc: "Late" }, none)), "and the record refuses a late one");
 });
+
+test("a record replaced meanwhile: the number is another entry, so nothing is signed for it", async () => {
+  const name = (m: string) => ({ m1: "Ana", m2: "Ben" })[m]!;
+  const one = await three();
+  const two = await three();
+  const taxi = (await one.g.expense(one.g.admin, { ...full, desc: "Taxi", total: 1000, paid: [{ m: "m1", amt: 1000 }], owed: [{ m: "m2", amt: 1000 }] })).seq;
+  const hotel = (await two.g.expense(two.g.admin, { ...full, desc: "Hotel", total: 50_000, paid: [{ m: "m1", amt: 50_000 }], owed: [{ m: "m2", amt: 50_000 }] })).seq;
+  assert.equal(taxi, hotel, "the same number in both");
+  const opened = entry(one.g, taxi).hash;
+  assert.equal(goneText(one.g.state, taxi, "m1", name, opened), null, "the record it was opened on: still there");
+  assert.deepEqual(goneText(two.g.state, hotel, "m1", name, opened), { mine: false, text: `#${hotel} is another entry now: the record was replaced. Nothing was signed.` });
+});
+
+test("a closed tab: nothing more, whoever closed it", async () => {
+  const g = await makeGroup({ name: "Ana and Dana", tab: "Dana", session: false });
+  const dana = await g.join("m2", g.tabInvite!);
+  const name = (m: string) => ({ m1: "Ana", m2: "Dana" })[m]!;
+  const { seq } = await g.expense({ id: "m1", passkey: g.admin.passkey }, { ...full, imported: undefined, paid: [{ m: "m1", amt: 10_000 }], owed: [{ m: "m1", amt: 5000 }, { m: "m2", amt: 5000 }] } as ExpenseBody);
+  assert.equal(goneText(g.state, seq, "m1", name), null);
+  await g.add({ id: "m2", passkey: dana.passkey }, "close", {});
+  assert.deepEqual(goneText(g.state, seq, "m1", name), { mine: false, text: "Dana closed this tab, so nothing more can be added. Nothing was signed." });
+  assert.deepEqual(goneText(g.state, seq, "m2", name), { mine: false, text: "You closed this tab, so nothing more can be added. Nothing was signed." });
+});
