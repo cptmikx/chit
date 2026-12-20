@@ -1710,19 +1710,17 @@ export function alikeOf(state: State, actor: MemberId, kind: Entry["kind"], body
   const paid = (b: ExpenseBody) => b.paid.map((s) => `${s.m}:${s.amt}`).sort();
   for (let i = state.entries.length - 1; i >= 0; i--) {
     const e = state.entries[i]!;
-    if (e.kind !== kind || e.voided || e.seq === body.replaces || e.body.imported !== undefined || e.body.currency !== body.currency) continue;
+    if (e.kind !== kind || e.voided || e.seq === body.replaces || e.body.currency !== body.currency) continue;
+    // the same message a few minutes later, midnight in between (one from another app's history too)
+    if (dateless && e.actor === actor && e.ts >= since && days(e) === 1 && matchKey(kind, { ...e.body, date: body.date }, false) === matchKey(kind, body, false)) return e;
+    if (e.body.imported !== undefined) continue;
     if (e.kind === "payment") {
       const b = body as PaymentBody;
       if (e.body.from === b.from && e.body.to === b.to && e.body.amount === b.amount && days(e) <= 2) return e;
       continue;
     }
     const b = body as ExpenseBody;
-    if (e.body.total !== b.total) continue;
-    if (e.actor === actor) {
-      if (dateless && e.ts >= since && days(e) === 1 && matchKey(kind, { ...e.body, date: b.date }, false) === matchKey(kind, b, false)) return e;
-      continue;
-    }
-    if (e.body.date !== b.date) continue;
+    if (e.actor === actor || e.body.total !== b.total || e.body.date !== b.date) continue;
     if (canonical([paid(e.body), people(e.body.owed)]) === canonical([paid(b), people(b.owed)])) return e;
   }
   return undefined;

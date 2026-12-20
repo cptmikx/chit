@@ -39,6 +39,7 @@ async function eventsOf(group: string, viewKey: string): Promise<SignedEvent[] |
     const events: SignedEvent[] = [];
     for (let more = true; more; ) {
       const page = await getEvents(group, viewKey, events.length);
+      if (page.events.length && page.events[0]!.seq !== events.length + 1) return null; // not the page asked for
       events.push(...page.events);
       more = page.more && page.events.length > 0;
     }

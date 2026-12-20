@@ -4635,6 +4635,12 @@ test("the same message sent again just after midnight, with no date, is asked ab
   for (const [name, args] of [["chit_add_expense", taxi], ["chit_cash", cash]] as const) {
     assert.equal((await call(ana, name, { ...args, allow_duplicate: true })).data.status, "recorded");
   }
+  // a yes to a preview from before the look-alike was there is no yes to this one
+  const coins = { ...cash, amount: "777", source: "Bank" };
+  const { confirmed: _yes, ...look } = coins;
+  const seen = await call(ana, "chit_cash", look);
+  await call(ana, "chit_cash", { ...coins, date: "yesterday" });
+  await fails(ana, "chit_cash", { ...coins, confirm_token: seen.data.confirm_token }, /something changed since the preview[^]*LOOKS THE SAME as cash source/);
   // said with its day, yesterday's bus and today's are two: nothing to ask
   for (const date of ["yesterday", "today"]) assert.equal((await call(ana, "chit_add_expense", { ...taxi, desc: "Bus", date })).data.status, "recorded");
   // dated yesterday before midnight, then one more with no date: another one perhaps, so it is asked, never taken for it

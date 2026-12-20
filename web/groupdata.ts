@@ -129,14 +129,26 @@ export function asksFor(u: Unsure, make: (st: State) => { type: string; body: ob
 }
 
 /** The same expense, added here by the same person a moment ago: after a reload the page no longer knows of a try whose
- * answer was lost, but the record has it, and the person may type it once more. */
+ * answer was lost, but the record has it, and the person may type it once more. Each dated its own "today" is the same
+ * date, with midnight in between. */
 export function twinOf(st: State, actor: string, b: ExpenseBody, now: number = Date.now()): { seq: number; ts: string } | null {
-  const key = (x: ExpenseBody) => canonical([nameKey(x.desc), x.date, x.currency, x.total, x.paid, x.owed]);
+  const key = (x: ExpenseBody, date: string) => canonical([nameKey(x.desc), date, x.currency, x.total, x.paid, x.owed]);
+  const date = (x: ExpenseBody, at: number) => (x.date === dayOf(at) ? "today" : x.date);
+  const mine = [key(b, b.date), key(b, date(b, now))];
   const since = now - TWIN_MS;
-  const e = st.entries.find((e) => e.kind === "expense" && !e.voided && e.actor === actor && Date.parse(e.ts) >= since && key(e.body) === key(b));
+  const e = st.entries.find((e) => {
+    if (e.kind !== "expense" || e.voided || e.actor !== actor || !(Date.parse(e.ts) >= since)) return false;
+    return key(e.body, e.body.date) === mine[0] || key(e.body, date(e.body, Date.parse(e.ts))) === mine[1];
+  });
   return e ? { seq: e.seq, ts: e.ts } : null;
 }
 const TWIN_MS = 10 * 60_000;
+
+/** The day on this device's calendar. */
+function dayOf(ms: number): string {
+  const d = new Date(ms);
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+}
 
 /** One entry in a few words, for a message: "Taxi, 12.00 EUR", "the payment of 12.00 EUR", else "#7 in the record". */
 export function entryWords(e: SignedEvent): string {

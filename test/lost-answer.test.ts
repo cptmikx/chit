@@ -220,5 +220,11 @@ test("after a reload the same expense typed once more is recognised: same person
   assert.equal(twinOf(st, "m1", body, at + 60_000)?.seq, e.seq);
   assert.equal(twinOf(st, "m1", body, at + 11 * 60_000), null, "later it is another one");
   assert.equal(twinOf(st, "m2", body, at + 60_000), null, "someone else's is theirs");
+  // added at 23:58 as today's, typed again at 00:02 as today's: the same; one dated by the person is its own
+  const day = (ms: number) => new Date(ms - new Date(ms).getTimezoneOffset() * 60_000).toISOString().slice(0, 10);
+  const late = new Date(2026, 11, 20, 23, 58).getTime();
+  const then = { ...st, entries: [{ ...e, ts: new Date(late).toISOString(), body: { ...e.body, date: day(late) } }] } as typeof st;
+  assert.equal(twinOf(then, "m1", { ...body, date: day(late + 4 * 60_000) }, late + 4 * 60_000)?.seq, e.seq);
+  assert.equal(twinOf(then, "m1", { ...body, date: day(late - 86_400_000) }, late + 4 * 60_000), null);
   assert.equal(twinOf(st, "m1", (taxi("Taxi", 1300).body as any), at + 60_000), null);
 });

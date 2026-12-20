@@ -1026,7 +1026,9 @@ class Dashboard {
   private async savedAlready(make: (st: State) => EventBodyOf, step: (t: string) => void): Promise<SignedEvent | null> {
     this.foundSaved = false;
     if (!this.data.unsure.length) return null;
+    this.comparing = true;
     const same = this.data.unsure.filter((u) => asksFor(u, make)); // before the look: the form may change with it
+    this.comparing = false;
     step("Looking for your last entry…");
     if (await this.data.pull()) this.render();
     if (this.data.pullError) throw new Error(`Your last entry may be saved already, and the record can't be looked at now. ${this.data.pullError}`);
@@ -1040,6 +1042,8 @@ class Dashboard {
   }
   /** what sign() returned last was in the record already, from a try whose answer was lost */
   private foundSaved = false;
+  /** a form's entry is only being made to compare it (savedAlready), not to be signed: nothing is asked or told */
+  private comparing = false;
 
   // ---------------------------------------------------------------- render
 
@@ -2038,7 +2042,7 @@ class Dashboard {
           }
           let auto: ReturnType<typeof autoFx>;
           const added = await this.sign((st) => {
-            const twin = twinOf(st, me, { desc: text, date, currency: c, total, paid: [{ m: paidBy, amt: total }], owed });
+            const twin = this.comparing ? null : twinOf(st, me, { desc: text, date, currency: c, total, paid: [{ m: paidBy, amt: total }], owed });
             if (twin && twin.seq !== twinOk) {
               twinOk = twin.seq;
               throw new Error(`You added this already, a moment ago (#${twin.seq} in History). If it's a second one, tap again.`);

@@ -234,9 +234,12 @@ async function turnOff(group: string, viewKey: string, r: ServiceWorkerRegistrat
 /** What the server has for this device; re-registers a subscription the server lost (410 cleanup, a rotated address). */
 async function check(group: string, viewKey: string, key: string): Promise<void> {
   const r = await registration();
-  const sub = r ? await r.pushManager.getSubscription().catch(() => null) : null;
+  // undefined: the browser couldn't say
+  const sub = r ? await r.pushManager.getSubscription().catch(() => undefined) : undefined;
   const k = kept(group);
   if (!sub) {
+    // they were on here and the browser dropped them: said once, over History
+    if (sub === null && k.endpoint && !k.lost && Notification.permission === "granted") keep(group, { lost: true }, ["asked"]);
     status.set(group, { on: false, mode: k.mode ?? DEFAULT_MODE, member: null });
     return;
   }

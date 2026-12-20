@@ -1540,6 +1540,8 @@ function groupTools(ctx: McpContext): ToolSet {
           return {
             draft: { type: "cash", body },
             notes,
+            // a yes to a preview from before the other one was there is no yes to this
+            ...(near ? { tokenOf: { body, alike: near.seq } } : {}),
             lines,
             preview: (st) => {
               const dup = cashDuplicateOf(st, body, ctx.now());
