@@ -1171,7 +1171,7 @@ function groupTools(ctx: McpContext): ToolSet {
       const recent = [...state.entries].sort((a, b) => b.seq - a.seq).slice(0, 5);
       // CHAIN_LOOKUP: what was found on chain for a payment among them (the due lookups first, within the read budget)
       const chain = recent.some(isCryptoPayment) ? await chainFor(state) : undefined;
-      if (recent.length) lines.push("Last entries:", ...recent.map((e) => `  ${entryLine(state, e, chain?.text ?? ctx.onChain)}`));
+      if (recent.length) lines.push("Last entries:", ...recent.map((e) => `  ${entryLine(state, e, chain?.text ?? ctx.onChain, byPasskey)}`));
       const others = currencies.filter((c) => c !== fallback);
       lines.push(
         fallback
@@ -1543,7 +1543,7 @@ function groupTools(ctx: McpContext): ToolSet {
   /** An entry or cash source by seq, as a line and data. */
   function describeSeq(s: State, n: number): { line: string; data: Record<string, unknown> } {
     const entry = s.entries.find((e) => e.seq === n);
-    if (entry) return { line: entryLine(s, entry), data: rowData(s, entry) };
+    if (entry) return { line: entryLine(s, entry, undefined, byPasskey), data: rowData(s, entry) };
     const lot = s.cash.find((c) => c.seq === n)!;
     return { line: cashLotLine(s, lot), data: cashLotData(s, lot) };
   }
@@ -1714,7 +1714,7 @@ function groupTools(ctx: McpContext): ToolSet {
     {
       title: "Who owes what",
       description:
-        "Balances per currency (positive = the group owes them, negative = they owe) and the fewest transfers that settle them. " +
+        "Balances per currency (positive = the group owes them, negative = they owe) and the few transfers that settle them. " +
         'Parties in force (chit_note with together) show as one line, e.g. "Ben + Cy"; together overrides that for this view ([] = strictly per person). ' +
         "ONE currency by default: everything is shown in the group's main currency (the one a note chose, chit_group shows it; while none is chosen, the currency of the imported history when it is all in one, else the one most entries are in), at each entry's own rate, and at the market rate of its own day for an entry that has none (a view; the record is unchanged). Answer the person with that one figure. " +
         "in_currency: another currency for the one total. each_currency: true = no conversion, every currency as paid (only when the person asks for that). " +
@@ -1723,7 +1723,7 @@ function groupTools(ctx: McpContext): ToolSet {
         in_currency: currency.optional().describe("Show everything in this currency. Left out: the group's main currency."),
         each_currency: z.boolean().optional().describe("true: every currency as paid, no conversion. Only when the person asks to see each currency."),
         rates: viewRatesField,
-        simplify: z.boolean().optional().describe("Suggest the fewest transfers to settle up (default true)."),
+        simplify: z.boolean().optional().describe("Suggest a few transfers that settle everyone up (default true)."),
         together: parties.optional().describe("For this view only: who counts as one party. Default: the group's parties in force. [] = strictly per person."),
       },
       annotations: read,
@@ -1974,7 +1974,7 @@ function groupTools(ctx: McpContext): ToolSet {
               voided: e.voided !== null,
               hash: e.hash,
               keep,
-              line: () => entryLine(state, e, chain?.text ?? ctx.onChain) + inView(e).text,
+              line: () => entryLine(state, e, chain?.text ?? ctx.onChain, byPasskey) + inView(e).text,
               data: () => ({ ...rowData(state, e), ...chainData(state, chain, e), ...inView(e).field }),
             };
           }),
@@ -2243,6 +2243,7 @@ function groupTools(ctx: McpContext): ToolSet {
           if (!cancel && was && ctx.now() - Date.parse(was.ts) < 10 * 60_000) {
             throw new InputError(`${them} ${sideOf(s, from).length > 1 ? "were" : "was"} asked ${minutesAgo(was.ts)} (#${was.seq}) and told then. Nothing was written.`);
           }
+          if (!cancel && !owed.rows.length) throw new InputError(`Settle up shows nothing owed to ${speaker === me ? "you" : nameOf(s, speaker)} by ${them} now: there is nothing to ask for. Nothing was written.`);
           const body: AssumptionBody = {
             text: cancel ? `${nameOf(s, speaker)} withdrew the request to ${them}` : `${nameOf(s, speaker)} asks ${them} to settle up`,
             request: { from, ...(cancel ? { cancel: "yes" as const } : {}) },
@@ -2252,7 +2253,7 @@ function groupTools(ctx: McpContext): ToolSet {
           const tokenOf = { body, was: was?.seq ?? 0, sides: [sideKey(s, speaker), sideKey(s, from)] };
           const effect = cancel
             ? `The request to ${them} is withdrawn.`
-            : `${them} ${amount ? `owe${sideOf(s, from).length > 1 ? "" : "s"} you ${amount} now` : "owe you nothing now on Settle up"}. They are told on their phone (if they turned notifications on) and by their assistant, with your ways to be paid.` +
+            : `${them} owe${sideOf(s, from).length > 1 ? "" : "s"} you ${amount} now. They are told on their phone (if they turned notifications on) and by their assistant, with your ways to be paid.` +
               (waysOf(s, speaker).length ? "" : " You have listed no ways to be paid yet: add them on the dashboard's Group tab, so they see how.") +
               (was ? ` It takes the place of the request of ${dayMonth(was.ts, ctx.now())} (#${was.seq}).` : "");
           return {
@@ -2919,8 +2920,13 @@ function groupTools(ctx: McpContext): ToolSet {
     return row ? { on_chain: rowView(row, state) } : {};
   }
 
+  /** whether an event of this group is signed by a passkey, not a connector link */
+  function byPasskey(seq: number): boolean {
+    return store.passkeySigned(group, seq);
+  }
+
   function rowData(state: State, e: Entry) {
-    return e.kind === "expense" ? { ...entryData(state, e), ...myShareData(me, e.body) } : entryData(state, e);
+    return e.kind === "expense" ? { ...entryData(state, e, byPasskey), ...myShareData(me, e.body) } : entryData(state, e, byPasskey);
   }
 
   /** Net per person and currency with the parties in force merged: the numbers chit_balances shows by default. */

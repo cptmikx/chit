@@ -1,16 +1,16 @@
 # Run your own Chit
 
 Written so an AI assistant with a terminal (Claude Code or similar) can follow it for its person. A human can follow
-it too. Chit is one small Node 24 process with one SQLite file. Nothing else.
+it too. Chit is one small Node process and its SQLite files. Nothing else.
 
 **Ask the person first** before anything that costs money or creates an account. Hosting is the only cost: about
 2 USD a month on Fly.io for a machine that sleeps when idle, plus about 0.15 USD a month for a 1 GB volume.
 
 ## What you need
 
-- This repo, Node 24+, and an HTTPS address the group's phones can reach (passkeys need HTTPS; `http://localhost`
+- This repo, Node 24.2+, and an HTTPS address the group's phones can reach (passkeys need HTTPS; `http://localhost`
   works for trying it out on one computer).
-- A place for one file that must never be lost: the SQLite database (`DB_PATH`).
+- A disk that keeps its files: the SQLite database (`DB_PATH`) must never be lost ("Keeping the record safe" below).
 
 ## Settings
 
@@ -19,26 +19,29 @@ it too. Chit is one small Node 24 process with one SQLite file. Nothing else.
 | `PUBLIC_ORIGIN` | the address people open, e.g. `https://your-app-name.fly.dev`. No path, no trailing slash. **Never change it after the first group exists**: passkeys and every group's first record are tied to it. Default: `http://localhost:<PORT>`. |
 | `CREATE_KEY` | a secret of 32+ characters (`openssl rand -hex 32`). Whoever has it can create groups on this server. Generate it, store it in the person's password manager or keychain, and pass it over stdin, never as a command argument, never into a log. Unset: nobody can create a group. |
 | `DB_PATH` | the SQLite file. Default `./data/chit.sqlite`. |
-| `PORT`, `HOST` | default `8080` and `127.0.0.1`; in a container, `HOST=0.0.0.0`. |
+| `PORT`, `HOST` | default `8080` and `127.0.0.1` (this machine only); in a container, `HOST=0.0.0.0` (the image sets it). |
 
-Ten feature switches, off unless set to `on`. **On a new server, turn them all on** except `CHAIN_LOOKUP`, which is your
-call: `.env.example` and `fly.example.toml` already do. They are off when left out so that a server with people on it can
-take a new version first and switch a feature on once every phone has the new app. They are plain settings, not secrets
-(`[env]` in `fly.toml`, or `.env`), and can be turned off again at any time: nothing already recorded changes, and every page still shows what was written
-while they were on.
+Ten feature switches, off unless set to `on` (`1`, `true` and `yes` work too). **On a new server, turn them all on** except
+`CHAIN_LOOKUP`, which is your call: `.env.example` and `fly.example.toml` already do. They are off when left out so that a
+server with people on it can take a new version first and switch a feature on once every phone has the new app. They are
+plain settings, not secrets (`[env]` in `fly.toml`, or `.env`).
+
+**Switching one off is always safe; going back to an older Chit may not be.** Off, nothing already recorded changes and
+every page still shows it. But once a group has an entry that uses `SAID_BY_WRITES`, `TAB_WRITES`, `MAIN_CURRENCY_WRITES`,
+`ARCHIVE_WRITES`, `PAY_TO_WRITES` or `REQUEST_WRITES`, a Chit from before that feature can't read the group any more.
 
 | name | what it turns on |
 |---|---|
 | `SAID_BY_WRITES` | for two people who share one assistant account: the assistant can say who is typing (`said_by`), and the page shows "added by Ben for Cy". |
-| `LINK_REUSE` | "Use my existing link here too": a person pastes the connector link their assistant already has, and it works in this group too. Turned off, links already in several groups keep working there; no new ones are added. |
+| `LINK_REUSE` | "Use my existing link here too": a person pastes the connector link their assistant already has, and it works in this group too. Turned off, links already in several groups keep working there and no pasted link is added to another group (a tab may still take its own person's link, with `TAB_WRITES`). |
 | `TAB_WRITES` | tabs: a record for just two people, with no group ("With a friend"); closing one for good. Turned off, tabs already started still open, read and take entries; no new one starts and none can be closed. |
-| `MEMBER_TABS` | with `TAB_WRITES`: anyone who is in a group on this server may start a tab with that group's passkey, without the create key (at most 3 a day and 30 in all per person, 50 a day on the server; the counts are in the database). Turned on, the server adds two tables at boot (`member_pkhs`, `tab_starts`); an older version ignores them. |
+| `MEMBER_TABS` | with `TAB_WRITES`: anyone who is in a group on this server may start a tab with that group's passkey, without the create key. At most 3 in any 24 hours and 30 in all per passkey, 50 in any 24 hours on the server; a tab also counts as one of the 20 new groups an hour the server takes. Turned on, the server adds three tables at boot (`member_pkhs`, `tab_starts`, `tab_successors`); an older version ignores them. |
 | `MAIN_CURRENCY_WRITES` | choosing the group's main currency (what totals are shown in): an optional "Main currency" when a group is created (filled in from what the person chose last on that device), Choose / Change on the Group tab, and `chit_note main_currency` for the assistant. Turned off, a main currency a note already chose is still followed; no new choice can be written. |
-| `ARCHIVE_WRITES` | archiving a group that is over: the page suggests it once everyone is square, Archive / Reopen on the Group tab, `chit_note archive` for the assistant; home lists archived groups under "Archived". The next expense, payment or cash reopens a group by itself. Turned off, a group archived already still shows as archived; nothing new can be archived or reopened by a note. Don't roll back past this version once a group was archived. |
-| `PAY_TO_WRITES` | ways to pay: each person lists how they take money (Revolut, IBAN, USDC address) on the Group tab, with their own passkey only; Settle up gets Pay (copy the details, then Mark paid, which records how it was paid); the assistant reads everyone's ways and records `via` on a payment. No money moves through Chit, and nothing reads a chain. Turned off, lists and payments already recorded still show; nothing new can be set. Don't roll back past this version once a list exists. |
-| `REQUEST_WRITES` | payment requests: "Ask to pay" on Settle up and `chit_request_payment` for the assistant. The person asked gets a phone notification (if they turned them on) and their assistant tells them first thing, both with the asker's ways to be paid; the request stands for what Settle up shows, never a fixed amount, and a payment from them answers it. Turned off, requests made already still show; no new one can be made or withdrawn. Don't roll back past this version once a request exists. |
-| `TICK_SYNC` | a member's History ticks on each of their devices: anything the person signs on a device with their passkey links it, for all their groups and tabs (else one passkey check: "Same on all my devices" or "This is me" on History), and the server keeps the member's ticks in its own file beside the record (`<db>-ticks.sqlite`). Private to the member; never part of the record. Turned off, each browser keeps its own ticks, as before; it can be turned off and on again at any time. |
-| `CHAIN_LOOKUP` | payments found on chain: a payment recorded as made in USDC is looked up on a public node of its network (Ethereum, Base, Solana), and the payment's card, the assistant and a phone notification to the payee say what was found (pending, seen, final), with the explorer link. **What leaves the server**: the payee's address, the transaction hash if one was given, the amount and a time window, to that public node; no names, nothing about the group. Nothing found is signed or becomes part of any record. At most 60 lookups an hour per group and 12 a minute per network, below the public nodes' limits. The server adds one table at boot (`onchain_checks`); an older version ignores it. `CHAIN_RPC_ETHEREUM`, `CHAIN_RPC_BASE` and `CHAIN_RPC_SOLANA` name another node (your own, or a paid one) to ask instead. Turned off, the server makes no such call at all and shows nothing found. |
+| `ARCHIVE_WRITES` | archiving a group that is over: the page suggests it once everyone is square, Archive / Reopen on the Group tab, `chit_note archive` for the assistant; home lists archived groups under "Archived". The next expense, payment, cash or void reopens a group by itself. Turned off, a group archived already still shows as archived; nothing new can be archived or reopened by a note. |
+| `PAY_TO_WRITES` | ways to pay: each person lists how they take money (Revolut, IBAN, USDC address) on the Group tab, with their own passkey only; Settle up gets Pay (copy the details, then Mark paid, which records how it was paid); the assistant reads everyone's ways and records `via` on a payment. No money moves through Chit, and nothing reads a chain. Turned off, lists and payments already recorded still show; nothing new can be set. |
+| `REQUEST_WRITES` | payment requests: "Ask to pay" on Settle up and `chit_request_payment` for the assistant. The person asked gets a phone notification (if they turned them on and still owe something), and their assistant says it the next time it is used with the group, both with the asker's ways to be paid; the request stands for what Settle up shows, never a fixed amount, and any payment from them answers it. Turned off, requests made already still show; no new one can be made or withdrawn. |
+| `TICK_SYNC` | a member's History ticks on each of their devices: anything the person signs on a device with their passkey links it, for all their groups and tabs (else one passkey check: "Same on all my devices" or "This is me" on History), and the server keeps the member's ticks in its own file beside the record (`chit-ticks.sqlite` for `chit.sqlite`). No other member can see them; they are never part of the record. They are stored readable, so whoever runs the server could. Turned off, each browser keeps its own ticks, as before; it can be turned off and on again at any time. |
+| `CHAIN_LOOKUP` | payments found on chain: a payment recorded as made in USDC is looked up on a public node of its network (Ethereum, Base, Solana), and the payment's card, the assistant and a phone notification to the payee say what was found (pending, seen, final), with the explorer link. **What leaves the server**: the payee's address, the transaction hash if one was given and which blocks to look at, to that public node; the amount is compared here. No names, nothing about the group. A payment not in USD is compared at its day's market rate, so it needs `MARKET_RATES`. Nothing found is signed or becomes part of any record. At most 60 lookups an hour per group and 12 a minute per network, below the public nodes' limits. The server adds one table at boot (`onchain_checks`); an older version ignores it. `CHAIN_RPC_ETHEREUM`, `CHAIN_RPC_BASE` and `CHAIN_RPC_SOLANA` name another node (your own, or a paid one) to ask instead. Turned off, the server makes no such call at all and shows nothing found. |
 
 `https://<your host>/api/config` shows which are on.
 
@@ -46,23 +49,24 @@ On a server that ran an older version, turning tabs on is two deploys: first thi
 rollback to it loses nothing), then the switches. Starting a tab with a group's passkey puts the same public key in
 two records: whoever can read both can tell it is the same person.
 
-Two settings about exchange rates, both on unless set to `off`:
+Two settings about exchange rates, both on unless set to exactly `off`:
 
 | name | what |
 |---|---|
-| `MARKET_RATES` | public market-rate tables, one per day, so an entry with no rate of its own is shown at the rate of the day it happened. The server asks two public sources for them (`cdn.jsdelivr.net` with its mirror `currency-api.pages.dev`, and `open.er-api.com`); each request carries only a date, nothing about any group or person. A past day's table is kept in the database (table `rate_days`), so each day is fetched once. `off`: the server asks nobody, shows no market rate and records no automatic rate. |
-| `AUTO_RATE` | the automatic rate: a new expense or payment in another currency than the group's main currency, sent with no rate, records that day's market rate into the main currency, marked automatic (what the bank charged or a rate the person gives replaces it). `off`: such entries are saved with no rate, as before. Needs `MARKET_RATES`. A preference, not a rollout step: an automatic rate is an ordinary rate, which any server version reads. A write waits at most 2.5 s for the rate source; past that the entry is saved with no rate and the answer says so. |
+| `MARKET_RATES` | public market-rate tables, one per day, so an entry with no rate of its own is shown at the rate of the day it happened. The server asks two public sources for them (`cdn.jsdelivr.net` with its mirror `currency-api.pages.dev`, and `open.er-api.com`); each request carries only a date, nothing about any group or person. A past day's table is kept in the database (table `rate_days`), so each day is fetched once; a view fetches at most 20 new days, the next one the rest. Until today's table is out, the latest one (yesterday's at the oldest) stands in. The tables start in March 2024: an earlier day has no market rate. `off`: the server asks nobody, shows no market rate and records no automatic rate. |
+| `AUTO_RATE` | the automatic rate: a new expense or payment in another currency than the group's main currency, sent with no rate, records that day's market rate into the main currency, marked automatic (what the bank charged or a rate the person gives replaces it). `off`: such entries are saved with no rate, as before. Needs `MARKET_RATES`. A preference, not a rollout step: an automatic rate is an ordinary rate, which any server version reads. Never for imported history. A write waits at most 2.5 s for the rate source; past that the entry is saved with no rate and the answer says so. A currency the table doesn't have is saved with no rate too. |
 
 A day's table is believed only within bounds (USD exactly 1, at least 100 currencies, each value within [1e-9, 1e9]),
 and is kept for good only once corroborated: by kept days around it, else by the independent latest table
-(`open.er-api.com`); with neither, it is used for an hour and fetched again later. Up to 5 currencies far off (more than
-3x) the latest table are left out of that day (the two sources disagree 100x on SYP, ZWL and ZWG, for one); more than 5
+(`open.er-api.com`); with neither, it is used for an hour and fetched again later. Up to 5 currencies far off the latest
+table (more than 3x; 10x for a day more than 30 days away from it) are left out of that day (the two sources disagree 100x on SYP, ZWL and ZWG, for one); more than 5
 make the table disagree as a whole: then the latest table settles it, and a kept day it proves wrong is dropped by
 itself. Each leave-out, refusal or drop is one log line with `"route":"rates"`. If a wrong day was kept anyway, drop it, then restart the
 server (it also keeps days in memory); the next view or entry of that day fetches it again:
 
 ```
-node scripts/rates-drop-day.ts "$DB_PATH" 2026-12-08
+node scripts/rates-drop-day.ts ./data/chit.sqlite 2026-12-08                                        # your DB_PATH
+fly ssh console -a <name> -C "node scripts/rates-drop-day.ts /data/chit.sqlite 2026-12-08"          # on Fly
 ```
 
 Entries that already recorded an automatic rate from a wrong day keep it: nothing rewrites a record. To find them,
@@ -75,7 +79,7 @@ again with `chit_amend` and `pin_rate: true` after a correction that removes the
 
 | name | what |
 |---|---|
-| `VAPID_PRIVATE_KEY` | turns on phone notifications (Web Push): a "Notify me" card on the dashboard, and one short message to a phone when someone else adds, changes or deletes something in its group. A secret: the key the server signs every push with. Unset, nothing about notifications is shown or stored. |
+| `VAPID_PRIVATE_KEY` | turns on phone notifications (Web Push): a "Notify me" card on the dashboard, and one short message to a phone when someone else does something in its group. Each person chooses per group: what changes their balance (the default; a payment request always counts) or everything new. Changes made close together come as one message. Once a phone allows notifications in one group, its other groups turn on when opened, until switched off there. A secret: the key the server signs every push with. Unset, nothing about notifications is shown or stored. |
 
 Make the key with the script and send it straight into the secret store, so it is never on the screen, in an argument
 or in shell history:
@@ -84,13 +88,12 @@ or in shell history:
 node scripts/vapid-keys.ts new | fly secrets import -a <name> --stage
 ```
 
-(Anywhere else: `node scripts/vapid-keys.ts new > vapid.env`, a file only the server's user can read, loaded into the
-environment. `printf %s "$VAPID_PRIVATE_KEY" | node scripts/vapid-keys.ts public` shows the matching public key; the
+(With a `.env`: `node scripts/vapid-keys.ts new >> .env`, then restart. `.env` holds secrets: `chmod 600 .env`. `printf %s "$VAPID_PRIVATE_KEY" | node scripts/vapid-keys.ts public` shows the matching public key; the
 server publishes it itself at `/api/config` as `push_key`.)
 
 - The contact the pushes carry is `PUBLIC_ORIGIN`, never an email. Apple, Google, Mozilla and Microsoft run the push
   services; no account with any of them is needed.
-- The server sends to those services only (`*.push.apple.com`, `fcm.googleapis.com`, `*.push.services.mozilla.com`,
+- The server sends to those services only (`*.push.apple.com`, `fcm.googleapis.com`, `android.googleapis.com`, `*.push.services.mozilla.com`,
   `*.notify.windows.com`), over https. A message holds a title and one line (who did what, the amount, the reader's
   share), encrypted for that one phone. Endpoints, keys and texts are never logged.
 - Keep the key: a new one makes every phone turn notifications on again (the old subscriptions stop working).
@@ -104,13 +107,21 @@ server publishes it itself at `/api/config` as `push_key`.)
 
 ## Fly.io (the tested path)
 
-1. `fly auth whoami` (the person signs up and adds a card themselves if needed).
+1. Install the Fly command line (<https://fly.io/docs/flyctl/install/>), then `fly auth login`. The person signs up and
+   adds a card themselves if needed. `fly auth whoami` shows who is signed in.
 2. Copy the example config: `cp fly.example.toml fly.toml` (git ignores `fly.toml`).
 3. Pick a name: `fly apps create <name>`. Put it in `fly.toml` as `app`, and set `PUBLIC_ORIGIN` there to
    `https://<name>.fly.dev`. Pick a region near the group and set `primary_region`.
 4. `fly volumes create chit_data -r <region> -s 1 -a <name> --yes` (same region as `primary_region`).
-5. Set the secret over stdin: `printf 'CREATE_KEY=%s\n' "$KEY" | fly secrets import -a <name> --stage`, where `$KEY`
-   comes from a generator, not from typing it into the shell history.
+5. Make the create key and hand it over on stdin, so it is never an argument:
+
+   ```sh
+   CREATE_KEY=$(openssl rand -hex 32)
+   [ -n "$CREATE_KEY" ] && printf 'CREATE_KEY=%s\n' "$CREATE_KEY" | fly secrets import -a <name> --stage
+   ```
+
+   Save it in the person's password manager now (macOS: `printf %s "$CREATE_KEY" | pbcopy`): Fly never shows it again, and
+   the commands below read it from `$CREATE_KEY`.
    Optional, phone notifications: `node scripts/vapid-keys.ts new | fly secrets import -a <name> --stage`.
 6. `fly deploy -a <name> --ha=false --yes`. One machine only: the database is a single file on one volume.
    Keep `auto_stop_machines = "stop"` (not `"suspend"`).
@@ -118,14 +129,24 @@ server publishes it itself at `/api/config` as `push_key`.)
 8. Give the person their create link: `https://<name>.fly.dev/new#<CREATE_KEY>`. They open it on their phone.
    From there the walk-through in the README applies.
 
-Later deploys: `sh scripts/deploy-checked.sh <name>` runs the type check, the unit tests and the browser test on a
-clean export of the committed code, deploys only if all pass, and checks `/health` afterwards.
+Later deploys: `sh scripts/deploy-checked.sh <name>` takes a clean copy of the committed code, installs its packages, runs
+the type check, the unit tests and the browser test there, deploys only if all pass, and checks the live server after.
 
 ## Anywhere else
 
-`npm ci && npm run build:web`, copy `.env.example` to `.env`, fill in `PUBLIC_ORIGIN`, `DB_PATH` and `CREATE_KEY`, then
-`npm start` behind any HTTPS proxy (set `HOST=0.0.0.0` only if the proxy is on another machine). The `Dockerfile` does exactly this and runs the server as an
-unprivileged user; mount a volume at `/data` and set `DB_PATH=/data/chit.sqlite`.
+`npm ci && npm run build:web`, `install -m 600 .env.example .env`, fill in `PUBLIC_ORIGIN`, `DB_PATH` and `CREATE_KEY`, then
+`npm start` behind any HTTPS proxy (set `HOST=0.0.0.0` only if the proxy is on another machine).
+
+Or with Docker (the server runs as an unprivileged user), with the same `.env`; leave `PORT` and `HOST` out of it:
+
+```sh
+docker build -t chit .
+docker run -d --name chit --restart unless-stopped -p 127.0.0.1:8080:8080 \
+  --env-file .env -e DB_PATH=/data/chit.sqlite -v chit_data:/data chit
+```
+
+**Keep connector links out of the proxy's logs.** The link is the address itself (`/mcp/<secret>`), and Chit never logs
+it, but a proxy, load balancer or monitoring tool usually logs every path: turn that off, or cut it, for `/mcp/`.
 
 ## Friends who want their own group
 
@@ -137,18 +158,48 @@ printf %s "$CREATE_KEY" | node scripts/create-code.ts https://<your host> --labe
 printf %s "$CREATE_KEY" | node scripts/create-code.ts https://<your host> --list
 ```
 
+(With a `.env`, the key is in the file, not in your shell: `sed -n 's/^CREATE_KEY=//p' .env | node scripts/create-code.ts …`.)
+
+An invite someone lost: the admin opens Group on the dashboard and taps "New join link" at that person's name. The old
+link stops working; what was logged for them stays.
+
 ## Keeping the record safe
 
-- Back up the SQLite file (Fly snapshots the volume daily and keeps 5 days). The tables only ever grow.
-- Every phone that opens the dashboard also keeps a full copy and can download it.
+- **What to back up:** `chit.sqlite`, plus `chit-ticks.sqlite` (`TICK_SYNC`) and `chit-push.sqlite` (notifications) beside it,
+  which only save people from setting those up again. Keep the settings too: `PUBLIC_ORIGIN`, `CREATE_KEY`,
+  `VAPID_PRIVATE_KEY`. Fly snapshots the whole volume daily and keeps 5 days.
+- **Don't copy the one file while the server runs:** the newest entries may still be in `chit.sqlite-wal`. Take a copy with
+  SQLite, or stop the server first:
+  `sqlite3 ./data/chit.sqlite "VACUUM INTO './backup-2026-12-20.sqlite'"`
+- **To restore:** stop the server, remove `chit.sqlite`, `chit.sqlite-wal` and `chit.sqlite-shm`, put the copy in as
+  `chit.sqlite`, start, then compare a group's check code with a phone's (or run `scripts/verify.ts`, below). A phone that
+  saw entries newer than the copy says "History was cut" and can still download them.
+- A backup holds every group's read key and entries: keep it private. Nobody can sign with it.
+- Events are only ever added; a group takes 50,000 of them. Other tables (rates, ticks, waiting messages) are tidied.
+- Phones that open the dashboard also keep a full copy of the record, where the browser allows it, and can download it.
 - Never run two machines against the same database.
 
 ## Checks
 
-- `npm test`: unit and server tests, no network.
-- `npm run e2e`: a real headless Chrome with a virtual passkey against a local server (needs Google Chrome; set
-  `CHROME=/path/to/chrome` if it is not in the macOS default place).
+- `npm test`: unit and server tests; nothing leaves your computer.
+- `npm run e2e`: a real headless Chrome with a virtual passkey against a local server (needs macOS or Linux,
+  2 GB of free disk and Google Chrome; set `CHROME=/path/to/chrome` if it is not in the usual place).
 - `printf %s "$CREATE_KEY" | node scripts/smoke-live.ts https://<your host>`: a smoke test of a deployed server. It
   creates one throwaway group named "Smoke test <time>" that stays (nothing is ever deleted).
-- `node scripts/verify.ts <record.json | https://<your host>/g/<group>>`: checks a group's whole record with this
-  repo's code, trusting nothing the server says.
+- `node scripts/verify.ts record.json`: checks a record downloaded on the dashboard with this repo's code: every
+  signature, and that nothing in between was changed, removed or reordered. A live group instead (the view key is the
+  part after `#` in the dashboard link): `printf %s "$VIEW_KEY" | node scripts/verify.ts https://<your host>/g/<group>`.
+  An older or cut-off record checks out too, so add a check code you noted earlier or see on another phone:
+  `--expect "#47 · K7Q2-M9XA"`.
+- `node scripts/chain-probe.ts base sample`: with `CHAIN_LOOKUP`, whether a public node answers (it really calls it).
+
+## Limits
+
+| what | at most |
+|---|---|
+| a group | 50,000 events, for good: then start a new one and carry the balances over |
+| one expense through the assistant | 30 people, 60 receipt lines, 20 payers |
+| writes | 120 an hour per assistant link and group; 60 an hour by hand per person and group |
+| an import | 500 entries, 3 imports an hour |
+| corrections in one go | 100, 5 times an hour |
+| new groups and tabs | 20 an hour on the whole server |

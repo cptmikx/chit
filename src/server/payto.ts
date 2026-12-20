@@ -1,5 +1,5 @@
-// Ways to be paid, as the assistant reads them (chit_group, chit_balances), and the seam for a later chain lookup:
-// the crypto payments that say where they went. Reading is always on; no tool ever writes a pay_to (passkey-only).
+// Ways to be paid, as the assistant reads them (chit_group, chit_balances), and what the chain lookup
+// (src/server/onchain.ts) works from: the crypto payments that say where they went. Reading is always on; no tool ever writes a pay_to (passkey-only).
 import type { Currency, IsoTime, Member, MemberId, Minor, PayVia, State } from "../core/types.ts";
 import { CHANGED_WARN_DAYS, wayId, wayLabel, wayText } from "../core/payto.ts";
 
@@ -74,9 +74,10 @@ export interface CryptoPayment {
 }
 
 /**
- * The seam for a chain lookup (a later module): every live payment of the group with a crypto `via`, oldest first.
+ * What the chain lookup (src/server/onchain.ts, CHAIN_LOOKUP) goes through: every live payment of the group with a
+ * crypto `via`, oldest first.
  * Nothing here calls a network. What a lookup finds comes back through `OnChain` (format.ts entryLine, the page's
- * payment card), which shows nothing while there is no lookup.
+ * payment card), which shows nothing while the lookup is off.
  */
 export function cryptoPayments(group: string, state: State): CryptoPayment[] {
   const out: CryptoPayment[] = [];

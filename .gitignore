@@ -6,6 +6,7 @@ data/
 *.sqlite-*
 .env
 .env.*
+*.env
 !.env.example
 fly.toml
 .DS_Store

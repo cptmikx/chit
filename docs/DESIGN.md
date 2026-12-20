@@ -35,16 +35,18 @@ dashboard ◀── all events ── re-verifies every signature and the chain 
   list of members with pkhs; the admin (m1) invites people.
 - **Delegation:** the passkey signs a grant for an ed25519 **session key** (label, expiry). The session key's 32-byte
   **seed is the connector credential**: it sits in the person's connector URL (`/mcp/<seed>`) or Bearer header.
-- **The server stores no signing key.** On each MCP write it derives the key from the seed in the request, builds the
+- **The server stores no member's signing key.** On each MCP write it derives the key from the seed in the request, builds the
   event (seq, prev, ts), signs, appends, and drops the seed (best effort: strings linger in memory until collected).
-  The database holds public keys only.
+  Of the members' keys the database holds the public ones only. It does hold each group's view key, which opens the
+  group for reading.
 - **Append-only hash chain:** `prev` = hash of the previous event, from the first event on. Nothing is edited or
   deleted. A fix is a new event (`void`, or an expense/payment with `replaces`).
 - Passkey-only (WebAuthn) events (`PASSKEY_ONLY` in `src/core/chain.ts`): `genesis`, `join`, `delegate`, `invite`,
   `remove_member`, `confirm`, `box`, `close`, `pay_to` (where a member is paid: a connector link can be shared, and a
   swapped address takes the money). A passkey may also sign any other type, and passkey-signed events are the only
   kind the web route accepts. Session-signed (ed25519): every other type (`expense`, `payment`, `void`, `assumption`,
-  `cash`, `revoke`, `unbox`), through MCP only.
+  `cash`, `revoke`, `unbox`), through MCP only. The rules allow a session `revoke` and `unbox`; no tool of this server
+  offers them.
 
 ### What this proves, and to whom
 
@@ -59,7 +61,8 @@ removal or reordering of what came before it. Three independent rememberers:
 - anyone with the repo: `node scripts/verify.ts` checks a downloaded record (or the live group) with code that did
   not come from the server; `chit_record` hands an assistant the raw signed events to do the same.
 
-**A stolen database or backup cannot forge anything.** No seed, no invite seed and no passkey is in it.
+**A stolen database or backup cannot forge anything.** No seed, no invite seed and no passkey is in it. Whoever has it can
+read every group: the view keys and the entries are in it.
 
 **What it does not prove.** Stated plainly, because the difference matters:
 
@@ -173,7 +176,8 @@ browser normalises before posting), so one signature has one encoding and one ev
   above that it was "logged by assistant" (signed by the delegated session key only). An opened card says which in its
   technical line ("sealed by Ana" / "logged by assistant", the title says what it means). Sealing is an optional extra,
   folded away under Group > My links ("Seal with your passkey"): one passkey signature writes the same `confirm` event.
-  A forged entry by whoever holds a link can never become sealed. Nothing asks anyone to seal: reading History is the
+  Whoever holds only a link cannot seal. A seal covers everything logged as that member before it, a forged entry they
+  didn't notice included, so the person looks through History first. Nothing asks anyone to seal: reading History is the
   person's own business (ticking off, below).
 - **Ticking off History (the dashboard only, nothing in the record):** each person ticks off, on their own phone,
   what they have seen. A History row not ticked off yet has a quiet ring on its kind tile's corner (the tile is the
@@ -299,7 +303,7 @@ Errors: throw `ChainError` (`code` + message). Codes: `bad_shape`, `bad_seq`, `b
 - `convertedView(state, to, extra?: Record<Currency, {rate, source}>)`: per live entry: already in `to` -> add; has an
   `fx` with `to` -> convert at that recorded rate; else `extra[currency]` if given (a rate the caller supplies for
   this view only, never stored) -> convert; else it goes to `unconverted` and `missing`.
-- `simplify(net)`: fewest-transfers greedy: repeatedly match the largest debtor with the largest creditor
+- `simplify(net)`: greedy, few transfers but not always the fewest possible: repeatedly match the largest debtor with the largest creditor
   (ties: lower member number first, "m2" before "m10"), transfer `min`, until all zero. Throws if net does not sum to 0.
 - `mergeNet(net, together)`: parties as one line. For each party, sum its members' nets under the key
   `ids.join("+")` (ids in the party's listed order, e.g. "m2+m3"); other members unchanged; zero rows dropped.
@@ -468,7 +472,7 @@ export function cashLots(state: State): CashLotView[]
 ed25519 in core uses WebCrypto (`Ed25519`): import the seed as PKCS8 (prefix `302e020100300506032b657004220420` +
 seed), export JWK to get the public key `x`.
 
-## Server (`src/server/*`, Node 24, `node:sqlite`, `node:http`, MCP SDK streamable HTTP, stateless)
+## Server (`src/server/*`, Node 24.2+, `node:sqlite`, `node:http`, MCP SDK streamable HTTP, stateless)
 
 Env: `PORT` (8080), `HOST`, `DB_PATH` (`./data/chit.sqlite`), `PUBLIC_ORIGIN` (e.g. `https://<app>.fly.dev`),
 `CREATE_KEY` (needed to create a group; at least 32 characters), `MARKET_RATES` (`off`: the server fetches no market
@@ -509,7 +513,7 @@ market rate" for an hour. `rate_days` has a `checked` column (what corroborated 
 before this, so it was changed in place). An entry already pinned from a table later found wrong is never rewritten:
 records do not change; SELF_HOST.md says how to find and correct one. A wrong day kept anyway is dropped by the
 operator with `node scripts/rates-drop-day.ts <db> <day>` (then a restart; `Store.dropRateDay`, the only DELETE in the
-server, on `rate_days` alone). The page asks for `/api/rates` with `credentials: "omit"` and `referrerPolicy: "no-referrer"`:
+record's database, on `rate_days` alone). The page asks for `/api/rates` with `credentials: "omit"` and `referrerPolicy: "no-referrer"`:
 only the day travels.
 Concurrent asks for one day share one fetch. Never log a path, a header, a key or a body. Bodies capped at 64 KB on the REST routes and 512 KB on `/mcp`
 (a 500-entry `chit_import` passes 64 KB); a body must arrive within 60 s.
@@ -580,7 +584,7 @@ HTTP:
 | `GET /api/create-codes` | header `x-create-key` | `{codes: [{label, created, used, group}]}` (never a code) |
 | `GET /api/g/:g/events?after=N` | header `x-view-key` | `{events: SignedEvent[], head, more}`: at most 500 events after seq N; while `more` is true, ask again with `after` = the last event's seq |
 | `POST /api/g/:g/events` | header `x-view-key` | body `{event, link_proof?, link?}` (`link: true`, only read with `TICK_SYNC`: the answer also brings `device: {member, token, ticks, rev}`, the signer's device token, above; a fully signed event from the dashboard; ts within 10 min of now; `link_proof`, 86 b64url characters, only with a `delegate` that adds the person's link from another group, and only read with `LINK_REUSE` on). Appends, or 409 `{error:"stale", head}` when seq/prev are behind; 400 `{error, code}` on a ChainError; 429 past 60 accepted writes an hour per group and actor |
-| `GET /api/config` | none | `{said_by, link_reuse, main_currency, auto_rate, market, push_key?}`: the three rollout switches, whether new entries get the automatic rate (`AUTO_RATE` on and market rates on), whether the server has market rates at all (`MARKET_RATES`; the page asks for no day's table when it has none), and `push_key`, the VAPID public key, only when notifications are on |
+| `GET /api/config` | none | `{said_by, link_reuse, main_currency, archive?, request?, pay_to?, chain_lookup?, tick_sync?, tabs?, member_tabs?, auto_rate, market, push_key?}`: the rollout switches (those with `?` only while on; `member_tabs` with `tabs`), whether new entries get the automatic rate (`AUTO_RATE` on and market rates on), whether the server has market rates at all (`MARKET_RATES`; the page asks for no day's table when it has none), and `push_key`, the VAPID public key, only when notifications are on |
 | `POST /api/g/:g/push` | header `x-view-key` | only with `VAPID_PRIVATE_KEY` (else 404): body `{member, endpoint, keys: {p256dh, auth}, mode: "all" \| "balance"}` -> 201 `{on, mode, member}`; the member must have joined and not be removed; the endpoint must pass the push-host allowlist; one row per group and device: an existing row changes (member, mode) only with that subscription's own `p256dh` and `auth`, else 409; never removes or takes over another device: past 10 devices per member or 60 per group a new one is refused (409, a sentence for the card); 30 calls an hour per group (429); push storage busy: 503 |
 | `DELETE /api/g/:g/push` | header `x-view-key` | body `{endpoint}` -> `{on: false}`: this device, this group |
 | `POST /api/g/:g/push/check` | header `x-view-key` | body `{endpoint}` -> `{on, mode?, member?}`: what this device gets here |
@@ -655,7 +659,7 @@ double send is not an error: it answers `status: "already_saved"` with the entry
 | `chit_cash` | `who?` (default me), `currency, amount, cost_currency, cost, source, date?, note?, replaces?, confirmed?` | records a cash source ("withdrew 1M ARS, Revolut says 400 EUR with the fee"); no effect on balances; result shows the effective rate. Listing: `chit_group` shows every live lot with what is left |
 | `chit_import` | `source` (e.g. "Splitwise, as of 2026-12-09"), `entries: [...]` (up to 500; each is the input of `chit_add_expense` or `chit_record_payment` plus `kind: "expense" | "payment"`), `confirmed?` | brings an old group over. Preview: count, totals per currency, the balances it would produce (so the person can compare with the old app); with every entry in one currency and no main currency chosen yet (and `MAIN_CURRENCY_WRITES` on), one line: "All of this is in USD. To keep totals in USD from now on, the person can say so (chit_note main_currency)." (nothing is set by itself). Confirmed (with the preview's `confirm_token`, required): validates ALL, then writes all in one transaction (each its own signed event with `imported: source`), or nothing. Entries that match a live entry (same who, what, day, amounts; a leftover cent may sit elsewhere) are named in the preview and written only with `skip_existing: true` (they are left out) or `allow_duplicate: true` (written again); more than half matching is refused (sent twice). Not counted against the hourly write cap; the duplicate guard is off inside one import |
 | `chit_note` | `text, together?: [[who]], main_currency?` (only with `MAIN_CURRENCY_WRITES`), `allow_duplicate?, confirmed?` | records a signed note in plain words (it need not be about money); `together` sets who counts as one party in balances (`[]` clears); `main_currency` sets the group's main currency from now on ("From now on totals show in CLP, the group's main currency (was USD)."), only when the person says so |
-| `chit_amend` | `corrections: [{type: "expense"|"payment", replaces, ...}], confirmed?` | several corrections in one preview and one yes ("add Dana to all the stays except the first night"); each writes a new entry that replaces the old one, which stays on record |
+| `chit_amend` | `changes: [{type: "expense"|"payment", replaces, ...}], confirmed?` | several corrections in one preview and one yes ("add Dana to all the stays except the first night"); each writes a new entry that replaces the old one, which stays on record |
 | `chit_invite` | `name` | writes nothing: inviting needs the admin's passkey, so it answers with the dashboard link and the two taps to do there |
 | `chit_check_payment` | `entry` | only with `CHAIN_LOOKUP`: looks a crypto payment up on chain now (waits at most ~20 s) and answers with the state, amount, from, when, the full explorer link and "Found by the server on a public node, not part of the signed record." |
 | `chit_request_payment` | `from, cancel?, said_by?, confirmed?` | only with `REQUEST_WRITES`: asks `from`'s side to settle up with the speaker (no amount: what Settle up shows), or withdraws it; says the figure now and that they are told by phone and by their assistant ("Payment requests" below) |
@@ -1182,7 +1186,7 @@ marks it, as ever.
 state and fingerprints, and `State.requests` is absent until the first request):
 
 - A request is a **note** (`assumption`) with `request: {from, cancel?}`, like `archive` and `main_currency`: no new
-  event type, so the codec, the chain and the anchoring are untouched. The asker is `said_by ?? actor`; `from` names one
+  event type, so the codec and the chain are untouched. The asker is `said_by ?? actor`; `from` names one
   member of the side asked (a party in force is asked as one). Session keys may write it (it is a note). It is a note
   of its own: `request` with `together`, `main_currency` or `archive` is `bad_shape`, so no change of parties, currency
   or archive hides behind a request that only the asked side is told of.
@@ -1249,8 +1253,8 @@ say it was found by the Chit server on a public node, and link the explorer so a
 `chain_lookup: true` only while on. `CHAIN_RPC_ETHEREUM`, `CHAIN_RPC_BASE`, `CHAIN_RPC_SOLANA`
 name another node per network (`endpointsFromEnv`; read only with the switch on; a value that is not an http(s) URL
 stops the server at start). The startup log line says `chain_lookup: on` (and which networks have their own node).
-**What leaves the server:** the payee's address, the transaction hash when one was given, the amount looked for and a
-time window, to that network's node. No names, nothing about the group; none of it is logged.
+**What leaves the server:** the payee's address, the transaction hash when one was given and which blocks or
+transactions to look at, to that network's node; the amount is compared on the server. No names, nothing about the group; none of it is logged.
 
 **Engine:** `src/server/chainscan` (`checkTx`, `findTransfer`; keyless public endpoints, a request cap per search, a
 timeout per request). `src/server/onchain.ts` (`ChainLookups`) decides what to look up and when, and keeps the result.

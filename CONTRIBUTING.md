@@ -5,20 +5,32 @@ high, and everything else is meant to stay small and plain.
 
 ## Setup
 
+Follow [README, "Run it locally"](README.md#run-it-locally): without its `.env` the server starts but nobody can make a
+group. There is no compile step for the server: Node (24.2 or newer) runs the TypeScript directly; restart it after a
+change. After a change in `web/`, run `npm run build:web` and reload.
+
+Fast loops while you work:
+
 ```sh
-npm ci              # Node 24 or newer
-npm run build:web   # the dashboard bundle (web/dist/app.js)
-npm start           # http://localhost:8080; see README "Run it locally"
+node --test test/ledger.test.ts                                    # one file
+node --test --test-name-pattern="mergeNet" test/ledger.test.ts      # one test, by a part of its name
+E2E_ONLY=tabs node scripts/e2e.ts                                  # the browser test, the two-person tabs only
 ```
 
-There is no compile step for the server: Node runs the TypeScript directly.
+## What fits
+
+Fixes, clearer words, accessibility, other assistants and browsers, and anything in the README's "Status" list are
+welcome. Open an issue first for a new feature, a new event type or field, or anything that changes what gets signed: the
+maintainer decides those, because old records must read the same for good.
+
+Out of scope: moving money, ads or paid plans, made-up exchange rates, deleting or rewriting entries.
 
 ## Before you open a pull request
 
 ```sh
 npm run typecheck   # 0 errors
-npm test            # 0 failures, no network
-npm run e2e         # "all steps passed" (needs Google Chrome; CHROME=/path if it is elsewhere); run it for anything the dashboard or server touches
+npm test            # 0 failures; nothing leaves your computer (servers on localhost, files in the temp folder)
+npm run e2e         # "all steps passed" (needs macOS or Linux, Google Chrome, CHROME=/path if it is elsewhere, and 2 GB of free disk); run it for anything the dashboard or server touches
 ```
 
 ## The rules
@@ -29,6 +41,8 @@ npm run e2e         # "all steps passed" (needs Google Chrome; CHROME=/path if i
   author before it is merged.
 - **Old records must fold the same.** A change may never alter the state, the balances or the check codes of a
   record that was valid before it. New fields are optional and leave existing bytes untouched.
+  That covers every event type in `src/core/types.ts`, also `box` and `unbox`, which no page uses today: a record may
+  hold one.
 - **Nothing is deleted.** No code path updates or deletes an event. A fix is a new event.
 - **The server never invents a rate**, and never stores a balance.
 - **No secrets in logs.** Never log a path, a header, a key, a seed or a request body.

@@ -37,7 +37,7 @@
  *   CHAIN_LOOKUP    "on": a payment recorded as made in crypto (a `via` with a network) is looked up on that network's
  *                   public node (src/server/onchain.ts, src/server/chainscan): found, pending, final, with its explorer
  *                   link, shown on the payment and told to the payee once. What leaves the server: the payee's
- *                   address, the transaction hash, the amount and a time window; no name, nothing about the group.
+ *                   address, the transaction hash and block or page numbers; no amount, no name, nothing about the group.
  *                   Off (default): no lookup and no network call at all. CHAIN_RPC_ETHEREUM, CHAIN_RPC_BASE,
  *                   CHAIN_RPC_SOLANA: another node to ask instead of the keyless public one.
  *   TAB_WRITES      "on": a tab (two people, no group) may be started (with the create key or a code, or with
@@ -59,7 +59,9 @@
  *                   The contact claim pushes carry is PUBLIC_ORIGIN, never an email. Never logged; changing it makes
  *                   every phone turn notifications on again.
  */
+import { existsSync } from "node:fs";
 import type { Server } from "node:http";
+import { fileURLToPath } from "node:url";
 import { createApp, type AppOptions } from "./http.ts";
 import { GROUPS_PER_HOUR, IMPORTS_PER_HOUR, REST_WRITES_PER_HOUR, WriteLimiter } from "./limits.ts";
 import { normaliseOrigin } from "./links.ts";
@@ -362,6 +364,10 @@ async function main(): Promise<void> {
       chain_lookup: chainLookup ? `on${Object.keys(endpoints).length ? ` (own node: ${Object.keys(endpoints).join(", ")})` : ""}` : "off",
     })}\n`,
   );
+  // a fresh checkout started without the build: the pages would stay on "Loading…" with nothing said anywhere
+  if (!existsSync(fileURLToPath(new URL("../../web/dist/app.js", import.meta.url)))) {
+    process.stderr.write("web/dist/app.js is missing, so no page can open: run `npm run build:web`.\n");
+  }
   const stop = () => {
     running.close().then(() => process.exit(0));
   };

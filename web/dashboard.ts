@@ -26,6 +26,7 @@ import {
   wayValue,
 } from "../src/core/payto.ts";
 import { KINDS } from "../src/core/kinds.ts";
+import { CURRENCIES, isCurrency } from "../src/core/currencies.ts";
 import { owedNow, requestBetween, requestsTo, sameSide, sideKey, sideOf, waysOf, type Owed } from "../src/core/requests.ts";
 import { ApiError, StaleError, TicksMovedError, UnlinkedError, getConfig, getOnchain, getRates, getRatesWithin, linkInfo, postEvent, tickChallenge, tickGet, tickLink, tickPut, type LinkedDevice, type OnchainCheck, type Undone } from "./api.ts";
 import {
@@ -85,7 +86,7 @@ import {
   type MoneyCard,
   type RowCtx,
 } from "./render.ts";
-import { dropOthersTicks, dropTicks, forgetLink, forgetMe, forgetTickLink, keepDay, keptDay, listAll, listGroups, loadGroup, loadLinks, rememberMyCurrency, saveGroup } from "./store.ts";
+import { dropOthersTicks, dropTicks, forgetLink, forgetMe, forgetTickLink, keepDay, keptDay, listAll, listGroups, loadGroup, loadLinks, myCurrency, rememberMyCurrency, saveGroup } from "./store.ts";
 import { notifyCard } from "./notify.ts";
 import { TabPanel, type TabHost } from "./tab.ts";
 import { standLabel, viewCurrencies } from "./stats.ts";
@@ -1550,7 +1551,7 @@ class Dashboard {
       const e = st.entries[i]!;
       if (!e.voided && e.kind === "expense" && e.body.imported === undefined) return e.body.currency;
     }
-    return this.mainCur(st) || (this.currencies(st)[0] ?? "");
+    return this.mainCur(st) || (this.currencies(st)[0] ?? myCurrency());
   }
 
   /** Open the add form at the top of History (from another tab, History opens; wide screens show it beside Balances
@@ -1906,8 +1907,9 @@ class Dashboard {
       if (changed) {
         listKey = key;
         const keepCur = cur.value;
-        const ownPick = !!keepCur && keepCur !== curSet && curs.includes(keepCur);
-        replaceKids(cur, ...curs.map((c) => h("option", { attrs: { value: c } }, c)));
+        const ownPick = !!keepCur && keepCur !== curSet && (curs.includes(keepCur) || CURRENCIES.includes(keepCur));
+        const option = (c: Currency) => h("option", { attrs: { value: c } }, c);
+        replaceKids(cur, ...curs.map(option), h("optgroup", { attrs: { label: "All currencies" } }, ...CURRENCIES.filter((c) => !curs.includes(c)).map(option)));
         cur.value = ownPick ? keepCur : (curSet = lead);
         const keepPayer = payer.value || me;
         replaceKids(payer, ...live.map((m) => h("option", { attrs: { value: m.id } }, m.id === me ? `${m.name} (you)` : m.name)));
@@ -2515,6 +2517,7 @@ class Dashboard {
         ? ` ${even.join(", ")} ${one ? "nets" : "net"} to zero, so ${one ? "it moves" : "they move"} no balance, but ${one ? "it is" : "they are"} not in the ${cv.currency} total.` +
           (tiles ? " The rest stay in their own currency (the “no rate” tiles)." : "")
         : " They stay in their own currency (the “no rate” tiles).";
+      const off = this.configReached && !this.marketOn;
       box.appendChild(
         h(
           "div",
@@ -2522,7 +2525,7 @@ class Dashboard {
           h("p", "blk-h", "Not converted"),
           h("p", null, `No rate into ${cv.currency} was recorded for `, ...cv.missing.flatMap((s, i) => [i ? ", " : "", this.jumpLink(s)]), `.${why}`),
           cv.unknownDays.length
-            ? h("p", "muted small", `No market rate known here yet for ${dayRange(cv.unknownDays[cv.unknownDays.length - 1]!, cv.unknownDays[0]!)}; they come in when the server has them.`)
+            ? h("p", "muted small", `No market rate known here${off ? "" : " yet"} for ${dayRange(cv.unknownDays[cv.unknownDays.length - 1]!, cv.unknownDays[0]!)}${off ? ": market rates are off on this server" : "; they come in when the server has them"}.`)
             : null,
           h("p", "muted small", "Ask your assistant to add a rate to those entries, or settle them in their own currency."),
         ),
@@ -3853,10 +3856,10 @@ class Dashboard {
       p.status,
       async (step) => {
         const cur = p.input.value.trim().toUpperCase();
-        if (!/^[A-Z]{3}$/.test(cur)) {
+        if (!isCurrency(cur) && !this.currencies(this.data.state!).includes(cur)) {
           p.input.setAttribute("aria-invalid", "true");
           p.input.focus();
-          throw new Error("Pick a currency, or type its 3-letter code, like CLP.");
+          throw new Error(/^[A-Z]{3}$/.test(cur) ? `${cur} is not a currency. Check the code, like CLP or EUR.` : "Pick a currency, or type its 3-letter code, like CLP.");
         }
         const already = (s: State | null) => s?.mainCurrency === cur;
         if (already(this.data.state)) throw new Error(`${cur} is already the main currency.`);

@@ -32,27 +32,32 @@ dashboard (which also has a plain add form, for anyone without an assistant).
 
 Four rules shape everything:
 
-1. **Records are never lost.** Entries are only appended. Every phone that opens the dashboard keeps a full copy.
+1. **Nothing is deleted.** Entries are only appended, and each phone that opens the dashboard keeps a full copy for
+   itself (where the browser allows it).
 2. **No balance without a record.** Balances are computed from the entries, on the server and again on each phone.
    To change who owes what, you append an entry. There is no other door.
-3. **Everyone can fix everything, in the open.** Any member can correct or void any entry. The fix is a new signed
-   entry; the old one stays visible, struck through.
-4. **The server is a dumb shelf.** It keeps entries in order and holds no key that can sign. It could be swapped for
-   another store.
+3. **Everyone can fix everything, in the open.** Any member can correct or void any entry, by telling their assistant
+   (the page itself can't yet). The fix is a new signed entry; the old one stays visible, struck through.
+4. **The server is a dumb shelf.** It keeps entries in order and stores no member's signing key. Your connector link is
+   one, and passes through the server each time your assistant uses it (see [Status](#status)).
 
 Messy trips are the point: cash from an ATM priced at what it really cost (fees included), a card charge taken at
 the bank's own rate, two people who share their money counted as one, someone who joined late added to the right
-nights. Amounts are exact to the cent, in every currency. An exchange rate is what the bank charged, what the cash cost,
-or that day's public market rate, marked automatic. **It is never made up.**
+nights. Amounts are exact, in whole cents (or the currency's own smallest unit). An exchange rate is what the bank
+charged, what the cash cost, or that day's public market rate, marked automatic. **It is never made up.**
 
 Also in the box:
 
-- **With one friend, no group.** A private tab for two: who paid, split evenly or one owes it all.
-- **Notifications, if you want them.** One short message when someone else adds or changes something, straight from your
-  server to your phone. Off until you tap "Notify me".
-- **Tick off what you've seen.** A private mark in History, the same on each of your devices; nobody else sees it.
+- **With one friend, no group.** A private tab for two: who paid, split evenly or one owes it all. On a new phone, "Find
+  my tabs" on the start page brings them over.
+- **Notifications, if you want them.** One short message when someone changes your balance (or for everything new, your
+  choice), straight from your server to your phone. Off until you tap "Notify me"; your other groups then follow on that
+  phone, and each can be turned off.
+- **Tick off what you've seen.** A private mark in History, the same on each of your devices. The others in the
+  group never see it.
 - **Ways to pay, and asking for it.** List your Revolut tag, IBAN or USDC address, signed by your passkey. "Ask to pay"
-  tells the person who owes you, with your details ready to copy. Chit never moves money itself.
+  tells the person who owes you, with your details ready to copy. Chit never moves money itself, and "paid" means someone
+  said so.
 - **Where you stand, across everything.** The start page adds up all your groups and tabs, worked out on your phone.
 - **Archive a trip that is over.** It moves out of the way; the next expense brings it back.
 
@@ -68,9 +73,11 @@ Also in the box:
   connector link (not even the server) can add or swap a member.
 - **Your assistant gets a connector link** that your passkey grants (90 days, revocable). Each write is an event
   signed with that link's key and chained to the one before by its hash.
-- **Balances are a pure function of the events**, in whole minor units per currency. No balance is ever stored.
-- **Two check codes** end every answer (`#47 · K7Q2-M9XA` for the record, `G·A1B2-C3D4` for the membership). Same
-  code on two phones means the same history. The assistant is told to warn you if a code it saw earlier changes.
+- **Balances are a pure function of the events**, in whole minor units per currency. The record
+  holds no balance.
+- **Two check codes** are a short form of it all (`#47 · K7Q2-M9XA` for the record, `G·A1B2-C3D4` for the membership).
+  Same code on two phones means the same history. Your assistant gets them with each answer and is told to warn you if
+  one it saw earlier changes.
 - **Verify without trusting the server:** `node scripts/verify.ts record.json` rebuilds the chain with this repo's
   code from a record downloaded on the dashboard.
 
@@ -78,24 +85,29 @@ The full tour, with a worked event, byte for byte: [docs/HOW_IT_WORKS.md](docs/H
 
 ## Run it locally
 
-Needs Node 24 or newer (it runs the TypeScript directly) and Chrome or Safari for the passkey.
+Needs Node 24.2 or newer (it runs the TypeScript directly) and a recent browser for the passkey: Chrome 137+,
+Safari 17+ or Firefox 129+, with Touch ID, Windows Hello, a phone or a password manager to keep it in.
 
 ```sh
 git clone https://github.com/cptmikx/chit.git && cd chit
 npm ci
 npm run build:web
 
-cp .env.example .env                                      # the features, switched on
+install -m 600 .env.example .env                          # the features, switched on; only you can read it
 echo "CREATE_KEY=$(openssl rand -hex 32)" >> .env         # whoever has this key can create groups
 echo "create link: http://localhost:8080/new#$(sed -n 's/^CREATE_KEY=//p' .env)"
 npm start                                                 # http://localhost:8080, data in ./data/chit.sqlite
 ```
 
-`curl http://localhost:8080/health` answers `{"ok":true}`.
+`curl http://localhost:8080/health` answers `{"ok":true}`. Port 8080 taken? Add `PORT=8090` to `.env` and use that number
+in the addresses here.
 
 **Create your first group:** open the create link in Chrome or Safari on the same computer (use `localhost`, not
 `127.0.0.1`: passkeys are tied to the address). Name the group and yourself; your computer asks twice for Touch ID,
-Windows Hello or your phone: once to make the passkey, once to sign. Then invite people from the dashboard.
+Windows Hello or your phone: once to make the passkey, once to sign.
+
+This is for trying it out: a friend's phone can't open `localhost`, and a group can't move to another address later. For
+a real group, put the server on its HTTPS address first ([Self-host](#self-host)), then invite people from the dashboard.
 
 **Or look at a filled sample group first** (made-up people, software passkeys). In a second terminal:
 
@@ -103,53 +115,58 @@ Windows Hello or your phone: once to make the passkey, once to sign. Then invite
 sed -n 's/^CREATE_KEY=//p' .env | node scripts/sample-group.ts http://localhost:8080
 ```
 
-It prints a dashboard link. Settings (`PORT`, `DB_PATH`, `PUBLIC_ORIGIN`, ...) are listed in
+It prints a dashboard link. All settings (`PORT`, `DB_PATH`, `PUBLIC_ORIGIN`, ...) are listed in
 [docs/SELF_HOST.md](docs/SELF_HOST.md).
 
 ## Connect your assistant
 
 Joining or creating a group ends on a page with **your connector link** (`https://<server>/mcp/<secret>`). It is
-your key: anyone with it can add entries as you. Lost or leaked? Revoke it on the dashboard under Group › My links
-and make a new one.
+your key: anyone with it can add entries as you. Lost or leaked? Revoke it on the dashboard under Group › My links, in
+every group and tab that uses it, and make a new one.
 
 With Claude as the worked example: **Settings** (in some apps **Customize**) › **Connectors** › **Add custom
 connector**, paste the link, name it `Chit`, sign-in none. Then, in a new chat: *"show the chit group"*.
 
-**Used day to day with Claude.** Chit speaks MCP over Streamable HTTP, so other assistants that can add a remote MCP server by
-URL should work with the same link, but they are untested. An assistant that runs in the cloud needs your server on a
-public HTTPS address, not `localhost`.
+**Used day to day with Claude.** Chit speaks MCP over Streamable HTTP, so other assistants that can add a remote MCP
+server by URL should work with the same link, but they are untested. One that can send its own header can use
+`https://<server>/mcp` with `Authorization: Bearer <secret>`, which keeps the secret out of the address. An assistant
+that runs in the cloud needs your server on a public HTTPS address, not `localhost`.
 
 Things to say:
 
 | you say | what happens |
 |---|---|
-| a receipt photo + "I had half the lamb, the rest is Ben and Cy, 140k with tip" | split by item, tip spread over the shares |
+| a receipt photo + "I had half the lamb, the rest is Ben and Cy, 140k with tip" | your assistant reads the photo; Chit splits it by item and spreads the tip over the shares |
 | "taxi 12,000 ARS, split between all of us, Ben paid" | equal split |
+| "rent 900, two thirds me, one third Ben" | by weight; exact amounts per person work too |
+| "dinner 100: I paid 60, Ben paid 40" | several people can pay for one thing |
 | "I got 850k ARS from the ATM, it cost 500 EUR" | a cash source: later cash payments carry its real rate, fees included |
 | "the bank charged 97.20 EUR for that" | the bank's charge becomes the rate |
 | "Ben and Cy share their money, treat them as one" | a signed note; balances show "Ben + Cy" as one line |
 | "add Dana to all the stays except the first night" | one preview of every corrected entry, one yes |
 | "that dinner was 150k, not 140k" | a new entry replaces the old one; nothing is deleted |
-| "ask Cy to pay me back" | a request on Cy's phone and to Cy's assistant, with your ways to be paid; withdraw it any time |
-| "who owes what?" · "simplify debts" | balances in the group's main currency (each currency on request) and the fewest payments that settle everyone |
-| "show everything in EUR" | a converted view: each entry at its own rate, the market rate of its own day where it has none |
+| "ask Cy to pay me back" | a request on Cy's page, with your ways to be paid: a message if Cy has notifications on, and Cy's assistant says it next time it looks. Withdraw it any time |
+| "who owes what?" · "simplify debts" | balances in the group's main currency (each currency on request) and suggested payments that settle everyone |
+| "what did we spend on food last week?" | history by kind, place and dates; your assistant can chart it |
+| "here's our Splitwise export, bring it over" | up to 500 entries at once: a preview with the balances to compare, then one yes |
+| "show everything in EUR" | a converted view: each entry at its own rate, the market rate of its own day where it has none; an entry with neither is listed apart |
 
 ## Self-host
 
-Don't want your expenses on someone else's server? Run your own: one small Node process and one SQLite file, about
-2 USD a month on Fly.io (December 2026 prices). [docs/SELF_HOST.md](docs/SELF_HOST.md) is written so an assistant with a terminal can follow
-it for you; `fly.example.toml` and the `Dockerfile` are ready to use.
+Don't want your expenses on someone else's server? Run your own: one small Node process and its SQLite files, about
+2 USD a month on Fly.io (December 2026 prices). [docs/SELF_HOST.md](docs/SELF_HOST.md) is written so an assistant with a
+terminal can follow it for you; `fly.example.toml` and the `Dockerfile` are ready to use.
 
 ## Tests
 
 ```sh
 npm run typecheck   # tsc, no emit
-npm test            # unit and server tests (Node's test runner, no network)
+npm test            # unit and server tests (Node's test runner; nothing leaves your computer)
 npm run e2e         # the real server + headless Chrome with a virtual passkey per person, and the MCP client
 ```
 
-The browser test needs Google Chrome (`CHROME=/path/to/chrome` if it is not in the macOS default place) and
-refreshes the screenshots in `docs/screens/`.
+The browser test needs macOS or Linux, Google Chrome (`CHROME=/path/to/chrome` if it is not in the usual place) and 2 GB
+of free disk. It refreshes the screenshots in `docs/screens/`.
 
 ## Status
 
@@ -157,10 +174,14 @@ Young: started in December 2026 and used daily by a small group of friends. **No
 spelled out in [docs/DESIGN.md](docs/DESIGN.md):
 
 - Whoever runs the server sees connector links as they pass, so it could add entries as a member until that link
-  expires or is revoked. Only a passkey can seal the record, so such entries never show as sealed by you.
+  expires or is revoked. Such an entry shows as "logged by assistant". If you seal the record with your passkey, that
+  covers everything logged as you before it, so look through History first.
 - The dashboard's code (`app.js`) comes from the server. To check without trusting it, use `scripts/verify.ts`.
 - A removed member who kept the dashboard link can still read the group: read keys do not rotate yet.
-- One server process and one SQLite file per deployment; no clustering.
+- A lost passkey can't be replaced in a group: the admin removes the person and invites them again as a new member. If the
+  admin (who started the group) loses theirs, nobody can invite or remove any more. Use a passkey that syncs (iCloud,
+  Google, a password manager).
+- One server process per deployment; no clustering.
 - The automated tests use software passkeys and Chrome's virtual authenticator, and call the tools directly. Real
   phone passkey providers and a real assistant following the instructions are not covered by them.
 
@@ -175,8 +196,6 @@ Docs: [docs/README.md](docs/README.md).
 ## Support the project
 
 Chit is free and stays free: no plans, no premium, no ads. A star, a bug report or a fix helps most.
-
-<!-- Donation addresses: coming. Placeholder only: add real addresses made for this project, never invented ones. -->
 
 ## License
 

@@ -2,7 +2,7 @@
 // (VAPID_PRIVATE_KEY); browsers get the public key from GET /api/config. Without the variable notifications are off.
 //
 //   node scripts/vapid-keys.ts new | fly secrets import -a <name> --stage      mint one, straight into Fly's secrets
-//   node scripts/vapid-keys.ts new > vapid.env                                 or into a file (keep it private)
+//   node scripts/vapid-keys.ts new >> .env                                     or into your .env (chmod 600 .env)
 //   printf %s "$VAPID_PRIVATE_KEY" | node scripts/vapid-keys.ts public         the public key for a private key
 //
 // `new` writes the line VAPID_PRIVATE_KEY=<key> to stdout only when stdout is a pipe or a file, never to a terminal;
@@ -10,7 +10,7 @@
 // never from an argument. Changing the key later makes every phone turn notifications on again.
 import { newVapidPair, vapidKeys } from "../src/server/webpush.ts";
 
-const USAGE = "usage: node scripts/vapid-keys.ts new | fly secrets import -a <name> --stage\n       printf %s \"$VAPID_PRIVATE_KEY\" | node scripts/vapid-keys.ts public";
+const USAGE = "usage: node scripts/vapid-keys.ts new | fly secrets import -a <name> --stage\n       node scripts/vapid-keys.ts new >> .env\n       printf %s \"$VAPID_PRIVATE_KEY\" | node scripts/vapid-keys.ts public";
 
 function fail(text: string, code = 2): never {
   process.stderr.write(`${text}\n`);

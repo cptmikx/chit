@@ -773,6 +773,11 @@ export class Store {
     this.indexSessions(group, event);
   }
 
+  /** Whether an event is signed by its member's passkey (on the dashboard), not by a connector link. */
+  passkeySigned(group: string, seq: number): boolean {
+    return this.db.prepare("SELECT 1 FROM events WHERE group_id = ? AND seq = ? AND json_extract(json, '$.sig.alg') = 'webauthn'").get(group, seq) !== undefined;
+  }
+
   /** Folds a group's events once and caches the state. Throws NotFoundError for an unknown group. */
   async state(group: string): Promise<State> {
     const cached = this.cache.get(group);

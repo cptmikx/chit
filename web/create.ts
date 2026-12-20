@@ -4,7 +4,7 @@
 import type { PasskeyRef, SignedEvent, State, UnsignedEvent } from "../src/core/types.ts";
 import { applyEvent } from "../src/core/chain.ts";
 import { b64, eventHash, sha256, utf8 } from "../src/core/codec.ts";
-import { exponentOf } from "../src/core/money.ts";
+import { isCurrency } from "../src/core/currencies.ts";
 import { ApiError, createGroup, getConfig, getEvents, type CreateAuth, type LinkedDevice } from "./api.ts";
 import { brandBar, button, h, icon, nameText, PASSKEY_LINE, replaceKids, runBusy, setLabel, statusLine } from "./dom.ts";
 import { GroupData, describeError } from "./groupdata.ts";
@@ -68,7 +68,7 @@ async function alreadyCreated(group: string, viewKey: string, genesisHash: strin
 export async function renderCreate(root: HTMLElement, fragment: string): Promise<void> {
   // the fragment: "code=<code>" (a friend's link), the owner's create key, or nothing (the code goes in a field)
   const fromLink = fragment.startsWith("code=") ? codeFrom(fragment) : "";
-  const createKey = fragment && !fragment.startsWith("code=") ? fragment : "";
+  let createKey = fragment && !fragment.startsWith("code=") ? fragment : "";
   if (fragment.startsWith("code=") && !fromLink) {
     messageView(root, "This link to start a group is damaged", "Open the whole link exactly as you got it, or ask for it again.");
     return;
@@ -140,14 +140,17 @@ export async function renderCreate(root: HTMLElement, fragment: string): Promise
         let auth: CreateAuth;
         if (createKey) auth = { key: createKey };
         else {
-          const code = fromLink || codeFrom(codeIn?.value ?? "");
-          if (!code) {
+          // the owner's whole link (/new#<create key>) pasted here works as if opened
+          const own = /\/new#(?!code=)(\S{32,})$/.exec((codeIn?.value ?? "").trim());
+          const code = own ? "" : fromLink || codeFrom(codeIn?.value ?? "");
+          if (!code && !own) {
             codeIn?.setAttribute("aria-invalid", "true");
             codeIn?.focus();
             throw new Error("That isn't a code to start a group. Paste the whole link you were sent.");
           }
           codeIn?.removeAttribute("aria-invalid");
-          auth = { code };
+          if (own) createKey = decodeURIComponent(own[1]!);
+          auth = own ? { key: createKey } : { code };
           codeUsed = code;
         }
         // trimmed and checked by the core's text rule
@@ -159,7 +162,7 @@ export async function renderCreate(root: HTMLElement, fragment: string): Promise
         const cur = curOn ? curIn.value.trim().toUpperCase() : "";
         if (cur) {
           try {
-            exponentOf(cur);
+            if (!isCurrency(cur)) throw new Error("not a currency");
           } catch {
             curIn.setAttribute("aria-invalid", "true");
             curIn.focus();
@@ -235,7 +238,7 @@ export async function renderCreate(root: HTMLElement, fragment: string): Promise
               throw new Error(
                 createKey
                   ? "The key in this create link is wrong. Ask for the right /new link."
-                  : "This code doesn't work: it was used already, or it isn't complete. Ask for a new “start your own group” link.",
+                  : "This code doesn't work: it was used already, or it isn't complete. Ask for a new “start your own group” link. (Your own server's create key goes in the address: /new#your-key.)",
               );
             }
             if (err instanceof ApiError && err.status === 403) throw new Error("Making new groups is turned off on this server.");

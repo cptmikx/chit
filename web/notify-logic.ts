@@ -1,6 +1,6 @@
 // Phone notifications, the decisions only: which state the Notify me card shows, what a URL asks for, the link the
 // Home Screen keeps, the prompt for a scheduled Claude task. No DOM and no imports, so `node --test` loads it directly
-// (test/notify.test.ts). The card itself is web/notify.ts.
+// (test/push.test.ts). The card itself is web/notify.ts.
 
 /** What the card shows. */
 export type CardState =

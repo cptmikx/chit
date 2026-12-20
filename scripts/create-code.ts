@@ -8,7 +8,7 @@
 // The create key is read from stdin only (typed at a prompt, it is not echoed) and is never printed or passed as an
 // argument. The code is shown once, here; the server keeps only its SHA-256. --list shows labels and whether each
 // code was used, never a code.
-import { normaliseOrigin } from "../src/server/links.ts";
+import { fetchError, secretOrigin } from "./origin.ts";
 
 const USAGE = 'usage: printf %s "$CREATE_KEY" | node scripts/create-code.ts https://host [--label "for Dana"] [--list]';
 
@@ -34,11 +34,7 @@ function parseArgs(argv: string[]): { origin: string; label?: string; list: bool
   }
   if (!origin) fail(USAGE);
   try {
-    const o = normaliseOrigin(origin);
-    const u = new URL(o);
-    // the create key goes in a header: only over https, or to this machine
-    if (u.protocol !== "https:" && !["localhost", "127.0.0.1", "[::1]"].includes(u.hostname)) throw new Error("the origin must be https:// (plain http only for localhost)");
-    return { origin: o, ...(label !== undefined ? { label } : {}), list };
+    return { origin: secretOrigin(origin), ...(label !== undefined ? { label } : {}), list };
   } catch (err) {
     fail(`${err instanceof Error ? err.message : "bad origin"}\n${USAGE}`);
   }
@@ -87,7 +83,7 @@ async function call(url: string, init: RequestInit): Promise<{ status: number; b
     // the request carries the create key: never follow a redirect with it
     res = await fetch(url, { ...init, redirect: "error" });
   } catch (err) {
-    fail(`could not reach ${new URL(url).origin}: ${err instanceof Error ? err.message : String(err)}`, 1);
+    fail(`could not reach ${new URL(url).origin}: ${fetchError(err)}`, 1);
   }
   let body: Record<string, unknown> = {};
   try {

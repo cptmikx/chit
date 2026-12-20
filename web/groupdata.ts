@@ -11,7 +11,8 @@ import { loadGroup, saveGroup } from "./store.ts";
 export function describeError(err: unknown): string {
   if (err instanceof Error) {
     const code = (err as { code?: unknown }).code;
-    return typeof code === "string" && err.name === "ChainError" ? `${err.message} (${code})` : err.message;
+    // the code helps with a record that doesn't check out; on an amount just typed it is only noise
+    return typeof code === "string" && err.name === "ChainError" && code !== "bad_money" ? `${err.message} (${code})` : err.message;
   }
   return String(err);
 }

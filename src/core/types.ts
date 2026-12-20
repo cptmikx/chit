@@ -126,9 +126,8 @@ export interface RemoveMemberBody {
   member: MemberId;
 }
 
-/** A device's X25519 public key that may receive the group's read keys when they rotate (reserved for a store that
- * keeps records encrypted; the server does not use it). Passkey-only, so the record cannot swap it. Connector links and invites need none: their box derives from their
- * ed25519 key. */
+/** A device's X25519 public key, reserved for a store that keeps records encrypted. Nothing uses it today: read keys do
+ * not rotate. Kept so that a record that holds one still folds. Passkey-only, so the record cannot swap it. */
 export interface BoxBody {
   /** raw 32-byte X25519 public key */
   key: B64;
@@ -136,7 +135,7 @@ export interface BoxBody {
   label: string;
 }
 
-/** Drops a device box (lost phone). By the box's owner or the admin; read keys rotate afterwards. */
+/** Drops a device box (lost phone). By the box's owner or the admin. */
 export interface UnboxBody {
   key: B64;
 }

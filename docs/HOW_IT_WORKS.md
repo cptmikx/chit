@@ -26,16 +26,16 @@ phone that opens the dashboard. The phone checks every signature itself, so it d
 
 Four rules shape everything else:
 
-- **Records are never lost.** Events are only appended. The `events` table is never updated or deleted from, and
-  every phone that opens the dashboard keeps a full copy of the record and can download it as JSON.
+- **Nothing is deleted.** Events are only appended. The `events` table is never updated or deleted from, and
+  every phone that opens the dashboard keeps a full copy of the record (where the browser allows it) and can download it
+  as JSON.
 - **No balance without an appended record.** A balance is a pure function of the events (`balances(state)` in
   `src/core/ledger.ts`). To change who owes what, you append an event. There is no other door.
 - **Everyone can update everything, in the open.** Any member can void or correct any entry. A fix is a new signed
   event on top; the old one stays visible as "voided" or "replaced by #N".
 - **The server is a dumb shelf.** It stores events in order and refuses ones that do not apply, using the same
-  `applyEvent` the phones run. It holds no signing key. So it could be swapped for another store that keeps things
-  in order and never forgets (`foldLog` in `src/core/chain.ts` already folds an open log that anyone may write to).
-  A blockchain backend is being explored.
+  `applyEvent` the phones run. It stores no member's signing key; a connector link is one, and passes through it on each
+  call (section 6). `foldLog` in `src/core/chain.ts` folds the same events from any other ordered log.
 
 ```
  assistant ──connector link (holds a signing seed)──▶ server ──▶ SQLite: events, append-only, hash-chained
@@ -171,7 +171,7 @@ the event, is accepted.
 | `prev` | `""` for genesis, else the hash of the event before |
 | `ts` | exactly the `toISOString()` form, not before the head's `ts` |
 | `actor` | `m1`, `m2`, ...: a joined member who was not removed |
-| `type`, `body` | one of 14 types, each with a strict body shape (`src/core/types.ts`) |
+| `type`, `body` | one of 16 types, each with a strict body shape (`src/core/types.ts`) |
 | `sig` | `{alg: "ed25519", key, sig}` or `{alg: "webauthn", cred, auth_data, client_data, sig}` |
 
 **Canonical bytes.** `canonical()` in `src/core/codec.ts` is JSON with object keys sorted by UTF-16 code unit, no
@@ -252,7 +252,7 @@ member's passkey or one of their live connector links.
 | `expense` | any key | `desc, date, currency, total, paid, owed`, optional `items, fx, note, kind, place, time, tz, end_date, replaces, imported, said_by` | adds an entry; with `replaces`, the old one becomes "replaced by" this |
 | `payment` | any key | `from, to, currency, amount, date`, optional `time, fx, note, replaces, imported, said_by, via` | adds a payment; `from` and `to` may be removed members (settling up stays possible); `via`: how it was paid (the payee's way, copied when paying; it must be on the payee's list at that payment, or be the replaced payment's own) |
 | `void` | any key | `seq, reason` | marks a live entry or cash source as voided; reason 1..300 characters |
-| `assumption` | any key | `text`, optional `together, said_by, main_currency` | a signed note (1..1000 characters); `together` sets the parties, `[]` clears them; `main_currency` sets the group's main currency |
+| `assumption` | any key | `text`, optional `together, said_by, main_currency, archive, request` | a signed note (1..1000 characters); `together` sets the parties, `[]` clears them; `main_currency` sets the group's main currency; `archive` archives or reopens the group; `request` asks someone to pay, or withdraws that |
 | `cash` | any key | `member, currency, amount, cost_currency, cost, source, date`, optional `note, replaces, said_by` | a cash source (an ATM withdrawal with its fee); no effect on balances; a correction keeps its currency |
 | `confirm` | passkey | `{}` | "my passkey agrees with everything up to here": sets the member's `confirmed_seq` to `seq - 1` |
 | `box` | passkey | `key, label` | a device's X25519 key, reserved for a store that keeps records encrypted (the server does not use it); at most 16 live per member |
@@ -422,8 +422,9 @@ refused).
 kinds of signature. An entry is "sealed by Ana" when Ana's passkey signed it or has confirmed up to it since
 (`seq <= confirmed_seq` of the member who logged it: the record's `confirm` event). Otherwise its opened card says
 "logged by assistant". "Seal with your passkey", an optional extra folded away under Group > My links, signs a
-`confirm` event with the passkey (and ticks History off on that phone). A forged entry made with a link can never
-become sealed unless its supposed author seals it. Nothing asks anyone to seal or confirm: what a person has read is
+`confirm` event with the passkey (and ticks History off on that phone). A forged entry made with a link
+stays unsealed until its supposed author seals the record, and that covers everything logged as them before it: look
+through History first. Nothing asks anyone to seal or confirm: what a person has read is
 theirs. Ticks in History (`web/ticks.ts`) are never part of the record. They live on the phone and, with `TICK_SYNC`,
 on the server for that person's own devices only. Ticked is for good: a row someone voids later stays ticked, struck
 through; a correction is a new row, not ticked yet. Undo takes back only its own tap,
@@ -443,8 +444,8 @@ gave the transaction or it came from an address they listed; otherwise it is "a 
 someone else's. The payment's card then says "on Base · seen" or "on Base ✓", the assistant's history line carries the
 explorer link, and the payee's phone is told once. This is the server's word, not the record's: nothing found is
 signed or folded, and the card says "Found by the Chit server on a public node. View tx to check it yourself." What
-leaves the server is the payee's address, the hash, the amount and the time window; no names, nothing about the
-group (docs/DESIGN.md "Payments found on chain").
+leaves the server is the payee's address, the hash and which blocks to look at (the amount is compared on the server);
+no names, nothing about the group (docs/DESIGN.md "Payments found on chain").
 
 **Offline.** The service worker (`web/sw.js`) caches the page shell, never `/api` or `/mcp`. It tries the network
 first and falls back to the cached shell after 2.5 seconds, and the dashboard then reads the stored copy.
@@ -567,13 +568,12 @@ in USD from now on, the person can say so (chit_note main_currency)." Nothing is
 Group tab shows the same row with Choose / Change; saving signs the note "Main currency: CLP" with the passkey, and
 "Show in" and the header's big number follow it (a person's own tap on a "Show in" chip still wins on their page).
 
-**Rollout switches.** Three settings, all off unless set to `on`: `SAID_BY_WRITES`, `LINK_REUSE` and
-`MAIN_CURRENCY_WRITES`. With `SAID_BY_WRITES` off, the tools do not mention `said_by`, and the passkey route refuses
+**Rollout switches.** Ten settings, all off unless set to `on`; [SELF_HOST.md](SELF_HOST.md) lists them. Three as examples. With `SAID_BY_WRITES` off, the tools do not mention `said_by`, and the passkey route refuses
 an entry that carries it, so an older server version, which could not read such an entry, never meets one after a
 rollback. With `LINK_REUSE` off, no link is added to a second group; links already in several keep working there.
 With `MAIN_CURRENCY_WRITES` off, `chit_note` has no `main_currency`, the passkey route refuses a note that carries it,
 `POST /api/groups` refuses a genesis that carries it, and the dashboard and the create page hide their fields; a main currency a note already set is still read and followed everywhere.
-`GET /api/config` tells the dashboard which is on.
+`GET /api/config` tells the dashboard which are on.
 
 **Tabs** (`TAB_WRITES`, `MEMBER_TABS`, both off unless set to `on`): a record for exactly two people, closed for good
 with a passkey-only `close`. With both off a stored tab still reads and takes entries; only starting one and closing
@@ -581,7 +581,7 @@ one are refused. Details, caps and the link rules: `docs/DESIGN.md`, "Tabs".
 
 ## 8. Storage and limits
 
-One Node 24 process, one SQLite file (`node:sqlite`, WAL, `synchronous=FULL`, foreign keys on).
+One Node process (24.2+), one SQLite file for the records (`node:sqlite`, WAL, `synchronous=FULL`, foreign keys on).
 
 ```sql
 groups         (id PRIMARY KEY, view_key, created_at)
@@ -591,7 +591,9 @@ session_groups (key, group_id, PRIMARY KEY (key, group_id))
 create_codes   (code_hash PRIMARY KEY, label, created_at, used_at, used_group)
 ```
 
-The only `UPDATE` in the code marks a create code as used. Events are inserted and never touched again. An append runs
+Switches add their own tables (`MEMBER_TABS`, `CHAIN_LOOKUP`), market rates are kept in `rate_days`, and ticks and
+notifications each have their own file beside this one. Events are inserted and never touched again: the only `UPDATE` in
+this file marks a create code as used, the only `DELETE` drops a day's rates that turned out wrong. An append runs
 `applyEvent` on the cached state first, then inserts, in one transaction under a per-group lock. Imports and amends
 write all their events or none. At boot the session index is rebuilt from the events. If a stored event no longer
 verifies (someone edited the database), the group is marked broken: reads are still served so the phones can show
@@ -608,6 +610,7 @@ HTTP routes:
 | `POST /api/g/<group>/events` | `x-view-key` | one passkey-signed event (`link_proof` for link reuse); connector-signed events must go through the connector |
 | `GET /api/rates`, `GET /api/rates?day=YYYY-MM-DD`, `GET /api/config` | none | the latest market table, or that day's (or 404); the feature switches, `auto_rate` and `market` |
 | `POST /api/link-info` | Bearer seed | `{label, expires}` of a link, only with `LINK_REUSE` |
+| `/api/g/<group>/push`, `/ticks`, `/my-tabs`, `/onchain`, `/continued` | `x-view-key` (ticks and my-tabs: a device token too) | notifications, synced ticks, a person's tabs, payments found on chain, a closed tab started fresh ([DESIGN.md](DESIGN.md)) |
 | `/mcp/<seed>` or `/mcp` + Bearer | the seed | the connector |
 
 Secrets are compared as `sha256` digests with `timingSafeEqual`. Logs carry a route name, status and timing, never a
@@ -620,7 +623,7 @@ Limits (`src/server/limits.ts`, `src/core/chain.ts`, `src/core/money.ts`):
 | one event | 16,384 canonical characters, nested 16 deep |
 | one group | 50,000 events |
 | one amount | 1e11 minor units |
-| one expense | 100 items, 50 payers or sharers, 8 rates, 16 cash lots per rate |
+| one expense | 100 items, 50 payers or sharers, 8 rates, 16 cash lots per rate; through the connector 60 items, 30 sharers, 20 payers |
 | text | description 1..200, note up to 1000, kind 1..60, place 1..120, rate source 1..120 |
 | request body | 64 KB REST, 512 KB MCP, 60 s to arrive |
 | connector writes | 120 per hour, per group and link |
@@ -672,8 +675,8 @@ signature has one form; invisible and bidi characters are refused in names and n
 its currency; a fix that re-sends receipt items without a total keeps the old total (and its tip), and asks first
 if the new items add up to something else.
 
-**Tests.** The files under `test/` run with `npm test` (Node's built-in runner, no network: fetch is faked
-where needed). `test/helpers.ts` builds groups with software passkeys that produce real WebAuthn signatures.
+**Tests.** The files under `test/` run with `npm test` (Node's built-in runner; nothing leaves the computer: they
+start servers on localhost, and calls to anyone else are faked). `test/helpers.ts` builds groups with software passkeys that produce real WebAuthn signatures.
 `scripts/e2e.ts` (`npm run e2e`) drives the real server and headless Chrome over the DevTools protocol, with a
 virtual authenticator per person (`WebAuthn.addVirtualAuthenticator`) and the MCP SDK client on the connector links
 the pages hand out. It walks through creating a group, inviting, joining, writing through the connector,

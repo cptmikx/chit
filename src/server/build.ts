@@ -8,6 +8,7 @@ import { dayText, rateText } from "../core/show.ts";
 import { findMember } from "../core/chain.ts";
 import { autoFx, autoRateDay, autoTarget, isAutoRate, reservedSource, type DayTables } from "../core/convert.ts";
 import { BAD_TEXT_RE, canonical, nameKey } from "../core/codec.ts";
+import { isCurrency } from "../core/currencies.ts";
 import { ChainError } from "../core/errors.ts";
 import { liveLotSeq } from "../core/ledger.ts";
 import { apportion, computeShares, convertMinor, parseAmount, rateFrom } from "../core/money.ts";
@@ -405,6 +406,7 @@ function noteOf(note: string | undefined, leftovers: string[]): string | undefin
 export function currencyOf(value: string, field = "currency"): Currency {
   const code = value.trim().toUpperCase();
   if (!/^[A-Z]{3}$/.test(code)) throw new InputError(`${field} must be a 3-letter currency code like "ARS" or "USD" (got "${value}").`);
+  if (!isCurrency(code)) throw new InputError(`${field}: "${code}" is not a currency. Check the code, like "EUR" or "ARS". Nothing was written.`);
   return code;
 }
 
@@ -1066,9 +1068,11 @@ export function currenciesInUse(state: State): Currency[] {
 function currencyFor(state: State, given: string | undefined, kept: Currency | undefined, notes: Notes): Currency {
   if (given !== undefined && given.trim()) return currencyOf(given);
   if (kept !== undefined) return kept;
-  const d = defaultCurrency(state);
+  const last = defaultCurrency(state);
+  // nothing logged here yet: the main currency someone chose for the group, as the dashboard's form does
+  const d = last ?? state.mainCurrency;
   if (d === undefined) throw new InputError('currency is missing: say which currency it was paid in, e.g. "ARS" (no expense logged here yet to take a default from).');
-  notes.other.push(`Currency: ${d}, the group default (its last expense's).`);
+  notes.other.push(`Currency: ${d}, ${last === undefined ? "the group's main currency" : "the group default (its last expense's)"}.`);
   if (currenciesInUse(state).length > 1) notes.warn.push(`currency assumed: ${d}`);
   return d;
 }

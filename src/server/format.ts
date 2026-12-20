@@ -137,11 +137,15 @@ export function paymentLines(state: State, b: PaymentBody, rateNotes: string[] =
   return lines;
 }
 
+/** Whether an event carries its member's passkey signature itself (the state doesn't say; the store does). */
+export type ByPasskey = (seq: number) => boolean;
+
 /**
- * Whether the member who logged an entry has since attested it with their passkey (a `confirm` event from the
- * dashboard covers everything up to its seq); otherwise it was logged through a connector link only.
+ * Whether the member who logged an entry stands behind it with their passkey: they signed it on the dashboard, or
+ * have sealed since (a `confirm` event covers everything up to its seq). Otherwise a connector link alone logged it.
  */
-export function isConfirmed(state: State, e: { seq: number; actor: MemberId }): boolean {
+export function isConfirmed(state: State, e: { seq: number; actor: MemberId }, byPasskey?: ByPasskey): boolean {
+  if (byPasskey?.(e.seq)) return true;
   const c = state.members.find((m) => m.id === e.actor)?.confirmed_seq ?? null;
   return c !== null && e.seq <= c;
 }
@@ -153,7 +157,7 @@ export function viaText(v: PayVia): string {
 
 /** One line per entry, for history and void previews. `onChain`: what a chain lookup found for a payment (nothing
  * while there is no lookup). */
-export function entryLine(state: State, e: Entry, onChain?: OnChain): string {
+export function entryLine(state: State, e: Entry, onChain?: OnChain, byPasskey?: ByPasskey): string {
   let line: string;
   if (e.kind === "expense") {
     const b = e.body;
@@ -171,7 +175,7 @@ export function entryLine(state: State, e: Entry, onChain?: OnChain): string {
   if (e.body.said_by !== undefined) line += ` · ${addedSaid(state, e.actor, e.body.said_by)}`;
   else if (e.actor !== (e.kind === "expense" ? e.body.paid[0]?.m : e.body.from)) line += ` · logged by ${nameOf(state, e.actor)}`;
   if (e.body.imported) line += " · imported";
-  line += isConfirmed(state, e) ? " · confirmed by passkey" : " · via link";
+  line += isConfirmed(state, e, byPasskey) ? " · confirmed by passkey" : " · via link";
   return line + voidSuffix(e.voided);
 }
 
@@ -195,7 +199,7 @@ function shownNote(note: string | undefined): { note?: string } {
  * The full data of an entry for structuredContent. `type` is the entry type ("expense" | "payment"), `category` an
  * expense's category when set; `kind` stays for older readers: the category when set, else the type.
  */
-export function entryData(state: State, e: Entry) {
+export function entryData(state: State, e: Entry, byPasskey?: ByPasskey) {
   const base = {
     seq: e.seq,
     type: e.kind,
@@ -205,7 +209,7 @@ export function entryData(state: State, e: Entry) {
     actor: e.actor,
     actor_name: nameOf(state, e.actor),
     ...(e.body.said_by !== undefined ? { said_by_name: nameOf(state, e.body.said_by) } : {}),
-    confirmed: isConfirmed(state, e),
+    confirmed: isConfirmed(state, e, byPasskey),
     voided: e.voided ? { ...e.voided, actor_name: nameOf(state, e.voided.actor) } : null,
   };
   if (e.kind === "expense") {

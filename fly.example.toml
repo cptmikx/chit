@@ -1,7 +1,8 @@
 # Fly.io config for a Chit server. Copy it to fly.toml (git ignores that file) and replace "your-app-name" and the
 # region. See docs/SELF_HOST.md. Before the first deploy, once:
 #   fly volumes create chit_data -r iad -s 1 -a your-app-name
-#   printf 'CREATE_KEY=%s\n' "$KEY" | fly secrets import -a your-app-name --stage
+#   CREATE_KEY=$(openssl rand -hex 32)      # save it in a password manager: Fly never shows it again
+#   printf 'CREATE_KEY=%s\n' "$CREATE_KEY" | fly secrets import -a your-app-name --stage
 app = "your-app-name"
 primary_region = "iad"
 
@@ -25,6 +26,9 @@ primary_region = "iad"
   SAID_BY_WRITES = "on"
   # Looks up payments made in USDC on public Ethereum, Base and Solana nodes (sends the payee's address out):
   # CHAIN_LOOKUP = "on"
+  # Market exchange rates from two public sources (only a date is sent), and the automatic rate. On unless "off":
+  # MARKET_RATES = "off"
+  # AUTO_RATE = "off"
 
 [http_service]
   internal_port = 8080
