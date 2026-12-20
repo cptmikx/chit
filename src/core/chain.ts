@@ -731,11 +731,11 @@ export async function applyEvent(state: State | null, input: SignedEvent): Promi
       const invite = state.invites.find((i) => i.member === b.member && i.used_seq === null);
       if (!invite) fail("duplicate", `there is no unused invite for ${b.member}`);
       const p = await pkh(b.passkey.spki);
-      // the passkey the genesis named (someone the creator already shares a group with) joins by its own signature
-      // alone; any other passkey needs the join link's proof, as ever
-      const named = invite.pkh !== undefined && invite.pkh === p;
+      // an invite that names a passkey (someone the creator already shares a group with) takes that passkey only,
+      // by its own signature alone or with a link alike; a link for anyone else is a new invite (it names nobody)
+      if (invite.pkh !== undefined && invite.pkh !== p) fail("not_authorised", "this invite names another passkey: only that one can join with it");
       if (b.invite_sig === undefined) {
-        if (!named) fail("not_authorised", "a join needs the join link's proof (invite_sig), unless the invite names this passkey");
+        if (invite.pkh === undefined) fail("not_authorised", "a join needs the join link's proof (invite_sig), unless the invite names this passkey");
       } else {
         const ok = await holds(() => ed25519Verify(unb64(invite.invite_key), unb64(b.invite_sig!), joinMessage(e.group, b.member, p)));
         if (!ok) fail("bad_sig", "invite_sig does not verify with the invite key");

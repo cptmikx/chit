@@ -12,7 +12,8 @@
 //   g7  the same start link again: the group it made, never a second one
 //   g8  join through Claude: Cy, who uses Chit already, pastes her join link into Claude (chit_join); one Face ID with
 //       her passkey joins her and brings her Claude link in; on a phone without her passkey, the usual join and why
-//   g9  added by passkey: Ana starts Lima naming Ben (they share Rio Carnival): no link; his start page; one Face ID
+//   g9  added by passkey: Ana starts Lima, ticks "Ben (Rio Carnival): add without a link?"; his start page says
+//       "Ana (Rio Carnival) added you to Lima"; one Face ID, and the view key only comes with his join
 //   g10 MEMBER_GROUPS off on the same database: Rio Carnival reads and takes entries; the tool and the page are gone
 // Screenshots (390 px): group-start.png, group-links.png, join-claude.png, group-added.png and home-added.png in `screens` (docs/screens with --screens, else the temp
 // folder); light and dark of both in $E2E_GROUP_SHOTS when set.
@@ -44,15 +45,15 @@ export async function groupsFlow(kit: TabKit, tmp: string, screens: string): Pro
   mkdirSync(screens, { recursive: true });
 
   /** light and dark at 390 px: the screen reads well (scripts/readable.ts); `name`.png (light) in `screens`, both in
-   * $E2E_GROUP_SHOTS when set */
-  const shot = async (p: PhoneLike, name: string, prep?: () => Promise<unknown>) => {
+   * $E2E_GROUP_SHOTS when set (`docs` false: only there, a screen checked but not one the docs show) */
+  const shot = async (p: PhoneLike, name: string, prep?: () => Promise<unknown>, docs = true) => {
     for (const scheme of ["light", "dark"]) {
       await p.send("Emulation.setEmulatedMedia", { features: [{ name: "prefers-color-scheme", value: scheme }] });
       if (prep) await prep();
       await sleep(400);
       const r = await p.eval<Json>(readable("body"));
       check(r.problems.length === 0 && r.texts > 0, `${name} reads well (${scheme})`, r.problems);
-      if (scheme === "light") await p.screenshot(join(screens, `${name}.png`));
+      if (scheme === "light" && docs) await p.screenshot(join(screens, `${name}.png`));
       if (SHOTS) await p.screenshot(join(SHOTS, `${name}-${scheme}.png`));
     }
     await p.send("Emulation.setEmulatedMedia", { features: [] });
@@ -270,11 +271,13 @@ export async function groupsFlow(kit: TabKit, tmp: string, screens: string): Pro
     // ------------------------------------------------------------ g9
     await step("g9. Added by passkey: Ana starts Lima with Ben (they share Rio Carnival) and Eli; Ben needs no link: his start page says so, and one Face ID with his passkey joins him with his Claude link", async () => {
       const r = await kit.ok(mcp, "chit_start_group", { name: "Lima", with: ["Ben", "Eli"] });
-      check(JSON.stringify([r.data.added, r.data.links]) === '[["Ben"],["Eli"]]', "the tool says who is added and who gets a link", [r.data.added, r.data.links]);
-      check(/Ben shares a group with the person already: added in Chit, no link needed .*Eli gets a join link/.test(r.text), "said plainly", r.text.split("\n")[1]);
+      check(JSON.stringify(r.data.shared) === '["Ben"]', "the tool says who could be added without a link", r.data.shared);
+      check(/Ben shares a group with the person already: the page asks, for each, whether to add them without a link/.test(r.text), "and that the page asks", r.text.split("\n")[1]);
       await ana.goto(r.data.url);
-      const said = await ana.waitFor<string>("document.querySelector('.gs-added')?.textContent || null", "the line about Ben");
-      check(said.startsWith("Ben (Rio Carnival) is in a group with you here: added in Chit, no link needed."), "the form says Ben needs no link, and which Ben", said);
+      const offer = await ana.waitFor<Json>("document.querySelector('.gs-nolink') ? { text: document.querySelector('.gs-nolink b').textContent, on: document.querySelector('#gs-nolink-0').checked, n: document.querySelectorAll('.gs-nolink').length } : null", "the choice for Ben");
+      check(offer.text === "Ben (Rio Carnival): add without a link?" && offer.on === false && offer.n === 1, "a choice for Ben only, with the group they share, off until tapped", offer);
+      await ana.tap("#gs-nolink-0");
+      await shot(ana, "group-nolink", () => ana.eval("(() => { document.activeElement?.blur(); document.querySelector('.gs-nolink')?.scrollIntoView({ block: 'center' }); return true; })()"), false);
       const before = await ana.passkeys();
       await ana.tap({ button: "Create with my passkey" });
       const title = await ana.waitFor<string>(kit.errorOr("#app", "document.querySelector('.gs-links .welcome-title')?.textContent.trim() || null"), "Lima is ready", 30_000);
@@ -290,12 +293,13 @@ export async function groupsFlow(kit: TabKit, tmp: string, screens: string): Pro
       // Ben's phone, on its start page: the invite, with no link (his phone proved his passkey when he joined Rio)
       await ben.goto(`${origin}/`);
       const card = await ben.waitFor<string>("document.querySelector('.home-invite .hi-title')?.textContent || null", "Ben's invite card", 20_000);
-      check(card === "Ana added you to Lima", "'Ana added you to Lima'", card);
+      check(card === "Ana (Rio Carnival) added you to Lima", "'Ana (Rio Carnival) added you to Lima': the starter as Ben knows her", card);
       await shot(ben, "home-added", () => top(ben));
       await ben.tap(".home-invite a.btn");
       await ben.waitFor(kit.hasButton("Join with my passkey"), "Join with my passkey");
       const form = await ben.eval<Json>("({ from: document.querySelector('.invite-from')?.textContent, as: document.querySelector('.join-as')?.textContent, box: document.querySelector('#join-claude')?.checked, fresh: [...document.querySelectorAll('button')].some((b) => /new passkey/.test(b.textContent)) })");
-      check(form.from === "Ana invited you to" && form.as === "You join as Ben." && form.box === true && !form.fresh, "as Ben, Claude ticked, no new-passkey way", form);
+      check(form.from === "Ana (Rio Carnival) invited you to" && form.as === "You join as Ben." && form.box === true && !form.fresh, "as Ben, Claude ticked, no new-passkey way", form);
+      check(!(await ben.eval<string>("location.hash")).includes("."), "no view key in the address before he joins", await ben.eval<string>("location.hash"));
       const b0 = await ben.passkeys();
       await ben.tap({ button: "Join with my passkey" });
       const done = await ben.waitFor<string>(kit.errorOr("#app", "document.querySelector('#joined-title')?.textContent || null"), "You're in", 30_000);

@@ -1,4 +1,4 @@
-// "Ana added you to Rio Carnival · Join": groups whose first entry named this person's passkey (MEMBER_GROUPS, someone
+// "Ana (Patagonia) added you to Rio Carnival · Join": groups whose first entry named this person's passkey (MEMBER_GROUPS, someone
 // they share a group with started it), on their start page with no link. Asked of the server through a record this
 // device proved theirs (the same proof as their tabs: web/mytabs.ts), so only the phones of that very passkey see it.
 // Join opens the join page (one Face ID with that passkey); Decline takes it off every device of theirs.
@@ -51,7 +51,7 @@ async function ask(): Promise<boolean> {
 export function invitesSection(changed: () => void): HTMLElement | null {
   if (!now.length) return null;
   const card = (inv: Shown) => {
-    const join = h("a", { class: "btn primary small", attrs: { href: namedJoinUrl(location.origin, inv.group, inv.view_key, inv.member) } }, "Join");
+    const join = h("a", { class: "btn primary small", attrs: { href: namedJoinUrl(location.origin, inv.group, inv.member) } }, "Join");
     const later = button("Decline", "linkish small");
     later.setAttribute("aria-label", `Decline ${inv.name}: off your start page on all your devices`);
     const said = h("p", { class: "muted small", attrs: { role: "status" } });
@@ -69,7 +69,7 @@ export function invitesSection(changed: () => void): HTMLElement | null {
       "li",
       "card home-invite",
       icon("plus", "icon"),
-      h("div", "hi-main", h("p", "hi-title", `${inv.by} added you to ${inv.name}`), h("p", "muted small", `As ${inv.as}. Until you join, you're invited, not in.`), said),
+      h("div", "hi-main", h("p", "hi-title", `${inv.by} (${inv.by_group}) added you to ${inv.name}`), h("p", "muted small", `As ${inv.as}. Until you join, you're invited, not in.`), said),
       h("div", "hi-acts", join, later),
     );
   };

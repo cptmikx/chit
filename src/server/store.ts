@@ -254,6 +254,17 @@ export interface TabCaps {
 
 /** The pkh a genesis or join brings into its group (b64url sha256 of the passkey's SPKI), worked out synchronously
  * (the index is filled inside a transaction). Only an index: eligibility is decided by folding the record. */
+/** An invite that names a person's passkey, as their start page shows it (LinkStore.invitesFor). */
+export interface OpenInvite {
+  group: string;
+  name: string;
+  by: string;
+  by_group: string;
+  member: MemberId;
+  as: string;
+  head: { seq: number; hash: B64; ts: string };
+}
+
 /** The people a genesis named by passkey (MEMBER_GROUPS), with their member ids: m2, m3, ... in order. */
 function namedInvitesOf(e: SignedEvent): Array<{ pkh: B64; member: MemberId }> {
   if (e.type !== "genesis" || !Array.isArray(e.body.invites)) return [];
@@ -885,14 +896,16 @@ export class Store {
   }
 
   /**
-   * The groups whose first entry named this passkey and that it hasn't joined, declined or been taken out of: for the
-   * person's start page ("Ana added you to Rio Carnival"), with the view key, as GET /my-tabs gives a person's tabs.
+   * The groups whose first entry named this passkey and that it hasn't joined, declined or been taken out of, while it
+   * still shares a live group with the one who started it: for the person's start page ("Ana (Patagonia) added you to
+   * Rio Carnival"), as GET /my-tabs gives a person's tabs. Never the view key: that comes with their join (joinNamed).
+   * `by`: the starter's name in a group the two share, `by_group` its name; `head`: what the join is signed on top of.
    * Decided by folding each record now; the index only names candidates.
    */
-  async invitesFor(pkh: B64): Promise<Array<{ group: string; view_key: string; name: string; by: string; member: MemberId; as: string }>> {
+  async invitesFor(pkh: B64): Promise<OpenInvite[]> {
     if (!this.groupTables) return [];
     const rows = this.db.prepare("SELECT group_id, member FROM group_invites WHERE pkh = ? AND group_id NOT IN (SELECT group_id FROM invite_declines WHERE pkh = ?) ORDER BY rowid").all(pkh, pkh) as Array<{ group_id: string; member: string }>;
-    const out: Array<{ group: string; view_key: string; name: string; by: string; member: MemberId; as: string }> = [];
+    const out: OpenInvite[] = [];
     for (const r of rows) {
       let st: State;
       try {
@@ -902,13 +915,42 @@ export class Store {
       }
       const open = st.invites.find((i) => i.member === r.member && i.pkh === pkh && i.used_seq === null);
       const m = st.members.find((x) => x.id === r.member);
-      const viewKey = this.viewKeyOf(r.group_id);
-      if (!open || !m || m.joined_seq !== null || m.removed_seq !== null || !viewKey) continue;
+      if (!open || !m || m.joined_seq !== null || m.removed_seq !== null) continue;
       // in it already as someone else (they joined by a link under another name): this invite can't be used
       if (st.members.some((x) => x.pkh === pkh && x.joined_seq !== null && x.removed_seq === null)) continue;
-      out.push({ group: r.group_id, view_key: viewKey, name: st.name, by: st.members.find((x) => x.id === "m1")?.name ?? "", member: m.id, as: m.name });
+      const starter = st.members.find((x) => x.id === "m1")?.pkh ?? null;
+      const known = starter ? await this.knownAs(pkh, starter) : null;
+      if (!known) continue; // they share no live group any more (either one left it): nothing on their start page
+      out.push({ group: r.group_id, name: st.name, by: known.name, by_group: known.group, member: m.id, as: m.name, head: { seq: st.head.seq, hash: st.head.hash, ts: st.head.ts } });
     }
     return out;
+  }
+
+  /** The group's view key and head for `pkh`, when it joined `group` on an invite that named it and is in it still. */
+  async joinedByInvite(pkh: B64, group: string): Promise<{ viewKey: string; head: { seq: number; hash: B64 } } | null> {
+    if (!this.groupTables) return null;
+    const row = this.db.prepare("SELECT member FROM group_invites WHERE pkh = ? AND group_id = ?").get(pkh, group) as { member: string } | undefined;
+    if (!row) return null;
+    const st = await this.rights(group).catch(() => undefined);
+    const m = st?.members.find((x) => x.id === row.member);
+    const viewKey = this.viewKeyOf(group);
+    if (!st || !m || m.pkh !== pkh || m.joined_seq === null || m.removed_seq !== null || !viewKey) return null;
+    return { viewKey, head: { seq: st.head.seq, hash: st.head.hash } };
+  }
+
+  /**
+   * How `pkh` knows `other`: `other`'s name in a non-tab group here where both are joined and not removed, and that
+   * group's name; the first such group. null: they share none now.
+   */
+  async knownAs(pkh: B64, other: B64): Promise<{ name: string; group: string } | null> {
+    for (const group of this.groupsOfPkh(pkh)) {
+      const st = await this.rights(group).catch(() => undefined);
+      if (!st || st.tab) continue;
+      const live = (k: B64) => st.members.find((m) => m.pkh === k && m.joined_seq !== null && m.removed_seq === null);
+      const them = live(other);
+      if (live(pkh) && them) return { name: them.name, group: st.name };
+    }
+    return null;
   }
 
   /**

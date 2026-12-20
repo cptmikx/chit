@@ -82,14 +82,16 @@ test("added by passkey: one passkey under a name adds them, two (or none) give a
   assert.equal(sharedPkh(shared, "Dana"), null);
   assert.deepEqual([andText([]), andText(["Ben"]), andText(["Ben", "Cy"]), andText(["Ben", "Cy", "Dana"])], ["", "Ben", "Ben and Cy", "Ben, Cy and Dana"]);
   const g = "AAAAAAAAAAAAAAAAAAAAAA";
-  const named = namedJoinUrl("https://chit.example", g, "viewkey_123", "m2");
+  // no view key and no seed in it: the view key comes only with the join
+  const named = namedJoinUrl("https://chit.example", g, "m2");
+  assert.equal(named, `https://chit.example/join/${g}#m2&added`);
   const u = new URL(named);
-  assert.deepEqual(parseRoute(u.pathname, u.hash), { kind: "joinNamed", group: g, viewKey: "viewkey_123", member: "m2" });
+  assert.deepEqual(parseRoute(u.pathname, u.hash), { kind: "joinNamed", group: g, member: "m2" });
   // the usual join link stays what it was; a damaged one stays damaged
   const usual = new URL(joinUrl("https://chit.example", g, "viewkey_123", "m2", "seed"));
   assert.equal(parseRoute(usual.pathname, usual.hash).kind, "join");
-  assert.equal(parseRoute(u.pathname, "#viewkey_123.x2&added").kind, "broken");
-  assert.equal(parseRoute(u.pathname, "#.m2&added").kind, "broken");
+  assert.equal(parseRoute(u.pathname, "#x2&added").kind, "broken");
+  assert.equal(parseRoute(u.pathname, "#viewkey_123.m2&added").kind, "broken");
   // a join link cut short (no seed, no mark) is still a broken link, never this
   assert.equal(parseRoute(u.pathname, "#viewkey_123.m2").kind, "broken");
 });

@@ -53,7 +53,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
 import { activeSession } from "../core/chain.ts";
-import { b64, sha256, textProblem, utf8 } from "../core/codec.ts";
+import { b64, sha256, textProblem, unb64, utf8 } from "../core/codec.ts";
 import { ed25519PublicKey } from "../core/crypto.ts";
 import { ChainError } from "../core/errors.ts";
 import type { SignedEvent, State } from "../core/types.ts";
@@ -464,7 +464,11 @@ export function createApp(options: AppOptions): Handler {
    */
   async function postEvent(request: Request, group: string): Promise<Response> {
     viewAuth(request, group);
-    const body = await readJson(request);
+    return appendPosted(group, await readJson(request));
+  }
+
+  /** A passkey-signed entry from a page (`body`: {event, link?, link_proof?}), after its caller checked who may send it. */
+  async function appendPosted(group: string, body: unknown): Promise<Response> {
     if (!isObject(body) || !isObject(body.event)) throw new HttpError(400, "body must be {event}", "bad_shape");
     const event = body.event;
     // with a delegate of a connector link the person already uses in another group: the link's own signature for this
@@ -584,17 +588,45 @@ export function createApp(options: AppOptions): Handler {
    */
   /**
    * GET /api/g/:g/my-invites, x-view-key and x-tick-token (TICK_SYNC and MEMBER_GROUPS): the groups whose first entry
-   * added the person this device proved to be (by their passkey), not joined or declined yet, with their view keys.
+   * added the person this device proved to be (by their passkey), not joined or declined yet; never their view keys.
    * POST /api/g/:g/my-invites/decline {group}: Decline: off their start page on every device. The record is untouched.
+   * POST /api/g/:g/my-invites/join {group, event, link?}: their join, signed by that very passkey (the fold checks it
+   * again); once it is in the record, and only then, the group's view key. Sent again after the join landed (a lost
+   * answer), with or without the event, the key again for the member who joined by that very passkey.
    */
-  async function myInvites(request: Request, group: string, decline: boolean): Promise<Response> {
+  async function myInvites(request: Request, group: string, action: "list" | "decline" | "join"): Promise<Response> {
     viewAuth(request, group);
     try {
       const { member, pkh } = await options.ticks!.person(group, request.headers.get("x-tick-token"));
-      if (!decline) return json({ member, invites: await store.invitesFor(pkh) }, 200, { "cache-control": "no-store" });
-      const body = (await readJson(request)) as { group?: unknown };
+      if (action === "list") return json({ member, invites: await store.invitesFor(pkh) }, 200, { "cache-control": "no-store" });
+      const body = (await readJson(request)) as { group?: unknown; event?: unknown; link?: unknown };
       if (typeof body?.group !== "string" || !GROUP_ID.test(body.group)) throw new HttpError(400, "group must be a group id", "bad_shape");
-      return json({ declined: await store.decline(pkh, body.group) });
+      if (action === "decline") return json({ declined: await store.decline(pkh, body.group) });
+      const invite = (await store.invitesFor(pkh)).find((i) => i.group === body.group);
+      if (!invite) {
+        // their join by this very passkey landed already (an answer lost on the way, a page reloaded): a member gets
+        // the key again, so a phone is never left joined without it
+        const back = await store.joinedByInvite(pkh, body.group);
+        if (back) return json({ view_key: back.viewKey, head: back.head, already: true }, 200, { "cache-control": "no-store" });
+        throw new HttpError(404, "This invite isn't open for you.", "not_found");
+      }
+      const event = body.event;
+      if (!isObject(event) || event.type !== "join" || !isObject(event.body) || event.body.member !== invite.member || event.actor !== invite.member) {
+        throw new HttpError(400, "event must be your join for this invite", "bad_shape");
+      }
+      // the passkey in it is this person's: a device token for someone else never lands a join for this pkh
+      const spki = isObject(event.body.passkey) ? event.body.passkey.spki : undefined;
+      let joining: string | null = null;
+      try {
+        joining = typeof spki === "string" ? b64(await sha256(unb64(spki))) : null;
+      } catch {
+        joining = null;
+      }
+      if (!joining || !secretEquals(joining, pkh)) throw new HttpError(403, "That passkey isn't the one this invite names.", "not_authorised");
+      const res = await appendPosted(invite.group, { event, ...(body.link === true ? { link: true } : {}) });
+      if (res.status !== 200) return res;
+      const done = (await res.json()) as Record<string, unknown>;
+      return json({ ...done, view_key: store.viewKeyOf(invite.group) }, 200, { "cache-control": "no-store" });
     } catch (error) {
       if (error instanceof TickError) return json({ error: error.message }, error.status);
       throw error;
@@ -925,12 +957,13 @@ export function createApp(options: AppOptions): Handler {
       const group = mine[1]!;
       return read ? { name: "api.mytabs.get", run: () => myTabs(request, group) } : notAllowed("api.mytabs", "GET");
     }
-    const invites = /^\/api\/g\/([^/]+)\/my-invites(\/decline)?$/.exec(path);
+    const invites = /^\/api\/g\/([^/]+)\/my-invites(?:\/(decline|join))?$/.exec(path);
     if (invites) {
       if (!options.ticks || !memberGroups) return { name: "notfound", run: () => json({ error: "not found" }, 404) };
       const group = invites[1]!;
-      if (invites[2]) return method === "POST" ? { name: "api.myinvites.decline", run: () => myInvites(request, group, true) } : notAllowed("api.myinvites.decline", "POST");
-      return read ? { name: "api.myinvites.get", run: () => myInvites(request, group, false) } : notAllowed("api.myinvites", "GET");
+      const sub = invites[2] as "decline" | "join" | undefined;
+      if (sub) return method === "POST" ? { name: `api.myinvites.${sub}`, run: () => myInvites(request, group, sub) } : notAllowed(`api.myinvites.${sub}`, "POST");
+      return read ? { name: "api.myinvites.get", run: () => myInvites(request, group, "list") } : notAllowed("api.myinvites", "GET");
     }
     const onchain = /^\/api\/g\/([^/]+)\/onchain$/.exec(path);
     if (onchain) {

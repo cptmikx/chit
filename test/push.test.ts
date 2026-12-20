@@ -1673,13 +1673,70 @@ test("added by passkey (MEMBER_GROUPS): Ben hears it on the phone he turned noti
   await settled(env);
   const got = to(env, phones.ben).map((s) => phones.ben.read(s));
   assert.equal(got.length, 1);
-  assert.equal(got[0].title, "Ana added you to Rio Carnival");
+  // the starter as Ben knows her, from the group they share
+  assert.equal(got[0].title, "Ana (Patagonia) added you to Rio Carnival");
   assert.match(got[0].body, /invited, not in/);
   // the start page, never the new group's address (no view key in a message)
   assert.equal(got[0].url, "/");
   assert.equal(got[0].tag, `chit-${id}`, "a tag the service worker takes");
   assert.equal(JSON.stringify(got[0]).includes(viewKey), false);
   assert.equal(to(env, phones.ana).length + to(env, phones.cy).length, 0);
+});
+
+test("added by passkey: no message once the two share no live group (Ben left before it went out)", async (t) => {
+  // sending held back (a push service that fails at first), Ben removed meanwhile: the message is built at send time
+  const push = new FakePush();
+  let fail = true;
+  push.answer = () => (fail ? "throw" : 201);
+  const env = await boot({ tickSync: true, memberGroups: true, push, retryMs: [200, 200, 200] });
+  t.after(() => env.running.close());
+  const { g, ben, phones } = await trio(env);
+  // Ben's own group "Ski" (his passkey, no Ana), a phone of his subscribed there: it stays when he leaves Patagonia
+  const skiId = b64(crypto.getRandomValues(new Uint8Array(16)));
+  const skiVk = b64(crypto.getRandomValues(new Uint8Array(24)));
+  const skiGenesis = await ben.passkey.sign({
+    v: 1,
+    group: skiId,
+    seq: 1,
+    prev: "",
+    ts: new Date(env.clock.t).toISOString(),
+    actor: "m1",
+    type: "genesis",
+    body: { name: "Ski", origin: ORIGIN, rp_id: RP_ID, admin_name: "Ben", passkey: ben.passkey.ref, view_hash: b64(await sha256(utf8(skiVk))) },
+  } as UnsignedEvent);
+  assert.equal((await api(env, "/api/groups", { method: "POST", headers: { "x-create-key": CREATE_KEY }, json: { event: skiGenesis, view_key: skiVk } })).status, 201);
+  const ski: Group = { id: skiId, viewKey: skiVk, ana: ben.passkey, anaSeed: newSeed(), count: 1, name: "Ski", keys: new Map([["m1", ben.passkey]]) };
+  const benSki = phone();
+  assert.equal((await subscribe(env, ski, "m1", benSki)).status, 201);
+  await settled(env);
+  push.sent = [];
+  const id = b64(crypto.getRandomValues(new Uint8Array(16)));
+  const viewKey = b64(crypto.getRandomValues(new Uint8Array(24)));
+  const event = await g.ana.sign({
+    v: 1,
+    group: id,
+    seq: 1,
+    prev: "",
+    ts: new Date(env.clock.t).toISOString(),
+    actor: "m1",
+    type: "genesis",
+    body: { name: "Rio Carnival", origin: ORIGIN, rp_id: RP_ID, admin_name: "Ana", passkey: g.ana.ref, view_hash: b64(await sha256(utf8(viewKey))), invites: [{ name: "Ben", invite_key: await pub(newSeed()), pkh: await pkhOf(ben.passkey.spki) }] },
+  } as UnsignedEvent);
+  assert.equal((await api(env, "/api/groups", { method: "POST", json: { event, view_key: viewKey } })).status, 201);
+  void phones;
+  // Ana takes Ben out of Patagonia, their only shared group, before the message goes
+  const removed = await g.ana.sign(await next(env, g, "m1", { type: "remove_member", body: { member: ben.member } }));
+  assert.equal((await postEvent(env, g, removed)).status, 200);
+  await settled(env);
+  assert.ok(env.running.pusher!.pending().outbox >= 1, "held back, waiting to be sent again");
+  fail = false;
+  env.clock.t += 1000;
+  await env.running.pusher!.flush();
+  await settled(env);
+  assert.equal(env.running.pusher!.pending().outbox, 0, "the held message was dealt with");
+  // his Ski phone was asked for at the start (he was in Patagonia then): built at send time, it says nothing now
+  const toBen = env.push.sent.filter((s) => s.endpoint === benSki.endpoint).map((s) => benSki.read(s));
+  assert.equal(toBen.some((m) => /added you to Rio Carnival/.test(m.title)), false, JSON.stringify(toBen.map((m) => m.title)));
 });
 
 test("added by passkey: a device subscribed before the proof rule (never proved) hears nothing about another group", async (t) => {

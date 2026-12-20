@@ -2159,3 +2159,7 @@ h1.invite-name { margin: 4px 0 0; color: #ffffff; font-size: clamp(34px, 10.5vw,
 .hi-acts .btn.small { min-height: 44px; min-width: 96px; justify-content: center; }
 .hi-acts .linkish { min-height: 44px; }
 .gs-anyway { display: inline-flex; align-items: center; min-height: 44px; margin-top: 2px; padding: 0; }
+/* "Ben (Patagonia): add without a link?": laid out like the Claude choice below it (box at the top, never shrunk) */
+.check.gs-nolink { display: flex; align-items: flex-start; gap: 10px; margin: 8px 0 0; padding: 12px 14px; }
+.gs-nolink input { flex: none; margin-top: 2px; }
+.gs-nolink small { display: block; margin-top: 2px; font-size: 14px; color: var(--ink-2); }

@@ -451,14 +451,16 @@ export class HaveTabError extends Error {
 }
 
 /** Every tab of the person a device token stands for (GET /my-tabs). null: this server doesn't offer it. */
-/** A group whose first entry added this person by their passkey (MEMBER_GROUPS), not joined or declined yet. */
+/** A group whose first entry added this person by their passkey (MEMBER_GROUPS), not joined or declined yet; no view
+ * key (it comes with the join). `by`: the starter as this person knows them, from `by_group`, a group they share. */
 export interface AddedInvite {
   group: string;
-  view_key: string;
   name: string;
   by: string;
+  by_group: string;
   member: string;
   as: string;
+  head: { seq: number; hash: string; ts: string };
 }
 
 /** The groups that added the person this device proved to be (`token`, in `group`): GET /my-invites. null: no
@@ -474,7 +476,34 @@ export async function myInvites(group: string, viewKey: string, token: string): 
   const b = (await res.json().catch(() => null)) as { invites?: unknown } | null;
   if (!b || !Array.isArray(b.invites)) return null;
   const str = (x: unknown): x is string => typeof x === "string" && x.length > 0 && x.length <= 200;
-  return b.invites.filter((x): x is AddedInvite => !!x && typeof x === "object" && ["group", "view_key", "name", "by", "member", "as"].every((k) => str((x as Record<string, unknown>)[k])));
+  const head = (x: unknown) => !!x && typeof x === "object" && Number.isSafeInteger((x as { seq?: unknown }).seq) && str((x as { hash?: unknown }).hash) && str((x as { ts?: unknown }).ts);
+  return b.invites.filter(
+    (x): x is AddedInvite => !!x && typeof x === "object" && ["group", "name", "by", "by_group", "member", "as"].every((k) => str((x as Record<string, unknown>)[k])) && head((x as { head?: unknown }).head),
+  );
+}
+
+/** The person's join for an invite that names their passkey, sent through a record this device proved theirs: the
+ * group's view key once the join is in. StaleError when an entry landed first (signed again on top of it). */
+export async function joinInvite(
+  via: { group: string; viewKey: string; token: string },
+  group: string,
+  event: SignedEvent | null,
+): Promise<{ view_key: string; head: { seq: number; hash: string }; device?: LinkedDevice }> {
+  let res: Response;
+  try {
+    res = await fetch(`/api/g/${encodeURIComponent(via.group)}/my-invites/join`, {
+      method: "POST",
+      headers: { "x-view-key": via.viewKey, "x-tick-token": via.token, "content-type": "application/json" },
+      // no event: only asks for the key of a join of this person's that landed already
+      body: JSON.stringify({ group, ...(event ? { event, link: true } : {}) }),
+    });
+  } catch {
+    throw new ApiError(0, "Could not reach the server. Check the connection and try again.");
+  }
+  const b = (await res.json().catch(() => ({}))) as { error?: string; code?: string; view_key?: unknown; head?: { seq: number; hash: string }; device?: LinkedDevice };
+  if (res.status === 409 && b.error === "stale") throw new StaleError();
+  if (!res.ok || typeof b.view_key !== "string" || !b.head) throw new ApiError(res.status, b.error ?? "The join didn't go through.", b.code);
+  return { view_key: b.view_key, head: b.head, ...(b.device ? { device: b.device } : {}) };
 }
 
 /** Decline an invite: off the person's start page on every device. Whether the server took it. */

@@ -848,7 +848,10 @@ test("added by passkey: Ana names Ben, whom she shares Patagonia with: no link; 
   const benToken = await deviceToken(env, trip, ben);
   const listed = await myInvites(env, trip, benToken);
   assert.equal(listed.status, 200, JSON.stringify(listed.body));
-  assert.deepEqual(listed.body.invites, [{ group: rio.id, view_key: rio.viewKey, name: "Rio Carnival", by: "Ana", member: "m2", as: "Ben" }]);
+  // never the view key before his join is in; the starter as Ben knows her, from the group they share
+  const head = (await foldAll(await events(env, rio))).head;
+  assert.deepEqual(listed.body.invites, [{ group: rio.id, name: "Rio Carnival", by: "Ana", by_group: "Patagonia", member: "m2", as: "Ben", head: { seq: head.seq, hash: head.hash, ts: head.ts } }]);
+  assert.equal(JSON.stringify(listed.body).includes(rio.viewKey), false);
   assert.deepEqual((await myInvites(env, trip, await deviceToken(env, trip, ana))).body.invites, []);
   // without the token, or with another record's view key: nothing
   assert.equal((await api(env, `/api/g/${trip.id}/my-invites`, { headers: { "x-view-key": trip.viewKey } })).status, 401);
@@ -856,18 +859,53 @@ test("added by passkey: Ana names Ben, whom she shares Patagonia with: no link; 
   // another passkey with no link proof: refused; Cy (no passkey named) with no proof: refused
   assert.equal((await joinNamed(env, rio, "m2", await SoftPasskey.create())).body.code, "not_authorised");
   assert.equal((await joinNamed(env, rio, "m3", await SoftPasskey.create())).body.code, "not_authorised");
-  // Ben's own passkey, his own Claude link from Patagonia (no longer than there): one signature, he is in
+  // Ben's own passkey, his own Claude link from Patagonia (no longer than there), sent the way his phone sends it:
+  // through Patagonia with his device's proof. One signature, he is in, and only now the view key
   const link = { key: await pub(trip.seeds.m2!), label: "Claude connector", expires: new Date(env.clock.t + 30 * DAY).toISOString() };
-  const joined = await joinNamed(env, rio, "m2", ben, link);
+  const signedJoin = async (pk: SoftPasskey, member = "m2") => pk.sign(await next(env, rio, member, { type: "join", body: { member, passkey: pk.ref, session: link } }));
+  const via = (token: string, event: SignedEvent, group = rio.id) => api(env, `/api/g/${trip.id}/my-invites/join`, { method: "POST", headers: { "x-view-key": trip.viewKey, "x-tick-token": token }, json: { group, event } });
+  // Ana's device (not invited), Ben's device with someone else's passkey, a join for another seat: refused, nothing in
+  assert.equal((await via(await deviceToken(env, trip, ana), await signedJoin(ben))).status, 404);
+  const thief = await SoftPasskey.create();
+  assert.equal((await via(benToken, await signedJoin(thief))).body.code, "not_authorised");
+  assert.equal((await via(benToken, await signedJoin(ben, "m3"))).status, 400);
+  assert.equal((await foldAll(await events(env, rio))).members.find((m) => m.id === "m2")!.joined_seq, null);
+  const joined = await via(benToken, await signedJoin(ben));
   assert.equal(joined.status, 200, JSON.stringify(joined.body));
+  assert.equal(joined.body.view_key, rio.viewKey);
   assert.deepEqual((await myInvites(env, trip, benToken)).body.invites, []);
   const client = await connect(env, trip.seeds.m2!);
   t.after(() => client.close());
   assert.match((await call(client, "chit_group", { group: "Rio Carnival" })).text, /Rio Carnival · you are Ben/);
-  // the same join again: used
+  // the same join again: used (and no longer offered)
   assert.equal((await joinNamed(env, rio, "m2", ben, link)).body.code, "duplicate");
+  // an answer lost on the way: the same join sent again, or only asked for, gives Ben the key again; Ana's device not
+  const again = await via(benToken, await signedJoin(ben));
+  assert.deepEqual([again.status, again.body.view_key, again.body.already], [200, rio.viewKey, true]);
+  const asked = await api(env, `/api/g/${trip.id}/my-invites/join`, { method: "POST", headers: { "x-view-key": trip.viewKey, "x-tick-token": benToken }, json: { group: rio.id } });
+  assert.equal(asked.body.view_key, rio.viewKey);
+  const notHers = await api(env, `/api/g/${trip.id}/my-invites/join`, { method: "POST", headers: { "x-view-key": trip.viewKey, "x-tick-token": await deviceToken(env, trip, ana) }, json: { group: rio.id } });
+  assert.equal(notHers.status, 404);
+  assert.equal(JSON.stringify(notHers.body).includes(rio.viewKey), false);
   // Cy joins with her link, as ever
   await joinAs(env, rio, "m3", rio.invites.m3!);
+});
+
+test("added by passkey: the starter is named as the invitee knows them; with no live group shared any more, the invite leaves the start page", async (t) => {
+  const env = await boot({ memberGroups: true, tickSync: true });
+  t.after(() => env.running.close());
+  const { ana, ben, trip, benPkh } = await anaAndBen(env);
+  // Ben's own group, without Ana: where his phone asks from
+  const ski = await group(env, "Ski", "Ben", ben);
+  const token = await deviceToken(env, ski, ben);
+  // the starter calls herself something else in the new group: Ben is told who it is as he knows her
+  const { ledger: rio, event } = await genesisEvent(env, { name: "Rio Carnival", admin: "Ana Banana", passkey: ana, seed: null, invites: ["Ben"], pkhs: [benPkh] });
+  assert.equal((await api(env, "/api/groups", { method: "POST", json: { event, view_key: rio.viewKey } })).status, 201);
+  const [inv] = (await myInvites(env, ski, token)).body.invites;
+  assert.deepEqual([inv.by, inv.by_group, inv.name], ["Ana", "Patagonia", "Rio Carnival"]);
+  // Ben leaves Patagonia (removed): they share no live group, so nothing waits on his start page any more
+  assert.equal((await act(env, trip, "m1", { type: "remove_member", body: { member: "m2" } })).status, 200);
+  assert.deepEqual((await myInvites(env, ski, token)).body.invites, []);
 });
 
 test("added by passkey: an invite the person can't use any more (in the group already as someone else) leaves their start page", async (t) => {
@@ -958,7 +996,7 @@ test("added by passkey: a stale passkey, a decline, the switches: TICK_SYNC need
   assert.match(r.res.body.error, /send them a join link/);
 });
 
-test("chit_start_group: says who is added (shares a group with the person, one passkey by that name) and who gets a link", async (t) => {
+test("chit_start_group: says who could be added without a link (the page asks, person by person); everyone else a link", async (t) => {
   const env = await boot({ memberGroups: true, tickSync: true });
   t.after(() => env.running.close());
   const { trip } = await anaAndBen(env);
@@ -966,14 +1004,14 @@ test("chit_start_group: says who is added (shares a group with the person, one p
   const client = await connect(env, trip.seeds.m1!);
   t.after(() => client.close());
   const r = await call(client, "chit_start_group", { name: "Rio Carnival", with: ["Ben", "Cy"] });
-  assert.deepEqual([r.data.added, r.data.links], [["Ben"], ["Cy"]]);
-  assert.match(r.text, /Ben shares a group with the person already: added in Chit, no link needed \(joins from the Chit start page; the page says who still needs a link\)\. Cy gets a join link the page shows, to send\./);
+  assert.deepEqual(r.data.shared, ["Ben"]);
+  assert.match(r.text, /Ben shares a group with the person already: the page asks, for each, whether to add them without a link \(they would join from their Chit start page\); left as it is, everyone gets a join link\./);
   // two people called Ben with different passkeys (another Ben in another group of Ana's): a link, never a guess
   const lima = await group(env, "Lima", "Ana", trip.keys.m1!);
   await invite(env, lima, "Ben");
   lima.seeds.m1 = trip.seeds.m1!;
   const twice = await call(client, "chit_start_group", { name: "Rio Carnival", with: ["Ben"] });
-  assert.deepEqual([twice.data.added, twice.data.links], [[], ["Ben"]]);
+  assert.deepEqual(twice.data.shared, []);
   // without TICK_SYNC: everyone gets a link, and the text is as before
   const off = await boot({ memberGroups: true });
   t.after(() => off.running.close());
@@ -981,5 +1019,6 @@ test("chit_start_group: says who is added (shares a group with the person, one p
   const c2 = await connect(off, two.trip.seeds.m1!);
   t.after(() => c2.close());
   const r2 = await call(c2, "chit_start_group", { name: "Rio Carnival", with: ["Ben", "Cy"] });
-  assert.deepEqual([r2.data.added, r2.data.links], [[], ["Ben", "Cy"]]);
+  assert.deepEqual(r2.data.shared, []);
+  assert.doesNotMatch(r2.text, /without a link/);
 });

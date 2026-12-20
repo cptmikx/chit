@@ -7,9 +7,10 @@ export type Route =
   | { kind: "group"; group: string; viewKey: string }
   /** `link`: the connector link that asked (chit_join, MEMBER_GROUPS), by its public key */
   | { kind: "join"; group: string; viewKey: string; member: string; inviteSeed: string; link?: string }
-  /** /join/<group>#<view key>.<member>&added: no invite seed; the invite names the person's passkey (MEMBER_GROUPS:
-   * added by someone they share a group with), from their start page. Marked, so a join link cut short stays broken */
-  | { kind: "joinNamed"; group: string; viewKey: string; member: string; link?: string }
+  /** /join/<group>#<member>&added: no view key and no seed; the invite names the person's passkey (MEMBER_GROUPS:
+   * added by someone they share a group with), opened from their start page. Marked, so a join link cut short stays
+   * broken */
+  | { kind: "joinNamed"; group: string; member: string }
   /** /tab#with=Dana: start a tab (two people, no group) with one friend; `with` may be "". `link`: the connector link
    * that asked (chit_start_tab), by its public key */
   | { kind: "tab"; with: string; from?: string; link?: string }
@@ -65,8 +66,8 @@ export function parseRoute(pathname: string, hash: string): Route {
     const [main, ...extra] = frag.split("&");
     const asked = extra.map((x) => /^link=([A-Za-z0-9_-]{43})$/.exec(x)?.[1]).find((x) => x !== undefined);
     const parts = main!.split(".");
-    if (GROUP_RE.test(group) && extra.includes("added") && parts.length === 2 && parts[0] && MEMBER_RE.test(parts[1]!)) {
-      return { kind: "joinNamed", group, viewKey: parts[0], member: parts[1]!, ...(asked ? { link: asked } : {}) };
+    if (GROUP_RE.test(group) && extra.includes("added") && parts.length === 1 && MEMBER_RE.test(parts[0]!)) {
+      return { kind: "joinNamed", group, member: parts[0]! };
     }
     if (!GROUP_RE.test(group) || parts.length !== 3) {
       return { kind: "broken", message: "This join link is not complete. Ask for the link again and open all of it." };
@@ -120,9 +121,10 @@ export function joinUrl(origin: string, group: string, viewKey: string, member: 
   return `${origin}/join/${group}#${viewKey}.${member}.${inviteSeed}`;
 }
 
-/** The join for someone added by their passkey (no seed: only that passkey can sign it), from their start page. */
-export function namedJoinUrl(origin: string, group: string, viewKey: string, member: string): string {
-  return `${origin}/join/${group}#${viewKey}.${member}&added`;
+/** The join for someone added by their passkey, from their start page: no view key (it comes with the join) and no
+ * seed (only that passkey can sign it). */
+export function namedJoinUrl(origin: string, group: string, member: string): string {
+  return `${origin}/join/${group}#${member}&added`;
 }
 
 export function connectorUrl(origin: string, seed: string): string {

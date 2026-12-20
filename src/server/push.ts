@@ -709,8 +709,11 @@ export class Pusher {
       const open = st?.invites.find((i) => i.member === member && i.used_seq === null && i.pkh !== undefined && i.pkh === me?.pkh);
       // declined meanwhile, or already in that group as someone else: nothing to say
       const moot = !open || !me?.pkh || this.store.declined(me.pkh, row.group_id) || !!st?.members.some((m) => m.pkh === me.pkh && m.joined_seq !== null && m.removed_seq === null);
-      const by = st?.members.find((m) => m.id === "m1")?.name ?? "Someone";
-      msg = st && open && !moot ? { title: `${by} added you to ${st.name}`, body: "Open Chit to join or decline. Until you join, you're invited, not in.", open: null, n: 1 } : null;
+      // the starter as this person knows them, from a group they still share (none: no message)
+      const starter = st?.members.find((m) => m.id === "m1")?.pkh ?? null;
+      const known = st && open && !moot && me?.pkh && starter ? await this.store.knownAs(me.pkh, starter) : null;
+      if (this.closed) return;
+      msg = st && open && !moot && known ? { title: `${known.name} (${known.group}) added you to ${st.name}`, body: "Open Chit to join or decline. Until you join, you're invited, not in.", open: null, n: 1 } : null;
       // opens the start page, where the invite waits; never the new group's own address (no view key in a message)
       // tagged by the new group (the service worker takes chit-<group id> only), so a second one replaces it
       if (msg && st) added = { tag: `chit-${row.group_id}`, url: "/", gname: st.name.slice(0, 80) };

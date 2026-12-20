@@ -7,6 +7,7 @@ import { loadGroup } from "./store.ts";
 import { messageView, pasteLinkView, renderHome } from "./home.ts";
 import { renderCreate } from "./create.ts";
 import { renderJoin } from "./join.ts";
+import { renderNamedJoin } from "./join-named.ts";
 import { mountDashboard } from "./dashboard.ts";
 import { renderStartTab } from "./tab.ts";
 import { renderStartGroup } from "./group-start.ts";
@@ -24,7 +25,7 @@ async function boot(root: HTMLElement): Promise<void> {
       await renderJoin(root, r);
       return;
     case "joinNamed":
-      await renderJoin(root, r);
+      await renderNamedJoin(root, r);
       return;
     case "tab":
       await renderStartTab(root, r);

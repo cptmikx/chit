@@ -119,19 +119,17 @@ export function registerStartGroup(server: McpServer, link: LinkContext): void {
       // exactly this one into the group, with the same passkey check, and only if it is that person's own
       const url = startGroupUrl(link.publicOrigin, name, names, link.sessionKey);
       const who = andList(names);
-      // people the person shares a group with (one passkey by that name in their groups here) are added by it: no link
-      const added = link.addByPasskey ? await sharedPeople(link, names) : [];
-      const linked = names.filter((n) => !added.includes(n));
-      // said only when someone is added that way: else everyone gets a link, as the page always said
-      const how = !added.length
+      // people the person shares a group with (one passkey by that name in their groups here) may be added by it, with
+      // no link: only if the person says so on the page, person by person (off until they tap)
+      const shared = link.addByPasskey ? await sharedPeople(link, names) : [];
+      const how = !shared.length
         ? ""
-        : `${andList(added)} ${added.length > 1 ? "share" : "shares"} a group with the person already: added in Chit, no link needed (${added.length > 1 ? "they join" : "joins"} from the Chit start page; the page says who still needs a link). ` +
-          (linked.length ? `${andList(linked)} ${linked.length > 1 ? "get" : "gets"} a join link the page shows, to send. ` : "");
+        : `${andList(shared)} ${shared.length > 1 ? "share" : "shares"} a group with the person already: the page asks, for each, whether to add them without a link (they would join from their Chit start page); left as it is, everyone gets a join link. `;
       return answer(
         `New group ${name} with ${who}. Nothing is made until the person opens this link. One Face ID: ${url}\n` +
           how +
           `Ask them to open it and say done; then log with group "${name}" (nothing to reconnect). Once it is made, ${who} ${names.length > 1 ? "are" : "is"} invited, not joined yet: entries can name them before they join. If "${name}" is not found then, call chit_group: they may have renamed it on the page, or left Claude out.`,
-        { status: "link", url, name, with: names, added, links: linked },
+        { status: "link", url, name, with: names, shared },
       );
     },
   );

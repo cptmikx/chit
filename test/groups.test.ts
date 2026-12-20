@@ -136,7 +136,7 @@ test("a genesis invite may name the passkey of someone the creator shares a grou
   // nobody is in by the genesis: Ben is invited, not joined, until his own passkey signs
   assert.equal(g.state.members.find((m) => m.id === "m2")!.joined_seq, null);
   // another passkey without the link's proof: refused; Eli (no named passkey) without it: refused
-  await rejects(g.join("m2", null), "not_authorised", /unless the invite names this passkey/);
+  await rejects(g.join("m2", null), "not_authorised", /names another passkey/);
   await rejects(g.join("m3", null), "not_authorised");
   const joined = await g.join("m2", null, { passkey: ben });
   assert.equal(joined.name, "Ben");
@@ -145,15 +145,60 @@ test("a genesis invite may name the passkey of someone the creator shares a grou
   await g.join("m3", g.genesisInvites![1]!);
 });
 
-test("a named passkey's invite: the link's proof still works for it (a lost passkey), a wrong proof never; never the admin, never twice", async () => {
+test("a named invite takes its passkey only: a link with any other passkey is refused, a wrong proof never; never the admin, never twice", async () => {
   const ben = await makePasskey();
   const benPkh = await pkhOf(ben.spki);
   const g = await makeGroup({ name: "Ski week", invites: ["Ben"], invitePkhs: [benPkh] });
-  await rejects(g.join("m2", randomSeed()), "bad_sig");
-  await g.join("m2", g.genesisInvites![0]!); // a new passkey with Ben's join link, as before
+  // the join link's seed with someone else's passkey (a "Send a link" forwarded, a stolen one): refused
+  await rejects(g.join("m2", g.genesisInvites![0]!), "not_authorised", /names another passkey/);
+  await rejects(g.join("m2", randomSeed(), { passkey: ben }), "bad_sig");
+  await g.join("m2", g.genesisInvites![0]!, { passkey: ben }); // his own passkey with the link: fine
   const admin = await makePasskey();
   const adminPkh = await pkhOf(admin.spki);
   await assert.rejects(makeGroup({ name: "Odd", passkey: admin, invites: ["Ben"], invitePkhs: [adminPkh] }), /the admin's own passkey/);
   await assert.rejects(makeGroup({ name: "Odd", invites: ["Ben", "Cy"], invitePkhs: [benPkh, benPkh] }), /invited twice/);
   await assert.rejects(makeGroup({ name: "Odd", invites: ["Ben"], invitePkhs: ["short"] }), /pkh/);
+});
+
+test("a named invite re-issued names nobody (its link works for any passkey); cancelled, nobody joins; a named passkey can't take another member's invite", async () => {
+  const ben = await makePasskey();
+  const cy = await makePasskey();
+  const g = await makeGroup({ name: "Ski week", invites: ["Ben", "Eli", "Cy"], invitePkhs: [await pkhOf(ben.spki), undefined, await pkhOf(cy.spki)] });
+  // Ben's passkey on Eli's invite (names nobody) with no proof, and on Cy's (names Cy): refused
+  await rejects(g.join("m3", null, { passkey: ben }), "not_authorised", /unless the invite names this passkey/);
+  await rejects(g.join("m4", null, { passkey: ben }), "not_authorised", /names another passkey/);
+  // "Send a link instead": a new invite for Ben's seat, naming no passkey
+  const seed = await g.reinvite("m2");
+  assert.equal(g.state.invites.find((i) => i.member === "m2" && i.used_seq === null)!.pkh, undefined);
+  await rejects(g.join("m2", null, { passkey: ben }), "not_authorised");
+  await g.join("m2", seed); // whoever has the new link (a new passkey here)
+  // Cy's invite cancelled: her passkey can't join any more
+  await g.removeMember("m4");
+  await rejects(g.join("m4", null, { passkey: cy }), "not_authorised", /removed/);
+});
+
+test("a build from before named invites refuses such a record at its first entry, loudly (the rollback floor)", async (t) => {
+  // the fold as it was before genesis invites (862d5e7), from git; skipped where that history isn't there
+  const { execFileSync } = await import("node:child_process");
+  const { mkdtempSync, mkdirSync, writeFileSync, rmSync } = await import("node:fs");
+  const { join } = await import("node:path");
+  const { tmpdir } = await import("node:os");
+  let files: string[];
+  try {
+    files = execFileSync("git", ["ls-tree", "--name-only", "862d5e7", "src/core/"], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).split("\n").filter(Boolean);
+  } catch {
+    t.skip("no git history here");
+    return;
+  }
+  const dir = mkdtempSync(join(tmpdir(), "chit-old-fold-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  mkdirSync(join(dir, "src", "core"), { recursive: true });
+  for (const f of files) writeFileSync(join(dir, f), execFileSync("git", ["show", `862d5e7:${f}`]));
+  const old = (await import(join(dir, "src", "core", "chain.ts"))) as typeof import("../src/core/chain.ts");
+  const ben = await makePasskey();
+  const g = await makeGroup({ name: "Ski week", invites: ["Ben"], invitePkhs: [await pkhOf(ben.spki)] });
+  await g.join("m2", null, { passkey: ben });
+  await assert.rejects(old.foldAll(g.events), (err: Error & { code?: string; seq?: number }) => /invites/.test(err.message));
+  // and the same record folds here
+  assert.equal((await foldAll(g.events)).members.find((m) => m.id === "m2")!.joined_seq, 2);
 });

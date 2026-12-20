@@ -5,10 +5,10 @@
 import type { B64, SignedEvent, State, UnsignedEvent } from "../src/core/types.ts";
 import { applyEvent } from "../src/core/chain.ts";
 import { b64, eventHash, nameKey, sha256, utf8 } from "../src/core/codec.ts";
-import { ApiError, createOwnGroup, getConfig, getEvents, maybeSaved, type LinkedDevice } from "./api.ts";
+import { ApiError, createOwnGroup, getConfig, getEvents, maybeSaved, postEvent, type LinkedDevice } from "./api.ts";
 import { brandBar, button, copyText, h, icon, nameText, replaceKids, runBusy, setLabel, statusLine } from "./dom.ts";
 import { GroupData, describeError } from "./groupdata.ts";
-import { dashboardUrl, joinUrl } from "./links.ts";
+import { dashboardUrl, joinUrl, laterIso } from "./links.ts";
 import { within } from "./localcopy.ts";
 import { ED25519_MISSING, ed25519Supported, newEd25519Key, passkeyErrorMessage, passkeyProblem, randomB64, rememberLink, signWithPasskey } from "./passkey.ts";
 import { forgetGroup, listAll, loadGroup, saveGroup } from "./store.ts";
@@ -214,6 +214,7 @@ export async function renderStartGroup(root: HTMLElement, r: { name: string; wit
       rows.splice(rows.indexOf(input), 1);
       li.remove();
       count();
+      showAdded();
       (rows[rows.length - 1] ?? addBtn).focus();
     });
     rows.push(input);
@@ -227,21 +228,39 @@ export async function renderStartGroup(root: HTMLElement, r: { name: string; wit
     countEl.textContent = n ? ` (${n})` : "";
   };
   list.addEventListener("input", count);
-  // who is added with no link (someone this person is in a group with here), said before the tap
-  const addedLine = h("p", { class: "muted small gs-added", attrs: { "aria-live": "polite" } });
+  // someone this person is in a group with here may be added with no link: only if they say so, person by person (off
+  // until tapped), with the group they share beside the name, so a new friend who shares an old one's name gets a link
+  const chosen = new Set<string>();
+  const addedBox = h("div", { class: "gs-added", attrs: { "aria-live": "polite" } });
+  const choiceKey = (n: string, pkh: string) => `${nameKey(n)}|${pkh}`;
   const showAdded = () => {
     const mine = shared.get(pick().passkey.cred) ?? NONE;
-    // with a group they share, so "Ben" meant as a new friend is seen before the tap; renamed, they get a link
-    const names = rows
-      .map((x) => x.value.trim())
-      .flatMap((n) => {
-        const pkh = n ? sharedPkh(mine.names, n) : null;
-        return pkh ? [`${n} (${mine.where.get(pkh) ?? "a group of yours"})`] : [];
-      });
-    addedLine.hidden = !names.length;
-    addedLine.textContent = names.length
-      ? `${andText(names)} ${names.length > 1 ? "are" : "is"} in a group with you here: added in Chit, no link needed. They join from their Chit start page. Someone else of that name? Change the name a little and they get a link.`
-      : "";
+    const offers: HTMLElement[] = [];
+    for (const n of rows.map((x) => x.value.trim())) {
+      const pkh = n ? sharedPkh(mine.names, n) : null;
+      if (!pkh) continue;
+      const key = choiceKey(n, pkh);
+      const id = `gs-nolink-${offers.length}`;
+      const tick = h("input", { attrs: { type: "checkbox", id } });
+      tick.checked = chosen.has(key);
+      tick.addEventListener("change", () => (tick.checked ? chosen.add(key) : chosen.delete(key)));
+      offers.push(
+        h(
+          "label",
+          { class: "check gs-nolink", attrs: { for: id } },
+          tick,
+          h("span", null, h("b", null, `${n} (${mine.where.get(pkh) ?? "a group of yours"}): add without a link?`), h("small", null, `Only if this is that ${n}: they join from their Chit start page. Left off, you send ${n} a link like everyone else.`)),
+        ),
+      );
+    }
+    // a choice goes with its row: a person taken out, or renamed, takes theirs along
+    const now = new Set(rows.map((x) => x.value.trim()).flatMap((n) => {
+      const pkh = n ? sharedPkh(mine.names, n) : null;
+      return pkh ? [choiceKey(n, pkh)] : [];
+    }));
+    for (const k of [...chosen]) if (!now.has(k)) chosen.delete(k);
+    replaceKids(addedBox, ...offers);
+    addedBox.hidden = !offers.length;
   };
   list.addEventListener("input", showAdded);
   const addBtn = h("button", { class: "linkish gs-add", attrs: { type: "button" } }, icon("plus", "icon sm"), h("span", null, "Add someone"));
@@ -283,7 +302,7 @@ export async function renderStartGroup(root: HTMLElement, r: { name: string; wit
   let maybe = false;
 
   const lock = (on: boolean) => {
-    for (const el of [nameIn, ...rows, box, addBtn, ...list.querySelectorAll("button")]) (el as HTMLInputElement).disabled = on;
+    for (const el of [nameIn, ...rows, box, addBtn, ...list.querySelectorAll("button"), ...addedBox.querySelectorAll("input")]) (el as HTMLInputElement).disabled = on;
     if (who) who.disabled = on;
   };
 
@@ -316,8 +335,10 @@ export async function renderStartGroup(root: HTMLElement, r: { name: string; wit
           for (const n of people) {
             const k = seeds.get(nameKey(n)) ?? (await newEd25519Key());
             seeds.set(nameKey(n), k);
-            // someone this person is in a group with: their passkey is named, so they join from their start page
-            const pkh = sharedPkh(mine, n);
+            // someone this person is in a group with, and they said so for this person: their passkey is named, so they
+            // join from their start page
+            const found = sharedPkh(mine, n);
+            const pkh = found && chosen.has(choiceKey(n, found)) ? found : null;
             invites.push({ name: n, invite_key: k.pub, ...(pkh ? { pkh } : {}) });
           }
           const ev = {
@@ -395,6 +416,7 @@ export async function renderStartGroup(root: HTMLElement, r: { name: string; wit
             // first, so it is never taken for a dead Claude link
             if (err instanceof ApiError && err.code === "not_authorised" && /without a link/.test(err.message)) {
               shared.set(p.passkey.cred, NONE);
+              chosen.clear();
               showAdded();
               throw new Error(`${err.message.replace(/ Send them a join link instead\.$/, "")} Nothing was made. Tap again: everyone gets a join link.`);
             }
@@ -420,7 +442,29 @@ export async function renderStartGroup(root: HTMLElement, r: { name: string; wit
         const url = dashboardUrl(location.origin, ids.group, ids.viewKey);
         history.replaceState(null, "", url.slice(location.origin.length));
         const people = signed.people.map((n, i) => ({ name: n, member: `m${i + 2}`, seed: seeds.get(nameKey(n))!.seed, added: signed!.state.invites[i]?.pkh !== undefined }));
-        const panel = joinLinks({ state: signed.state, group: ids.group, viewKey: ids.viewKey, people, claude: signed.link ? (signed.link.key === r.link ? "asked" : "in") : null });
+        // "Send a link instead" for someone added by passkey: a new invite for their seat (it names no passkey), one Face ID
+        const cred = p.passkey.cred;
+        const reissue = async (member: string, name: string, step: (t: string) => void): Promise<Uint8Array> => {
+          step("Getting the latest…");
+          await data.pull();
+          if (data.pullError) throw new Error(data.pullError);
+          const st = data.state;
+          if (!data.ok || !st) throw new Error(data.failure ?? "The group's record doesn't check out.");
+          const k = await newEd25519Key();
+          const ev = { v: 1, group: ids.group, seq: st.head.seq + 1, prev: st.head.hash, ts: laterIso(new Date().toISOString(), st.head.ts), actor: "m1", type: "invite", body: { member, name, invite_key: k.pub } } as UnsignedEvent;
+          step("Confirm with your passkey…");
+          let ev2: SignedEvent;
+          try {
+            ev2 = await signWithPasskey(ev, cred);
+          } catch (err) {
+            throw new Error(passkeyErrorMessage(err, "making the link"));
+          }
+          const next = await applyEvent(st, ev2);
+          step("Making the link…");
+          await data.send(ev2, st, next, () => postEvent(ids.group, ids.viewKey, ev2));
+          return k.seed;
+        };
+        const panel = joinLinks({ state: signed.state, group: ids.group, viewKey: ids.viewKey, people, claude: signed.link ? (signed.link.key === r.link ? "asked" : "in") : null, reissue });
         await mountDashboard(root, { data, welcome: panel, preloaded: true });
         window.scrollTo(0, 0);
       },
@@ -443,7 +487,7 @@ export async function renderStartGroup(root: HTMLElement, r: { name: string; wit
         problem ? h("div", "banner bad", icon("warn"), h("p", null, problem)) : null,
         h("label", { class: "field", attrs: { for: "gs-name" } }, h("span", null, "Group name"), nameIn),
         who ? h("label", { class: "field", attrs: { for: "gs-me" } }, h("span", null, "You are"), h("span", "sel", who)) : meLine,
-        h("fieldset", "fs gs-who", h("legend", null, "People", countEl), list, addBtn, addedLine),
+        h("fieldset", "fs gs-who", h("legend", null, "People", countEl), list, addBtn, addedBox),
         claudeRow,
         noClaude,
         btn,
@@ -478,13 +522,48 @@ async function send(title: string, text: string, sheet: boolean): Promise<"share
  * message with every name and link) when the phone can share; Copy all otherwise. The seeds are never stored: gone
  * on reload, when Members gives a new link (one Face ID) instead.
  */
-export function joinLinks(o: { state: State; group: string; viewKey: string; people: Array<{ name: string; member: string; seed: Uint8Array; added?: boolean }>; claude: "asked" | "in" | null }): HTMLElement {
+export function joinLinks(o: {
+  state: State;
+  group: string;
+  viewKey: string;
+  people: Array<{ name: string; member: string; seed: Uint8Array; added?: boolean }>;
+  claude: "asked" | "in" | null;
+  /** a new invite for an added person's seat (naming no passkey): its seed */
+  reissue?: (member: string, name: string, step: (t: string) => void) => Promise<Uint8Array>;
+}): HTMLElement {
   const wrap = h("section", { class: "welcome gs-links", attrs: { "aria-labelledby": "gs-links-title" } });
   // added by their passkey: nothing to send (their start page has it); the link is still there, under Members
   const added = o.people.filter((p) => p.added).map((p) => ({ ...p, url: joinUrl(location.origin, o.group, o.viewKey, p.member, b64(p.seed)) }));
   const people = o.people.filter((p) => !p.added).map((p) => ({ ...p, url: joinUrl(location.origin, o.group, o.viewKey, p.member, b64(p.seed)) }));
   const groupName = o.state.name;
   let sentAny = false;
+  // who still needs no link, and everyone with one (Send all), as they change ("Send a link instead")
+  const stillAdded = added.map((p) => p.name);
+  const withLinks: Array<{ name: string; url: string }> = people.map((p) => ({ name: p.name, url: p.url }));
+  const addedText = () => `${andText(stillAdded)} ${stillAdded.length > 1 ? "are" : "is"} in a group with you already: no link needed. Until they join, they are invited, not in.`;
+  const addedLede = h("p", "lede");
+  /** Share and Copy for one person's link: the row is marked only once it was shared or copied (a closed share sheet
+   * or a failed copy leaves it as it was) */
+  const linkActs = (p: { name: string; url: string }, state: HTMLElement, li: HTMLElement): HTMLElement => {
+    const share = button("Share", "btn small", "share");
+    share.setAttribute("aria-label", `Share ${p.name}'s link`);
+    const copy = button("Copy", "btn small", "copy");
+    copy.setAttribute("aria-label", `Copy ${p.name}'s link`);
+    const mark = (how: "shared" | "copied" | null, b: HTMLButtonElement, label: string) => {
+      if (!how) {
+        setLabel(b, label === "Copy" ? "Copy failed" : label);
+        return;
+      }
+      sentAny = true;
+      state.textContent = how === "shared" ? "Shared" : "Link copied";
+      li.classList.add("sent");
+      if (how === "copied") setLabel(b, "Copied");
+      window.setTimeout(() => setLabel(b, label), 2500);
+    };
+    share.addEventListener("click", async () => mark(await send("Chit", `${oneText(groupName, p.name)}: ${p.url}`, true), share, "Share"));
+    copy.addEventListener("click", async () => mark(await send("Chit", p.url, false), copy, "Copy"));
+    return h("div", "gs-acts", share, copy);
+  };
   wrap.append(h("h2", { class: "welcome-title", attrs: { id: "gs-links-title" } }, `${groupName} is ready`));
   if (o.claude) {
     wrap.append(h("p", "tab-claude-in", icon("check", "icon sm"), h("span", null, o.claude === "asked" ? "Claude can log here now. Go back to it and say “done”." : "Claude can log here now.")));
@@ -495,17 +574,35 @@ export function joinLinks(o: { state: State; group: string; viewKey: string; peo
       const av = avatar(o.state, p.member);
       av.classList.add("invited");
       const state = h("p", "gs-state", "Added: joins from their Chit start page");
-      // their start page shows it only on a phone that proved their passkey: a link still works for them, any phone
-      const anyway = h("button", { class: "linkish small gs-anyway", attrs: { type: "button", "aria-label": `Send ${p.name} a link instead` } }, "Send a link instead");
-      anyway.addEventListener("click", async () => {
-        const how = await send("Chit", `${oneText(groupName, p.name)}: ${p.url}`, true);
-        if (!how) return;
-        sentAny = true;
-        state.textContent = how === "shared" ? "Added, and a link shared" : "Added, and a link copied";
+      const li = h("li", "card gs-person", av);
+      // their start page shows it only on a phone that proved their passkey. A link instead is a new invite for their
+      // seat that names no passkey (the one named takes no link but from that passkey): one Face ID, then Share/Copy
+      const anyway = o.reissue ? h("button", { class: "linkish small gs-anyway", attrs: { type: "button", "aria-label": `Send ${p.name} a link instead` } }, "Send a link instead") : null;
+      const said = statusLine();
+      anyway?.addEventListener("click", () => {
+        void runBusy(
+          anyway as unknown as HTMLButtonElement,
+          said,
+          async (step) => {
+            const seed = await o.reissue!(p.member, p.name, step);
+            const url = joinUrl(location.origin, o.group, o.viewKey, p.member, b64(seed));
+            state.textContent = "New link: not joined yet";
+            // a person with a link now: in Send all, and no longer under "no link needed"
+            stillAdded.splice(stillAdded.indexOf(p.name), 1);
+            addedLede.textContent = addedText();
+            addedLede.hidden = !stillAdded.length;
+            withLinks.push({ name: p.name, url });
+            anyway.remove();
+            li.append(linkActs({ name: p.name, url }, state, li));
+          },
+          (err) => describeError(err),
+        );
       });
-      list.append(h("li", "card gs-person", av, h("div", "gs-main", h("p", "gs-name", p.name), state, anyway)));
+      li.append(h("div", "gs-main", h("p", "gs-name", p.name), state, anyway, said));
+      list.append(li);
     }
-    wrap.append(h("p", "lede", `${andText(added.map((p) => p.name))} ${added.length > 1 ? "are" : "is"} in a group with you already: no link needed. Until they join, they are invited, not in.`), list);
+    addedLede.textContent = addedText();
+    wrap.append(addedLede, list);
   }
   if (!people.length) {
     if (!added.length) wrap.append(h("p", "lede", "Invite people under Group › Members. Only your passkey can invite."));
@@ -515,11 +612,11 @@ export function joinLinks(o: { state: State; group: string; viewKey: string; peo
 
   // everyone at once: the share sheet when the phone has one, else the clipboard
   const canShare = typeof navigator.share === "function";
-  const all = allText(groupName, people);
+  // Send all: everyone with a link, as of the tap (someone added may have been given one since)
   const allDone = h("p", { class: "gs-all-done", attrs: { role: "status" } });
   const allBtn = button(canShare ? "Send all" : "Copy all", "btn primary big gs-all", canShare ? "share" : "copy");
   allBtn.addEventListener("click", async () => {
-    const how = await send(groupName, all, canShare);
+    const how = await send(groupName, allText(groupName, withLinks), canShare);
     if (!how) return;
     sentAny = true;
     allDone.textContent = how === "shared" ? "Shared. Each joins with their own link." : "Copied: paste it into your chat.";
@@ -537,27 +634,10 @@ export function joinLinks(o: { state: State; group: string; viewKey: string; peo
   const list = h("ul", { class: "gs-links-list", attrs: { "aria-label": "Join links" } });
   for (const p of people) {
     const state = h("p", "gs-state", "Not joined yet");
-    const share = button("Share", "btn small", "share");
-    share.setAttribute("aria-label", `Share ${p.name}'s link`);
-    const copy = button("Copy", "btn small", "copy");
-    copy.setAttribute("aria-label", `Copy ${p.name}'s link`);
-    // marked only once it was shared or copied: a closed share sheet or a failed copy leaves the row as it was
-    const mark = (how: "shared" | "copied" | null, b: HTMLButtonElement, label: string) => {
-      if (!how) {
-        setLabel(b, label === "Copy" ? "Copy failed" : label);
-        return;
-      }
-      sentAny = true;
-      state.textContent = how === "shared" ? "Shared" : "Link copied";
-      li.classList.add("sent");
-      if (how === "copied") setLabel(b, "Copied");
-      window.setTimeout(() => setLabel(b, label), 2500);
-    };
-    share.addEventListener("click", async () => mark(await send("Chit", `${oneText(groupName, p.name)}: ${p.url}`, true), share, "Share"));
-    copy.addEventListener("click", async () => mark(await send("Chit", p.url, false), copy, "Copy"));
     const av = avatar(o.state, p.member);
     av.classList.add("invited");
-    const li = h("li", "card gs-person", av, h("div", "gs-main", h("p", "gs-name", p.name), state), h("div", "gs-acts", share, copy));
+    const li = h("li", "card gs-person", av, h("div", "gs-main", h("p", "gs-name", p.name), state));
+    li.append(linkActs(p, state, li));
     list.append(li);
   }
   wrap.append(list);
