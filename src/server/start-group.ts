@@ -4,7 +4,9 @@
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import { z } from "zod";
-import { nameKey } from "../core/codec.ts";
+import { createHash, timingSafeEqual } from "node:crypto";
+import { b64, nameKey, unb64 } from "../core/codec.ts";
+import { ed25519PublicKey } from "../core/crypto.ts";
 import { cleanText } from "./build.ts";
 import type { LinkContext } from "./mcp.ts";
 
@@ -14,6 +16,10 @@ export const START_GROUP_MAX = 20;
 /** The instructions' bullet for starting a group (MEMBER_GROUPS on). */
 export const START_GROUP_BULLET =
   '\n- To start a new group with people, only when the person asks ("make a group for the ski trip with Ben and Cy"): call chit_start_group with its name and with = the other people, the ones they name or the chat makes plain (never the person themselves). If it is not clear who is in, ask once, offering the likeliest names as choices. It gives a link for the person to open. Say, in one line: "New group Rio Carnival with Ben, Cy, Dana and Eli. One Face ID: <link>. Say done and I\'ll log the flights." (their group, their people, their thing; with nothing to log, end at the link). When they say done, log what they asked with group set to the new name: people invited can be named in entries before they join. If that name is not found, call chit_group: they may have renamed it on the page, or left Claude out. Never start a group on your own.';
+
+/** The instructions' bullet for joining a friend's group through Claude (MEMBER_GROUPS on). */
+export const JOIN_BULLET =
+  '\n- When the person pastes a Chit join link a friend sent them and asks to join ("join me to this"): call chit_join with it. It gives a link for the person to open. Say, in one line: "Join Rio Carnival as Cy. One Face ID: <link>. Say done when you\'re in." When they say done, that group is one of this link\'s (nothing to reconnect). Never call it with a link the person did not give you in this chat.';
 
 /** "Ben", "Ben and Cy", "Ben, Cy and Dana" */
 function andList(xs: string[]): string {
@@ -97,6 +103,96 @@ export function registerStartGroup(server: McpServer, link: LinkContext): void {
         `New group ${name} with ${who}. Nothing is made until the person opens this link. One Face ID: ${url}\n` +
           `Ask them to open it and say done; then log with group "${name}" (nothing to reconnect). Once it is made, ${who} ${names.length > 1 ? "are" : "is"} invited, not joined yet: entries can name them before they join. If "${name}" is not found then, call chit_group: they may have renamed it on the page, or left Claude out.`,
         { status: "link", url, name, with: names },
+      );
+    },
+  );
+}
+
+const B64URL = /^[A-Za-z0-9_-]+$/;
+const GROUP = /^[A-Za-z0-9_-]{16,32}$/;
+
+/** A join link as the join page reads it: /join/<group>#<view key>.<member>.<invite seed>, on this server. */
+export function parseJoinLink(text: string, origin: string): { group: string; viewKey: string; member: string; seed: string } | null {
+  let u: URL;
+  try {
+    u = new URL(text.trim());
+  } catch {
+    return null;
+  }
+  if (u.origin !== new URL(origin).origin) return null;
+  const m = /^\/join\/([^/]+)$/.exec(u.pathname);
+  const parts = u.hash.slice(1).split("&")[0]!.split(".");
+  if (!m || !GROUP.test(m[1]!) || parts.length !== 3) return null;
+  const [viewKey, member, seed] = parts as [string, string, string];
+  if (!B64URL.test(viewKey) || !/^m[1-9][0-9]*$/.test(member) || !/^[A-Za-z0-9_-]{43}$/.test(seed)) return null;
+  try {
+    if (unb64(seed).length !== 32) return null;
+  } catch {
+    return null; // 43 characters that are no key
+  }
+  return { group: m[1]!, viewKey, member, seed };
+}
+
+/** The join page with this connector link named in it (its public key, not a secret): the page brings exactly this
+ * one into the group, in the join's own signature, and only if it is the person's own. */
+export function joinWithLinkUrl(origin: string, j: { group: string; viewKey: string; member: string; seed: string }, link: string): string {
+  return `${origin}/join/${j.group}#${j.viewKey}.${j.member}.${j.seed}&link=${link}`;
+}
+
+const digest = (s: string) => createHash("sha256").update(s).digest();
+
+/**
+ * chit_join (MEMBER_GROUPS): the person pastes a friend's join link; the answer is that link with this connector link
+ * named in it. Writes nothing. Checked first against the record (the view key, the invite still open and this seed's),
+ * so a used or replaced link is said at once. Never logs the link or any part of it.
+ */
+export function registerJoin(server: McpServer, link: LinkContext): void {
+  server.registerTool(
+    "chit_join",
+    {
+      title: "Join a friend's group (writes nothing: gives a link)",
+      description:
+        "When the person pastes a Chit join link a friend sent them and asks to join. Writes nothing: returns a link for the person to open. There one Face ID, with the passkey they already use in Chit, joins them and puts this connector link in the group too, so nothing needs reconnecting. On a phone without their Chit passkey the page joins the usual way instead (a new passkey, and a new Claude link to paste). " +
+        'Then tell them in one line, e.g. "Join Rio Carnival as Cy. One Face ID: <link>. Say done when you\'re in."',
+      inputSchema: {
+        link: z.string().max(400).describe("The join link exactly as the person pasted it: https://…/join/…#…"),
+      },
+      annotations: { readOnlyHint: true, openWorldHint: false },
+    },
+    async (args: { link?: string }) => {
+      // never the link, the view key or the seed in a log line: only whether it went
+      const answer = (text: string, data: Record<string, unknown>, isError = false): CallToolResult => {
+        link.log({ tool: "chit_join", ok: !isError, ...(isError ? { error: String(data.error ?? data.status) } : {}) });
+        return { content: [{ type: "text", text }], structuredContent: data, ...(isError ? { isError: true } : {}) };
+      };
+      const refuse = (error: string, text: string) => answer(`Not joined: ${text}`, { status: "error", error }, true);
+      const j = parseJoinLink(typeof args.link === "string" ? args.link : "", link.publicOrigin);
+      if (!j) return refuse("link", `that is not a whole join link of this Chit (${link.publicOrigin}/join/…#…). Ask the person to paste all of it.`);
+      const stored = link.store.viewKeyOf(j.group);
+      if (stored === undefined || !timingSafeEqual(digest(stored), digest(j.viewKey))) {
+        return refuse("link", "that join link doesn't open a group here. Ask the friend for the link again.");
+      }
+      const mine = link.groups.find((g) => g.group === j.group);
+      if (mine) return answer(`This link is in ${mine.name} already: log there with group "${mine.name}". Nothing to join.`, { status: "already", group_id: j.group, name: mine.name });
+      let st;
+      try {
+        st = await link.store.rights(j.group);
+      } catch {
+        return refuse("record", "that group's record can't be read right now. Try again later.");
+      }
+      const who = st.members.find((m) => m.id === j.member);
+      const by = st.tab ? (st.members.find((m) => m.id === "m1")?.name ?? "the friend") : `the admin of ${st.name}`;
+      if (!who || who.removed_seq !== null) return refuse("cancelled", `that invite was cancelled. Ask ${by} for a new link.`);
+      if (st.tab) return refuse("tab", `that is a link to a tab (just two people). Ask the person to open it as it is; once in, Settings › "Let Claude log here too" brings this link in.`);
+      if (who.joined_seq !== null) return refuse("used", `${who.name} has already joined ${st.name}. If that wasn't the person, tell ${by}.`);
+      const pub = b64(await ed25519PublicKey(unb64(j.seed)));
+      const open = st.invites.find((i) => i.member === j.member && i.used_seq === null);
+      if (!open || open.invite_key !== pub) return refuse("replaced", `that join link doesn't match the current invite for ${who.name}. Ask ${by} for the latest link.`);
+      const url = joinWithLinkUrl(link.publicOrigin, j, link.sessionKey);
+      return answer(
+        `Join ${st.name} as ${who.name}. Nothing happens until the person opens this link. One Face ID: ${url}\n` +
+          `Ask them to open it and say done. Then call chit_group: ${st.name} should be there, nothing to reconnect. If it is not, the page joined the usual way (another phone, or Claude left unticked): the person pastes the new link it gave them.`,
+        { status: "link", url, group_id: j.group, name: st.name, as: who.name },
       );
     },
   );

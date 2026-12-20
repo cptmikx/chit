@@ -734,7 +734,7 @@ export class Store {
   }
 
   /**
-   * A tab's delegate (or its genesis, with `session`) that carries a connector key another record already holds, with no
+   * A tab's delegate (or its genesis, with `session`; or a join, MEMBER_GROUPS) that carries a connector key another record already holds, with no
    * link proof: allowed only when the passkey that signs it is the one that granted that link (the same pkh as the key's
    * member) in a record where that member is joined, not removed, and the key is live (not revoked, not expired, not a
    * closed tab); and only up to the latest expiry it has there. So only the person whose passkey granted the link can bring it here, by a
@@ -743,14 +743,14 @@ export class Store {
    * transaction, so a revoke that lands meanwhile counts.
    */
   private async coveredByPasskey(group: string, event: SignedEvent, state: State): Promise<void> {
-    const { key } = (event.type === "genesis" ? event.body.session : event.body) as { key: B64 };
+    const { key } = (event.type === "genesis" || event.type === "join" ? event.body.session : event.body) as { key: B64 };
     for (const other of this.groupsOfSession(key)) await this.rights(other).catch(() => undefined);
     this.coverageNow(group, event, state);
   }
 
   /** coveredByPasskey's decision, from the states folded so far (every committed append leaves its own there). */
   private coverageNow(group: string, event: SignedEvent, state: State): void {
-    const body = (event.type === "genesis" ? event.body.session : event.body) as { key: B64; expires: IsoTime };
+    const body = (event.type === "genesis" || event.type === "join" ? event.body.session : event.body) as { key: B64; expires: IsoTime };
     const pkh = state.members.find((m) => m.id === event.actor)?.pkh ?? null;
     let until: IsoTime | null = null;
     for (const other of this.groupsOfSession(body.key)) {
@@ -1124,14 +1124,16 @@ export class Store {
   async append(
     group: string,
     build: (state: State) => Promise<SignedEvent>,
-    opts: { linkProof?: B64; tabCoverage?: boolean; admit?: () => void } = {},
+    opts: { linkProof?: B64; tabCoverage?: boolean; joinCoverage?: boolean; admit?: () => void } = {},
   ): Promise<{ event: SignedEvent; state: State; previous: State }> {
     return this.mutex.run(group, async () => {
       const previous = await this.state(group);
       const event = await build(previous);
       if (event.group !== group) throw new ChainError("bad_shape", "The event is for another group.");
       const state = await applyEvent(previous, event);
-      const coverage = opts.tabCoverage ? previous : undefined;
+      // a join that brings the person's own Claude link (MEMBER_GROUPS, "join through Claude"): decided on the state the
+      // join makes, where the joiner's passkey is theirs; any other event as before (a tab's delegate: the tab before it)
+      const coverage = event.type === "join" ? (opts.joinCoverage ? state : undefined) : opts.tabCoverage ? previous : undefined;
       const { proven } = await this.checkSessionKeys(group, event, opts.linkProof, coverage);
       const json = canonical(event);
       const bytes = Buffer.byteLength(json);
@@ -1277,10 +1279,11 @@ export class Store {
 /** The member of `st` with this pkh, when they joined and were not removed, and `st` is not a tab. A tab is never a
  * source for an ordinary start (a closed one is, named in the genesis: freshCheck). */
 /** A key an event brings that another record holds may come in by passkey alone (coverageNow): a delegate into a tab,
- * or a genesis the caller passed `coverage` for (a tab's, or a group a person starts themselves). */
+ * a genesis the caller passed `coverage` for (a tab's, or a group a person starts themselves), or a join the caller
+ * passed it for (MEMBER_GROUPS: a person joins with the passkey and the Claude link they already use). */
 function coverable(event: SignedEvent, coverage: State | undefined): boolean {
   if (!coverage) return false;
-  return event.type === "genesis" || (event.type === "delegate" && coverage.tab === true);
+  return event.type === "genesis" || event.type === "join" || (event.type === "delegate" && coverage.tab === true);
 }
 
 function eligible(st: State, pkh: B64): MemberId | null {

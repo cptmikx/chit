@@ -658,3 +658,143 @@ test("a link only in tabs is told plainly it can't start a group", async (t) => 
   assert.equal(no.isError, true);
   assert.match(no.text, /only be started this way by someone who is in a group here/);
 });
+
+// ---------------------------------------------------------------- join through Claude (chit_join, MEMBER_GROUPS)
+
+/** A join by `passkey` (one the person already uses) carrying `session`, as the page sends it; the answer, unchecked. */
+async function joinWith(env: Env, l: Ledger, member: string, inviteSeed: Uint8Array, passkey: SoftPasskey, session: { key: string; label: string; expires: string }) {
+  const event = await passkey.sign(
+    await next(env, l, member, {
+      type: "join",
+      body: { member, passkey: passkey.ref, invite_sig: b64(await ed25519Sign(inviteSeed, joinMessage(l.id, member, await pkhOf(passkey.spki)))), session },
+    }),
+  );
+  return api(env, `/api/g/${l.id}/events`, { method: "POST", headers: { "x-view-key": l.viewKey }, json: { event } });
+}
+
+/** Cy already uses Chit: her own group "Ski" (her passkey, her Claude link). Ana's "Rio Carnival" invites her. */
+async function cyAndRio(env: Env) {
+  const cy = await SoftPasskey.create();
+  const ski = await group(env, "Ski", "Cy", cy);
+  const rio = await group(env, "Rio Carnival", "Ana");
+  const seed = newSeed();
+  const member = `m${++rio.count}`;
+  assert.equal((await act(env, rio, "m1", { type: "invite", body: { member, name: "Cy", invite_key: await pub(seed) } })).status, 200);
+  const link = { key: await pub(ski.seeds.m1!), label: "Claude connector", expires: new Date(env.clock.t + 30 * DAY).toISOString() };
+  return { cy, ski, rio, seed, member, link };
+}
+
+test("join through Claude: one passkey signature joins with the passkey and brings the Claude link the person already uses", async (t) => {
+  const env = await boot({ memberGroups: true });
+  t.after(() => env.running.close());
+  const { cy, ski, rio, seed, member, link } = await cyAndRio(env);
+  const res = await joinWith(env, rio, member, seed, cy, link);
+  assert.equal(res.status, 200, JSON.stringify(res.body));
+  // the same link, nothing reconnected: Rio Carnival is one of its groups at the next call
+  const client = await connect(env, ski.seeds.m1!);
+  t.after(() => client.close());
+  const g = await call(client, "chit_group", { group: "Rio Carnival" });
+  assert.match(g.text, /Rio Carnival · you are Cy/);
+  // the same URL again: the invite is used
+  const again = await joinWith(env, rio, member, seed, cy, link);
+  assert.equal(again.body.code, "duplicate", JSON.stringify(again.body));
+});
+
+test("join through Claude: only the person's own live link, never longer; off by default as before", async (t) => {
+  // off: a key another record holds is refused in a join, exactly as before
+  const off = await boot();
+  t.after(() => off.running.close());
+  {
+    const { cy, rio, seed, member, link } = await cyAndRio(off);
+    const res = await joinWith(off, rio, member, seed, cy, link);
+    assert.equal(res.status, 400);
+    assert.equal(res.body.code, "duplicate");
+  }
+  const env = await boot({ memberGroups: true });
+  t.after(() => env.running.close());
+  // a stolen join link with someone else's Claude link: refused (the link isn't this passkey's)
+  {
+    const { trip } = await anaInAGroup(env);
+    const { cy, rio, seed, member } = await cyAndRio(env);
+    const bens = { key: await pub(trip.seeds.m2!), label: "Claude connector", expires: new Date(env.clock.t + 30 * DAY).toISOString() };
+    const res = await joinWith(env, rio, member, seed, cy, bens);
+    assert.equal(res.body.code, "not_authorised", JSON.stringify(res.body));
+    // and the thief's own passkey with Ben's link: the same
+    const thief = await SoftPasskey.create();
+    assert.equal((await joinWith(env, rio, member, seed, thief, bens)).body.code, "not_authorised");
+  }
+  // longer than it runs in Ski: refused
+  {
+    const { cy, rio, seed, member, link } = await cyAndRio(env);
+    const res = await joinWith(env, rio, member, seed, cy, { ...link, expires: new Date(env.clock.t + 60 * DAY).toISOString() });
+    assert.equal(res.body.code, "bad_time", JSON.stringify(res.body));
+  }
+  // revoked in Ski: refused
+  {
+    const { cy, ski, rio, seed, member, link } = await cyAndRio(env);
+    assert.equal((await act(env, ski, "m1", { type: "revoke", body: { key: link.key } })).status, 200);
+    assert.equal((await joinWith(env, rio, member, seed, cy, link)).body.code, "not_authorised");
+  }
+  // removed from the group the link is in: refused
+  {
+    const { trip } = await anaInAGroup(env);
+    const dana = await SoftPasskey.create();
+    const m = await invite(env, trip, "Dana", dana);
+    const danas = { key: await pub(trip.seeds[m]!), label: "Claude connector", expires: new Date(env.clock.t + 30 * DAY).toISOString() };
+    assert.equal((await act(env, trip, "m1", { type: "remove_member", body: { member: m } })).status, 200);
+    const rio = await group(env, "Rio Carnival", "Ana");
+    const seed = newSeed();
+    assert.equal((await act(env, rio, "m1", { type: "invite", body: { member: "m2", name: "Dana", invite_key: await pub(seed) } })).status, 200);
+    assert.equal((await joinWith(env, rio, "m2", seed, dana, danas)).body.code, "not_authorised");
+  }
+  // expired: refused (the fold takes no grant that ended before the join; with a later end, it isn't live in Ski)
+  {
+    const { cy, rio, seed, member, link } = await cyAndRio(env);
+    env.clock.t += 31 * DAY;
+    assert.equal((await joinWith(env, rio, member, seed, cy, link)).body.code, "bad_time");
+    const later = await joinWith(env, rio, member, seed, cy, { ...link, expires: new Date(env.clock.t + DAY).toISOString() });
+    assert.equal(later.body.code, "not_authorised", JSON.stringify(later.body));
+    const after = await events(env, rio);
+    assert.equal(after.some((e) => e.type === "join"), false, "nothing was written");
+  }
+});
+
+test("chit_join: the friend's join link with this link named in it; used, replaced, foreign or already-in links said plainly", async (t) => {
+  const env = await boot({ memberGroups: true });
+  t.after(() => env.running.close());
+  const { ski, rio, seed, member } = await cyAndRio(env);
+  const client = await connect(env, ski.seeds.m1!);
+  t.after(() => client.close());
+  assert.ok((await client.listTools()).tools.some((x) => x.name === "chit_join"));
+  assert.match(client.getInstructions() ?? "", /call chit_join with it/);
+  const joinLink = `${ORIGIN}/join/${rio.id}#${rio.viewKey}.${member}.${b64(seed)}`;
+  const key = await pub(ski.seeds.m1!);
+  const res = await call(client, "chit_join", { link: joinLink });
+  assert.equal(res.data.status, "link");
+  assert.equal(res.data.url, `${joinLink}&link=${key}`);
+  assert.match(res.text, /^Join Rio Carnival as Cy\. Nothing happens until the person opens this link\. One Face ID: /);
+  // the page reads back the invite and which link asked
+  assert.deepEqual(parseRoute(`/join/${rio.id}`, new URL(res.data.url).hash), { kind: "join", group: rio.id, viewKey: rio.viewKey, member, inviteSeed: b64(seed), link: key });
+  const no = async (link: string, re: RegExp) => {
+    const x = await raw(client, "chit_join", { link });
+    assert.equal(x.isError, true, link);
+    assert.match(x.text, re);
+  };
+  await no("not a link", /not a whole join link of this Chit/);
+  await no(joinLink.replace(ORIGIN, "https://other.example"), /not a whole join link/);
+  await no(joinLink.replace(rio.viewKey, "x".repeat(32)), /doesn't open a group here/);
+  await no(`${ORIGIN}/join/${rio.id}#${rio.viewKey}.${member}.${b64(newSeed())}`, /doesn't match the current invite for Cy/);
+  await no(`${ORIGIN}/join/${rio.id}#${rio.viewKey}.m9.${b64(seed)}`, /cancelled/);
+  // Ana's own link is in Rio Carnival already
+  const ana = await connect(env, rio.seeds.m1!);
+  t.after(() => ana.close());
+  const mine = await call(ana, "chit_join", { link: joinLink });
+  assert.equal(mine.data.status, "already");
+  // off: no such tool
+  const offEnv = await boot();
+  t.after(() => offEnv.running.close());
+  const g = await group(offEnv, "Flat", "Ana");
+  const offClient = await connect(offEnv, g.seeds.m1!);
+  t.after(() => offClient.close());
+  assert.equal((await offClient.listTools()).tools.some((x) => x.name === "chit_join"), false);
+});

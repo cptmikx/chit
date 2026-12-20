@@ -10,8 +10,10 @@
 //       reconnect
 //   g6  Ben opens his link: Ana invited him; he joins and sees what he owes
 //   g7  the same start link again: the group it made, never a second one
-//   g8  MEMBER_GROUPS off on the same database: Rio Carnival reads and takes entries; the tool and the page are gone
-// Screenshots (390 px): group-start.png and group-links.png in `screens` (docs/screens with --screens, else the temp
+//   g8  join through Claude: Cy, who uses Chit already, pastes her join link into Claude (chit_join); one Face ID with
+//       her passkey joins her and brings her Claude link in; on a phone without her passkey, the usual join and why
+//   g9  MEMBER_GROUPS off on the same database: Rio Carnival reads and takes entries; the tool and the page are gone
+// Screenshots (390 px): group-start.png, group-links.png and join-claude.png in `screens` (docs/screens with --screens, else the temp
 // folder); light and dark of both in $E2E_GROUP_SHOTS when set.
 import type { ChildProcess } from "node:child_process";
 import { mkdirSync } from "node:fs";
@@ -223,7 +225,47 @@ export async function groupsFlow(kit: TabKit, tmp: string, screens: string): Pro
     });
 
     // ------------------------------------------------------------ g8
-    await step("g8. MEMBER_GROUPS off on the same database: Rio Carnival reads and takes entries; no tool, and the page says it is off", async () => {
+    await step("g8. Join through Claude: Cy pastes her join link into Claude; one Face ID with her own passkey joins her and brings her Claude link in", async () => {
+      const cy = await kit.openPhone("Cy (groups)");
+      await cy.goto(`${origin}/new#${env.createKey}`);
+      await cy.waitFor("document.querySelector('#g-name')", "the create form");
+      await cy.type("#g-name", "Ski week");
+      await cy.type("#me-name", "Cy");
+      await cy.tap({ button: "Create group" });
+      const cyLink = await cy.waitFor<string>(kit.errorOr("#app", "document.querySelector('.welcome .linkbox')?.textContent.trim() || null"), "Cy's connector link", 30_000);
+      must(!cyLink.startsWith("ERROR"), "Cy uses Chit already: Ski week", cyLink);
+      const cyMcp = await kit.connect(cyLink);
+      check((await cyMcp.listTools()).tools.some((x) => x.name === "chit_join"), "chit_join is offered");
+      const r = await kit.ok(cyMcp, "chit_join", { link: links.Cy! });
+      check(r.text.startsWith("Join Rio Carnival as Cy."), "'Join Rio Carnival as Cy.'", r.text.slice(0, 24)); // never the link in a log
+      check(r.data.url.startsWith(`${links.Cy}&link=`), "her join link, with her Claude link named", r.data.url.length);
+      // a phone with no Chit passkey of hers: the usual join, and why
+      const other = await kit.openPhone("Cy's other phone (groups)");
+      await other.goto(r.data.url);
+      const why = await other.waitFor<string>("document.querySelector('.tab-claude-none')?.textContent || null", "the plain line on a phone without her passkey");
+      check(/no Chit passkey of yours on this phone, so you join the usual way/.test(why), "'no Chit passkey of yours on this phone…'", why);
+      check(await other.eval<boolean>(kit.hasButton("Join")), "the usual Join");
+      // her own phone: her passkey, her link, one Face ID
+      await cy.goto(r.data.url);
+      await cy.waitFor(kit.hasButton("Join with my passkey"), "Join with my passkey");
+      const form = await cy.eval<Json>("({ box: document.querySelector('#join-claude')?.checked, as: document.querySelector('.join-as')?.textContent, why: !!document.querySelector('.tab-claude-none') })");
+      check(form.box === true && form.as === "You join as Cy." && !form.why, "'You join as Cy.', Claude ticked", form);
+      await shot(cy, "join-claude", () => top(cy));
+      const before = await cy.passkeys();
+      await cy.tap({ button: "Join with my passkey" });
+      const done = await cy.waitFor<string>(kit.errorOr("#app", "document.querySelector('#joined-title')?.textContent || null"), "You're in", 30_000);
+      must(!done.startsWith("ERROR"), "Cy joined", done);
+      check(done === "You're in Rio Carnival", "'You're in Rio Carnival'", done);
+      const after = await cy.passkeys();
+      check(after.count === before.count && after.signCount === before.signCount + 1, "one signature, no new passkey", { before, after });
+      const g = await kit.ok(cyMcp, "chit_group", { group: "Rio Carnival" });
+      check(/Rio Carnival · you are Cy/.test(g.text), "her Claude sees Rio Carnival at once, nothing reconnected", g.text.split("\n").slice(0, 3));
+      const again = await kit.tool(cyMcp, "chit_join", { link: links.Cy! });
+      check(again.data?.status === "already", "the same join link again: already in", again.data?.status);
+    });
+
+    // ------------------------------------------------------------ g9
+    await step("g9. MEMBER_GROUPS off on the same database: Rio Carnival reads and takes entries; no tool, and the page says it is off", async () => {
       await kit.stopProcess(server);
       server = await kit.startServer(env);
       const cfg = await (await fetch(`${origin}/api/config`)).json();

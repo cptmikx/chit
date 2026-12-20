@@ -122,7 +122,7 @@ import {
   type WriteLimiter,
 } from "./limits.ts";
 import { dashboardLink, notifyLinkOf } from "./links.ts";
-import { START_GROUP_BULLET, registerStartGroup } from "./start-group.ts";
+import { JOIN_BULLET, START_GROUP_BULLET, registerJoin, registerStartGroup } from "./start-group.ts";
 import { FullError, StaleError, TooLargeError, type Store } from "./store.ts";
 import { DAYS_PER_CALL, WRITE_BUDGET_MS, type Market, type RateTable } from "./rates.ts";
 import { allConverted, entryIn, marketDays, notConverted, nothingConverts, shareIn, viewIn, viewRatesLine, type DayTables, type ViewRates } from "./convert.ts";
@@ -201,7 +201,7 @@ export function instructionsFor(o: { saidBy: boolean; multi: boolean; mainCurren
   // tabs (TAB_WRITES on, or the link reaches one): writes always name their ledger, and the tab bullets join it
   const multi = o.tabs ? MULTI_BULLET_STRICT + TAB_BULLET + (o.startTab ? START_TAB_BULLET : "") : MULTI_BULLET;
   // MEMBER_GROUPS: starting a group (its link lands this link in one more group, so the several-groups bullet is there)
-  const startGroup = o.startGroup ? START_GROUP_BULLET : "";
+  const startGroup = o.startGroup ? START_GROUP_BULLET + JOIN_BULLET : "";
   return INSTRUCTIONS_TEXT.replace("{{MULTI}}", (o.multi || o.tabs || o.startGroup ? multi : "") + startGroup)
     .replace("{{SHARED}}", o.saidBy ? SHARED_BULLET : "")
     .replace("{{MAIN}}", (o.mainCurrency ? MAIN_BULLET : "") + (o.archive ? ARCHIVE_BULLET : ""))
@@ -878,7 +878,10 @@ export function createMcpServer(link: LinkContext): McpServer {
     server.registerTool(name, { ...t.config, inputSchema: { ...t.config.inputSchema, group: groupField } }, handler);
   }
   if (startTab) registerStartTab(server, link);
-  if (startGroup) registerStartGroup(server, link);
+  if (startGroup) {
+    registerStartGroup(server, link);
+    registerJoin(server, link);
+  }
   return server;
 }
 

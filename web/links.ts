@@ -5,7 +5,8 @@ export type Route =
   | { kind: "home" }
   | { kind: "new"; createKey: string }
   | { kind: "group"; group: string; viewKey: string }
-  | { kind: "join"; group: string; viewKey: string; member: string; inviteSeed: string }
+  /** `link`: the connector link that asked (chit_join, MEMBER_GROUPS), by its public key */
+  | { kind: "join"; group: string; viewKey: string; member: string; inviteSeed: string; link?: string }
   /** /tab#with=Dana: start a tab (two people, no group) with one friend; `with` may be "". `link`: the connector link
    * that asked (chit_start_tab), by its public key */
   | { kind: "tab"; with: string; from?: string; link?: string }
@@ -57,7 +58,10 @@ export function parseRoute(pathname: string, hash: string): Route {
   m = /^\/join\/([^/]+)$/.exec(path);
   if (m) {
     const group = decode(m[1]!);
-    const parts = frag.split(".");
+    // "&link=<key>" after the invite (chit_join): which Claude link asked; anything else after it is left out
+    const [main, ...extra] = frag.split("&");
+    const asked = extra.map((x) => /^link=([A-Za-z0-9_-]{43})$/.exec(x)?.[1]).find((x) => x !== undefined);
+    const parts = main!.split(".");
     if (!GROUP_RE.test(group) || parts.length !== 3) {
       return { kind: "broken", message: "This join link is not complete. Ask for the link again and open all of it." };
     }
@@ -65,7 +69,7 @@ export function parseRoute(pathname: string, hash: string): Route {
     if (!viewKey || !MEMBER_RE.test(member) || !B64URL_RE.test(inviteSeed)) {
       return { kind: "broken", message: "This join link is damaged. Ask for the link again and open all of it." };
     }
-    return { kind: "join", group, viewKey, member, inviteSeed };
+    return { kind: "join", group, viewKey, member, inviteSeed, ...(asked ? { link: asked } : {}) };
   }
   return { kind: "notfound" };
 }

@@ -508,7 +508,7 @@ export function createApp(options: AppOptions): Handler {
               if (typeof event.seq === "number" && event.seq <= current.head.seq) throw new StaleError(current.head);
               return event as unknown as SignedEvent;
             },
-            { admit, ...(linkProof !== undefined ? { linkProof } : {}), ...(tabWrites ? { tabCoverage: true } : {}) },
+            { admit, ...(linkProof !== undefined ? { linkProof } : {}), ...(tabWrites ? { tabCoverage: true } : {}), ...(memberGroups ? { joinCoverage: true } : {}) },
           ),
       );
       // TICK_SYNC: the passkey that signed this new entry proves the device it came from, if that device asks

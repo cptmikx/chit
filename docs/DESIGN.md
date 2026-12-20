@@ -1136,6 +1136,21 @@ with "Open Rio Carnival" and "Start another one", never a second group by accide
 who can read both can tell it is the same person. Everyone invited sees the group's name and the other names once they
 open their link, as with any invite.
 
+**Join through Claude** (same switch). Someone who already uses Chit gets a join link from a friend and pastes it into
+Claude: "join me to this". `chit_join {link}` writes nothing; it checks the link against the record (this server, the
+view key compared as digests, the invite still open and this seed's; a tab's link is told to be opened as it is) and
+answers with the same link plus `&link=<this connector link's public key>`, and "Join Rio Carnival as Cy. One Face ID:
+<link>." It logs only whether it went, never the link. The join page then joins with the passkey the person already
+uses in Chit, and the join's `session` is that Claude link (its expiry as it is), one passkey signature, only when this
+phone holds that link as the person's own (the records on this device say which passkey made it). The server takes
+such a join (no link proof) by the rule above: the joining passkey's pkh is the link owner's pkh in a record where the
+key is live, and the expiry is no later; else `not_authorised` or `bad_time`, nothing written. A stolen join link with
+someone else's `link=`: the page finds no such link of theirs, and the server would refuse it. The same URL again: the
+invite is used. A revoked or expired link, or its owner removed there: refused. "You're in Rio Carnival. Claude can
+log here now." No passkey of theirs on the phone, or a link this phone can't confirm as theirs: the usual join (a new
+passkey, a new Claude link to paste), with one plain line saying why. With the switch off the page reads `link=` as a
+plain invite and the server refuses a join that carries a key held elsewhere, as before.
+
 ## The start page's numbers (`web/stats.ts`, `web/home-stats.ts`; added Dec 2026)
 
 Where a person stands across all their groups and tabs, at a glance. Two blocks around People and Groups, only where this device knows its person in some record:

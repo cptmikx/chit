@@ -485,6 +485,7 @@ member, "me".
 | `chit_note` | a signed note, the parties (`together`), and the main currency (`main_currency`) |
 | `chit_invite` | writes nothing: membership needs the admin's passkey, so it says how to invite on the dashboard |
 | `chit_start_group` | writes nothing: a link for the person to start a new group with the people they name, one Face ID (only with `MEMBER_GROUPS`) |
+| `chit_join` | writes nothing: the friend's join link the person pasted, made to bring this connector link in with the join, one Face ID with their own passkey (only with `MEMBER_GROUPS`) |
 | `chit_import` | up to 500 entries from another app, all or nothing; best from its export file (Splitwise: the group's settings › Export as spreadsheet) |
 | `chit_amend` | up to 100 corrections in one preview, written together |
 | `chit_start_tab` | a link to start a tab with one friend (only with `TAB_WRITES` and `MEMBER_TABS`) |
