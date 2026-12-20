@@ -1268,7 +1268,7 @@ details.m-more p { margin: 2px 0 0; }
 /* Seal with your passkey: folded away under My links, an optional extra */
 .seal-sum { display: inline-flex; align-items: center; gap: 8px; }
 .seal-sum .icon { color: var(--accent); }
-.seal-sum .opt, .talk-title .opt { padding: 2px 9px; border-radius: 999px; background: var(--surface-2); color: var(--ink-3); font-size: 12px; font-weight: 700; letter-spacing: 0.01em; }
+.seal-sum .opt { padding: 2px 9px; border-radius: 999px; background: var(--surface-2); color: var(--ink-3); font-size: 12px; font-weight: 700; letter-spacing: 0.01em; }
 .seal-why { margin: 0 0 6px; font-size: 15px; line-height: 1.4; color: var(--ink-2); }
 .seal-info p { margin: 0; }
 .seal-card .btn { margin-top: 12px; }
@@ -1610,7 +1610,7 @@ details.add-more[open] .more-sum { visibility: hidden; }
 .dash .fab:focus-visible { outline-offset: 3px; }
 .fab-away .fab { opacity: 0; transform: translateY(calc(100% + 28px)); pointer-events: none; transition: transform 0.22s ease-in, opacity 0.18s ease-in; }
 /* the inline "Add an expense" card is on screen: the + would only repeat it (and rest on the first screen's chips) */
-.adding .fab, .add-in-view .fab { opacity: 0; transform: scale(0.6); visibility: hidden; pointer-events: none; transition: transform 0.18s ease, opacity 0.18s ease, visibility 0s linear 0.18s; }
+.adding .fab, .add-in-view .fab, .welcome-in-view .fab { opacity: 0; transform: scale(0.6); visibility: hidden; pointer-events: none; transition: transform 0.18s ease, opacity 0.18s ease, visibility 0s linear 0.18s; }
 .fab[hidden], .dash:not([data-tab="history"]) .fab { display: none; }
 @media (max-width: 999px) {
   .wrap.dash:has(> .fab:not([hidden])) { padding-bottom: calc(108px + env(safe-area-inset-bottom)); }
@@ -1677,10 +1677,10 @@ body::before { content: ""; position: fixed; z-index: 6; top: 0; left: 0; right:
   .chev, details[open] > summary .chev { transition: none; }
   .btn:active { transform: none; }
   .add-card[open] > .add-body, details.add-more[open] > .more-body, .entry > details.opening[open] > .ent-body { animation: none; }
-  .plus-dot, .pchip, .pchip .av, .pchip-tick, .fab, .adding .fab, .add-in-view .fab, .fab-away .fab, .t-mark, .t-ask, .t-who { transition: none; }
+  .plus-dot, .pchip, .pchip .av, .pchip-tick, .fab, .adding .fab, .add-in-view .fab, .welcome-in-view .fab, .fab-away .fab, .t-mark, .t-ask, .t-who { transition: none; }
   .trow.settle > *, .trow.settle .ent-face *, .trow.settle path, .seen-line.draw *, .tick-toast.in { animation: none; }
   .tick-ring, .tick-ghost { transition: none; }
-  .fab-away .fab, .add-in-view .fab { transform: none; }
+  .fab-away .fab, .add-in-view .fab, .welcome-in-view .fab { transform: none; }
   .pchip:active, .fab:active { transform: none; }
 }
 
@@ -1715,23 +1715,42 @@ h1.invite-name { margin: 4px 0 0; color: #ffffff; font-size: clamp(34px, 10.5vw,
 .join-quiet { margin-top: 12px; }
 .badge.join-badge { margin-top: 22px; background: transparent; border-style: dashed; border-color: var(--rule-strong); }
 
-/* the welcome (top of the dashboard after joining or creating): one thing to do, the optional assistant, the tip */
+/* the welcome (top of the dashboard after joining or creating): the Claude link and its steps (the admin: Invite
+   first), adding by hand one quiet line, then the tip */
 .first-acts { display: grid; gap: 10px; margin-top: 14px; }
-.first-add .icon { stroke-width: 2.4; }
-.welcome .card.talk { margin-top: 16px; padding: 16px; }
-.welcome .talk-title { display: flex; align-items: center; gap: 8px; margin: 0 0 6px; font-size: 18px; }
-.welcome .talk-title .icon { color: var(--accent); }
-.talk-lede { margin: 0 0 14px; color: var(--ink-2); }
-.talk-lede b { color: var(--ink); }
-.talk-l { margin: 0 0 6px; font-size: 14px; font-weight: 600; color: var(--ink-2); }
-.talk .linkbox { margin-bottom: 10px; }
-.talk-actions .btn { flex: 1; }
-.talk-eg { margin: 16px 0 0; font-size: 14px; font-weight: 700; color: var(--ink-2); }
-.talk .steps { margin-top: 10px; margin-bottom: 4px; }
-.talk .steps .bubble { margin-top: 6px; font-size: 15px; }
-.talk .hint { margin-top: 2px; }
-.talk .warnbox { margin-bottom: 0; }
-.welcome .card.tip { margin-top: 12px; }
+.welcome .card.talk { margin-top: 14px; padding: 16px; }
+.welcome .talk-title { margin: 0 0 14px; font-size: 18px; }
+.talk-lede { margin: -6px 0 14px; color: var(--ink-2); }
+.w-steps { display: grid; gap: 18px; margin: 0; padding: 0; list-style: none; }
+.w-steps > li { display: grid; grid-template-columns: 26px minmax(0, 1fr); column-gap: 12px; align-items: start; }
+.w-steps .num { margin-top: -1px; }
+.w-steps .num.ok { background: var(--pos); }
+.w-steps .num .icon { width: 16px; height: 16px; stroke-width: 3; }
+.w-step { min-width: 0; }
+.w-step-t { margin: 1px 0 8px; font-size: 16px; font-weight: 800; line-height: 1.35; color: var(--ink); }
+.w-step .linkbox { margin: 0 0 10px; }
+.w-step .btn.big { width: 100%; }
+.w-key { margin: 10px 0 0; font-size: 15px; font-weight: 650; color: var(--ink); }
+.w-step .hint { margin-top: 4px; font-size: 14px; }
+.w-path { margin: 0; line-height: 1.5; color: var(--ink-2); }
+.w-path b { color: var(--ink); }
+.w-step .bubble { margin-top: 2px; }
+.w-reuse .reuse-form .btn { width: 100%; margin-top: 12px; }
+.w-reuse .status { margin-top: 8px; }
+.welcome .w-done { display: flex; flex-wrap: nowrap; align-items: center; gap: 8px; margin: 0 0 6px; }
+.w-done > span { min-width: 0; }
+.w-done .icon { flex: none; color: var(--pos); }
+.w-done:focus { outline: none; }
+.w-done:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.w-say { margin: 0; color: var(--ink-2); }
+.w-more { margin-top: 8px; }
+.w-more > summary { display: inline-flex; align-items: center; min-height: 44px; font-size: 15px; font-weight: 650; color: var(--ink-2); text-decoration: underline; text-underline-offset: 3px; cursor: pointer; list-style: none; }
+.w-more > summary::-webkit-details-marker { display: none; }
+.w-more > summary:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.welcome .w-more > .card.talk { margin-top: 4px; }
+.w-hand { margin: 6px 0 0; font-size: 15px; color: var(--ink-2); }
+.w-hand .linkish { display: inline-flex; align-items: center; min-height: 44px; font-weight: 650; }
+.welcome .card.tip { margin-top: 6px; }
 .tip-title { font-weight: 700; }
 
 /* bare /new: the code field */
@@ -1742,7 +1761,6 @@ h1.invite-name { margin: 4px 0 0; color: #ffffff; font-size: clamp(34px, 10.5vw,
 
 @media (min-width: 600px) {
   h1.invite-name { font-size: 48px; }
-  .first-acts { grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); }
 }
 @media (prefers-reduced-motion: reduce) {
   .slip-wrap { animation: none; }

@@ -86,7 +86,8 @@ import {
   type MoneyCard,
   type RowCtx,
 } from "./render.ts";
-import { dropOthersTicks, dropTicks, forgetLink, forgetMe, forgetTickLink, keepDay, keptDay, listAll, listGroups, loadGroup, loadLinks, myCurrency, rememberMyCurrency, saveGroup } from "./store.ts";
+import { dropOthersTicks, dropTicks, forgetLink, forgetMe, forgetTickLink, keepDay, keptDay, knownElsewhere, listAll, loadGroup, loadLinks, myCurrency, rememberMyCurrency, saveGroup } from "./store.ts";
+import { WELCOME_GONE, reuseSlot } from "./welcome.ts";
 import { notifyCard } from "./notify.ts";
 import { TabPanel, type TabHost } from "./tab.ts";
 import { standLabel, viewCurrencies } from "./stats.ts";
@@ -709,7 +710,13 @@ class Dashboard {
       this.tabUi ??= new TabPanel(this.tabHost());
       this.root.classList.add("is-tab");
     }
-    if (welcome) this.welcomeEl.appendChild(welcome);
+    if (welcome) {
+      this.welcomeEl.appendChild(welcome);
+      this.fillWelcome(welcome);
+      // it opens at the top of the page: no round + over it from the first paint (wireFab takes it from there)
+      this.root.classList.add("welcome-in-view");
+      welcome.addEventListener(WELCOME_GONE, () => this.root.classList.remove("welcome-in-view"));
+    }
     if (tabWelcome && this.tabUi) this.welcomeEl.appendChild(tabWelcome(this.tabHost()));
     // phone: one column in this order; wide screens: money on the left, history on the right (CSS grid areas)
     if (this.tabUi) replaceKids(this.groupEl, h("h2", null, "Settings"), h("div", "group-grid", this.tabSetEl, this.membersEl, this.mainCurEl, this.mineEl, this.payToEl, this.recordEl, this.tabEndEl));
@@ -753,7 +760,7 @@ class Dashboard {
       this.tickLive,
     );
     this.fab.hidden = !this.addForm;
-    this.root.addEventListener("chit:add", () => this.openAdd()); // the welcome's "Add your first expense" (welcome.ts OPEN_ADD)
+    this.root.addEventListener("chit:add", () => this.openAdd()); // the welcome's "Add an expense by hand" (welcome.ts OPEN_ADD)
     this.data.onCopy = () => this.renderFoot();
     if (this.data.state) this.loadSeen(this.data.state);
     this.render();
@@ -820,10 +827,14 @@ class Dashboard {
    * it back. (The motion itself is CSS, and none under reduced motion.) */
   private wireFab(): void {
     // while the inline "Add an expense" card is on screen the + only repeats it: it shows once the card is scrolled away
+    // and none over the welcome: it has its own quiet "Add an expense by hand"
     if (typeof IntersectionObserver === "function") {
-      new IntersectionObserver((list) => {
-        for (const e of list) this.root.classList.toggle("add-in-view", e.isIntersecting);
-      }).observe(this.addEl);
+      const io = new IntersectionObserver((list) => {
+        for (const e of list) this.root.classList.toggle(e.target === this.addEl ? "add-in-view" : "welcome-in-view", e.isIntersecting);
+      });
+      io.observe(this.addEl);
+      const w = this.welcomeEl.querySelector(":scope > .welcome:not(.tab-steps)");
+      if (w) io.observe(w);
     }
     let lastY = window.scrollY;
     let rest = 0;
@@ -5013,7 +5024,7 @@ class Dashboard {
   private offerReuse(): boolean {
     // a tab takes the person's own Claude link by their passkey alone (web/tab.ts, "Let Claude log here too")
     if (!this.linkReuseOn || this.tabUi) return false;
-    return loadLinks().some((r) => r.group !== this.data.group) || listGroups().some((g) => g.group !== this.data.group);
+    return knownElsewhere(this.data.group);
   }
 
   /** This phone forgets its records of links that no longer work in this group (revoked or run out here). */
@@ -5026,37 +5037,63 @@ class Dashboard {
     }
   }
 
-  /**
-   * "Use my existing link here too": the person pastes the connector link their assistant already has; this phone
-   * reads it in memory, asks the server until when it works, makes the link's proof for exactly this delegate (this
-   * group, this member, this moment), wipes the seed, and the passkey signs the delegate. Nothing of the link is
-   * kept. Their assistant keeps the same link and sees this group too, adding entries here as this member.
-   */
+  /** "Use my existing link here too", on the Group tab: the paste form (reuseForm) opens on a tap. */
   private reuseCard(st: State, me: Me): HTMLElement | null {
     if (this.reuseDone) return this.reuseDone;
     if (!this.offerReuse()) return null;
     if (this.reuseEl) return this.reuseEl;
     const who = nameOf(st, me.member);
-    const status = statusLine();
     const open = button("Use my existing link here too", "btn", "key");
-    const input = h("input", {
-      class: "input mono",
-      attrs: { id: "reuse-link", type: "password", autocomplete: "off", autocapitalize: "off", spellcheck: "false", placeholder: `${location.origin}/mcp/…`, "aria-describedby": "reuse-hint" },
-    }) as HTMLInputElement;
-    const add = button("Add it here with my passkey", "btn primary", "key");
-    const form = h(
-      "div",
-      "reuse-form",
-      h("label", { class: "field", attrs: { for: "reuse-link" } }, h("span", null, "Paste your connector link"), input),
-      h("p", { class: "hint", attrs: { id: "reuse-hint" } }, "It is in your assistant's connector settings. This phone checks it and does not keep it."),
-      add,
-    );
+    const { form, input, status } = this.reuseForm(me, { id: "reuse-link", label: "Paste your connector link" });
     form.hidden = true;
     open.addEventListener("click", () => {
       form.hidden = false;
       open.hidden = true;
       input.focus();
     });
+    const el = h(
+      "div",
+      "card reuse-card",
+      h("p", "c-main", "Already use Chit in your assistant?"),
+      h("p", "muted small", `Add that same link to this group instead of making a new one. It will add entries here as ${who}.`),
+      open,
+      form,
+      h("p", "hint", "A new connector link below is only for another assistant."),
+      status,
+    );
+    this.reuseEl = el;
+    return el;
+  }
+
+  /** A welcome that leads with "Already use Chit in Claude?" (web/welcome.ts) gets the same paste form, open. */
+  private fillWelcome(welcome: HTMLElement): void {
+    const slot = reuseSlot(welcome);
+    const me = this.me();
+    if (!slot || !me) return;
+    const { form, status } = this.reuseForm(me, { id: "w-reuse-link", label: "The link Claude has" });
+    slot.fill(form, status);
+  }
+
+  /**
+   * The person pastes the connector link their assistant already has; this phone reads it in memory, asks the server
+   * until when it works, makes the link's proof for exactly this delegate (this group, this member, this moment),
+   * wipes the seed, and the passkey signs the delegate. Nothing of the link is kept. Their assistant keeps the same
+   * link and sees this group too, adding entries here as this member. One form on the Group tab, one on the welcome.
+   */
+  private reuseForm(me: Me, o: { id: string; label: string }): { form: HTMLElement; input: HTMLInputElement; status: HTMLElement } {
+    const status = statusLine();
+    const input = h("input", {
+      class: "input mono",
+      attrs: { id: o.id, type: "password", autocomplete: "off", autocapitalize: "off", spellcheck: "false", placeholder: `${location.origin}/mcp/…`, "aria-describedby": `${o.id}-hint` },
+    }) as HTMLInputElement;
+    const add = button("Add it here with my passkey", "btn primary", "key");
+    const form = h(
+      "div",
+      "reuse-form",
+      h("label", { class: "field", attrs: { for: o.id } }, h("span", null, o.label), input),
+      h("p", { class: "hint", attrs: { id: `${o.id}-hint` } }, "It is in your assistant's connector settings. This phone checks it and does not keep it."),
+      add,
+    );
     add.addEventListener("click", () => {
       void runBusy(
         add,
@@ -5088,7 +5125,9 @@ class Dashboard {
                 return proof;
               },
             );
-            if (this.data.state) rememberLink(key, this.data.state, this.data.group, signed.actor);
+            const st = this.data.state;
+            if (st) rememberLink(key, st, this.data.group, signed.actor);
+            const who = st ? nameOf(st, me.member) : me.member;
             this.reuseEl = null;
             this.reuseDone = h(
               "div",
@@ -5096,6 +5135,9 @@ class Dashboard {
               h("p", "c-main", icon("check"), "Your link works here too"),
               h("p", "muted small", `Nothing to change in your assistant. It adds entries here as ${who}. When something is for this group, say its name.`),
             );
+            // the welcome's "Already use Chit in Claude?" says so too, whichever form it was (while it is up)
+            const w = this.welcomeEl.querySelector<HTMLElement>(":scope > .welcome");
+            if (w) reuseSlot(w)?.done(form);
             this.render();
           } catch (err) {
             if (err instanceof ApiError && err.code === "not_authorised") throw new Error("That link doesn't work any more (revoked or run out). Make a new connector link below.");
@@ -5110,18 +5152,7 @@ class Dashboard {
         },
       );
     });
-    const el = h(
-      "div",
-      "card reuse-card",
-      h("p", "c-main", "Already use Chit in your assistant?"),
-      h("p", "muted small", `Add that same link to this group instead of making a new one. It will add entries here as ${who}.`),
-      open,
-      form,
-      h("p", "hint", "A new connector link below is only for another assistant."),
-      status,
-    );
-    this.reuseEl = el;
-    return el;
+    return { form, input, status };
   }
 
   private renderNotes(st: State): void {

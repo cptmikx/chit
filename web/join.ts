@@ -4,14 +4,14 @@ import type { PasskeyRef, SignedEvent, State, UnsignedEvent } from "../src/core/
 import { applyEvent } from "../src/core/chain.ts";
 import { b64, unb64 } from "../src/core/codec.ts";
 import { ed25519PublicKey, ed25519Sign, joinMessage, pkhOf } from "../src/core/crypto.ts";
-import { StaleError, postEvent } from "./api.ts";
+import { StaleError, getConfig, postEvent } from "./api.ts";
 import { brandBar, button, h, icon, replaceKids, runBusy, setLabel, stamp, statusLine } from "./dom.ts";
 import { GroupData, describeError } from "./groupdata.ts";
 import { addDays, dashboardUrl, justNow, laterIso } from "./links.ts";
 import { createPasskey, ED25519_MISSING, ed25519Supported, newEd25519Key, passkeyErrorMessage, passkeyProblem, rememberLink, signWithPasskey } from "./passkey.ts";
 import { mountDashboard } from "./dashboard.ts";
 import { myPasskeys, tabInviteText, tabSteps, type MyPasskey } from "./tab.ts";
-import { welcomePanel } from "./welcome.ts";
+import { leadWithReuse, welcomePanel } from "./welcome.ts";
 import { tabMemo } from "./tab-view.ts";
 import { dropOthersTicks, loadGroup, saveGroup, settleJoin } from "./store.ts";
 import { messageView } from "./home.ts";
@@ -94,6 +94,8 @@ export async function renderJoin(root: HTMLElement, r: { group: string; viewKey:
   // one, named "Dana · Chit", otherwise); no new Claude link (letting Claude log here is its own step, after)
   const isTab = st0.tab === true;
   const reuse: MyPasskey | undefined = isTab ? (await myPasskeys())[0] : undefined;
+  // what the server allows (LINK_REUSE: the welcome after joining a group), asked while the person reads the invite
+  const config = getConfig();
   const label = isTab ? "Join with my passkey" : "Join";
   const btn = button(label, "btn primary big", "key");
   if (problem) btn.disabled = true;
@@ -202,7 +204,9 @@ export async function renderJoin(root: HTMLElement, r: { group: string; viewKey:
         // which link this phone made here (nothing secret), for the revoke question in other groups
         rememberLink(session.pub, data.state!, r.group, member.id);
         history.replaceState(null, "", dash.slice(location.origin.length));
-        const welcome = welcomePanel({ name: member.name, group: st.name, seed: session.seed, dashboard: dash, admin: false });
+        // a phone that knows another of this person's groups: the welcome leads with the link Claude already has
+        const leadReuse = await leadWithReuse(config, r.group);
+        const welcome = welcomePanel({ name: member.name, group: st.name, seed: session.seed, dashboard: dash, admin: false, reuse: leadReuse });
         session = null;
         await mountDashboard(root, { data, welcome, preloaded: true });
         window.scrollTo(0, 0);

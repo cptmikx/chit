@@ -168,6 +168,41 @@ test("review A1: this phone keeps no link proof; a proof an earlier build stored
   }
 });
 
+test("knownElsewhere: the welcome and the Group tab offer the link Claude already has only when this phone knows another group", async () => {
+  const items = new Map<string, string>();
+  const stub = {
+    getItem: (k: string) => items.get(k) ?? null,
+    setItem: (k: string, v: string) => void items.set(k, String(v)),
+    removeItem: (k: string) => void items.delete(k),
+    key: (i: number) => [...items.keys()][i] ?? null,
+    get length() {
+      return items.size;
+    },
+  };
+  Object.defineProperty(globalThis, "localStorage", { value: stub, configurable: true });
+  try {
+    const { knownElsewhere, saveGroup, saveLink } = await import("../web/store.ts");
+    const OTHER = "OtherGroupOtherGroup12";
+    assert.equal(knownElsewhere(G), false, "a fresh phone: nothing known");
+    saveGroup(G, { view_key: VK, name: "Test trip" });
+    saveLink({ key: "K".repeat(43), group: G, group_name: "Test trip", member: "m2", label: "Claude connector", expires: "2027-03-01T00:00:00.000Z", made: "2026-12-01T00:00:00.000Z" });
+    assert.equal(knownElsewhere(G), false, "only this very group (just joined, its own first link): nothing elsewhere");
+    assert.equal(knownElsewhere(OTHER), true, "from another group, this one counts");
+    items.clear();
+    saveLink({ key: "K".repeat(43), group: OTHER, group_name: "Ski week", member: "m1", label: "Claude connector", expires: "2027-03-01T00:00:00.000Z", made: "2026-12-01T00:00:00.000Z" });
+    assert.equal(knownElsewhere(G), true, "a link this phone made or added in another group is enough");
+    items.clear();
+    saveGroup(OTHER, { view_key: VK, name: "Ski week" });
+    assert.equal(knownElsewhere(G), false, "another group only looked at through its link: no Claude link came with it");
+    saveGroup(OTHER, { view_key: VK, name: "Dana", me: { member: "m1", cred: "c1" }, tab: { with: "Dana" } });
+    assert.equal(knownElsewhere(G), false, "a tab: no Claude link came with it either");
+    saveGroup(OTHER, { view_key: VK, name: "Ski week", me: { member: "m1", cred: "c1" }, tab: undefined });
+    assert.equal(knownElsewhere(G), true, "another group the person is in on this phone (their passkey signed in)");
+  } finally {
+    Reflect.deleteProperty(globalThis, "localStorage");
+  }
+});
+
 test("review A2: the seed in a pasted connector link", async () => {
   const { seedFromConnectorLink } = await import("../web/links.ts");
   assert.equal(seedFromConnectorLink(`https://chit.example/mcp/${SEED}`), SEED);
