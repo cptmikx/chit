@@ -129,7 +129,10 @@ export async function renderCreate(root: HTMLElement, fragment: string): Promise
   const ids = { group: randomB64(16), viewKey: randomB64(24) };
   let pk: PasskeyRef | null = null;
   let session: { seed: Uint8Array; pub: string } | null = null;
-  let signed: { event: SignedEvent; state: State; at: number } | null = null;
+  type Sent = { event: SignedEvent; state: State; at: number };
+  let signed: Sent | null = null;
+  /** every one sent: with the answers lost, any of them may be the group */
+  const sent: Sent[] = [];
   /** a try got no answer: the group may be there */
   let maybe = false;
 
@@ -232,12 +235,21 @@ export async function renderCreate(root: HTMLElement, fragment: string): Promise
         // noted before it goes: the key to the group is only here, and the answer may never come (a closed page)
         const mine = { view_key: ids.viewKey, name: groupName, me: { member: "m1", cred: pk.cred } };
         saveGroup(ids.group, { ...mine, starting: Date.now() });
+        if (!sent.includes(signed)) sent.push(signed);
         try {
           device = await createGroup(auth, signed.event, ids.viewKey);
         } catch (err) {
           // a retry after an answer that got lost: the first try went through (409 duplicate; with a code, 401: the
           // code was used up by that very try). The group is there with this exact first entry: carry on.
-          const lost = err instanceof ApiError && (err.status === 409 || err.status === 401) && (await alreadyCreated(ids.group, ids.viewKey, signed.state.head.hash));
+          let lost = false;
+          if (err instanceof ApiError && (err.status === 409 || err.status === 401)) {
+            for (const s of sent) {
+              if (!(await alreadyCreated(ids.group, ids.viewKey, s.state.head.hash))) continue;
+              signed = s;
+              lost = true;
+              break;
+            }
+          }
           maybe ||= maybeSaved(err);
           if (!lost) {
             if (!maybe) forgetGroup(ids.group); // refused: there is no such group

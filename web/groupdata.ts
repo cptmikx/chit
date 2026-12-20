@@ -1,9 +1,9 @@
 // One group's record on this phone: fetch the events, check every signature and the chain (applyEvent, the same
 // fold as foldAll but one event at a time so we can show progress and keep the part that checks out), the fork check
 // against the last head this phone saw, this phone's own full copy (IndexedDB), and incremental pulls.
-import type { SignedEvent, State } from "../src/core/types.ts";
+import type { ExpenseBody, SignedEvent, State } from "../src/core/types.ts";
 import { applyEvent } from "../src/core/chain.ts";
-import { b64, canonical, sha256, utf8 } from "../src/core/codec.ts";
+import { b64, canonical, nameKey, sha256, utf8 } from "../src/core/codec.ts";
 import { formatMinor } from "../src/core/money.ts";
 import { ApiError, StaleError, getEvents, maybeSaved } from "./api.ts";
 import { loadCopy, saveCopy, within } from "./localcopy.ts";
@@ -127,6 +127,16 @@ export function asksFor(u: Unsure, make: (st: State) => { type: string; body: ob
     return false;
   }
 }
+
+/** The same expense, added here by the same person a moment ago: after a reload the page no longer knows of a try whose
+ * answer was lost, but the record has it, and the person may type it once more. */
+export function twinOf(st: State, actor: string, b: ExpenseBody, now: number = Date.now()): { seq: number; ts: string } | null {
+  const key = (x: ExpenseBody) => canonical([nameKey(x.desc), x.date, x.currency, x.total, x.paid, x.owed]);
+  const since = now - TWIN_MS;
+  const e = st.entries.find((e) => e.kind === "expense" && !e.voided && e.actor === actor && Date.parse(e.ts) >= since && key(e.body) === key(b));
+  return e ? { seq: e.seq, ts: e.ts } : null;
+}
+const TWIN_MS = 10 * 60_000;
 
 /** One entry in a few words, for a message: "Taxi, 12.00 EUR", "the payment of 12.00 EUR", else "#7 in the record". */
 export function entryWords(e: SignedEvent): string {

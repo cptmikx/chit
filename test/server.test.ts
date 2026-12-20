@@ -4609,7 +4609,7 @@ test("payment requests: asked through Claude, told to the asked side first with 
   assert.deepEqual(await head(off, g), before);
 });
 
-test("the same message sent again just after midnight, with no date, is still a double send; a dated one is not", async (t) => {
+test("the same message sent again just after midnight, with no date, is asked about, never saved twice by itself; a dated one is its own", async (t) => {
   // 23:58 in Vienna, 20 December
   const env = await boot({ t: Date.parse("2026-12-20T22:58:00Z") });
   t.after(() => env.running.close());
@@ -4626,12 +4626,20 @@ test("the same message sent again just after midnight, with no date, is still a 
   env.clock.t += 4 * 60_000; // 00:02, the 21st
   const h = await head(env, g);
   const again = [await call(ana, "chit_add_expense", taxi), await call(ana, "chit_record_payment", paid), await call(ana, "chit_cash", cash)];
-  assert.deepEqual(again.map((r) => [r.data.status, r.data.seq]), first.map((r) => ["already_saved", r.data.seq]));
+  assert.deepEqual(again.map((r) => r.data.status), ["preview", "preview", "preview"]);
+  again.forEach((r, i) => assert.match(r.data.needs_look.join(), new RegExp(`it looks like (cash source )?#${first[i]!.data.seq}\\b`)));
   assert.deepEqual(await head(env, g), h);
-  // said with its day, yesterday's taxi and today's are two
-  const y = await call(ana, "chit_add_expense", { ...taxi, desc: "Bus", date: "yesterday" });
-  assert.equal(y.data.status, "recorded");
-  assert.equal((await call(ana, "chit_add_expense", { ...taxi, desc: "Bus" })).data.status, "recorded");
+  // it really was a second one: the yes saves it
+  for (const [name, args] of [["chit_add_expense", taxi], ["chit_cash", cash]] as const) {
+    assert.equal((await call(ana, name, { ...args, allow_duplicate: true })).data.status, "recorded");
+  }
+  // said with its day, yesterday's bus and today's are two: nothing to ask
+  for (const date of ["yesterday", "today"]) assert.equal((await call(ana, "chit_add_expense", { ...taxi, desc: "Bus", date })).data.status, "recorded");
+  // dated yesterday before midnight, then one more with no date: another one perhaps, so it is asked, never taken for it
+  env.clock.t -= 4 * 60_000;
+  const tram = await call(ana, "chit_add_expense", { ...taxi, desc: "Tram", date: "today" });
+  env.clock.t += 4 * 60_000;
+  assert.deepEqual((await call(ana, "chit_add_expense", { ...taxi, desc: "Tram" })).data.needs_look, [`it looks like #${tram.data.seq}, already recorded by you`]);
 });
 
 test("one payment told to two assistants: the second is asked about before it counts, and can still be a second one", async (t) => {

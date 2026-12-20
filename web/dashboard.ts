@@ -51,7 +51,7 @@ import {
   statusLine,
   tickTarget,
 } from "./dom.ts";
-import { GroupData, asksFor, describeError, entryWords } from "./groupdata.ts";
+import { GroupData, asksFor, describeError, entryWords, twinOf } from "./groupdata.ts";
 import { addDays, cleanInput, connectorUrl, fileSlug, fmtBytes, fmtDate, fmtDay, fmtTime, joinUrl, justNow, laterIso, nextLinkLabel, nextParties, plural, revokeQuestion, seedFromConnectorLink, short } from "./links.ts";
 import { linkReuseProof, newEd25519Key, passkeyErrorMessage, passkeyProblem, pickPasskey, provePasskey, rememberLink, signWithPasskey } from "./passkey.ts";
 import {
@@ -191,9 +191,10 @@ const SETTLE_MS = 260;
 const TOAST_MS = 6000;
 /** this phone has ticked something off once (any group): the first-use line under History's title is gone for good */
 const TICKED_ONCE_KEY = "chit:ticked-once";
-/** tick sync: a save goes this long after the last tap; an open page looks for other devices' ticks this often, until
+/** tick sync: a tick goes up at once (ticks made while one is on its way go together, after it): a page closed right
+ * after a tap may take an unsent one with it until the next visit. An open page looks for other devices' ticks this often, until
  * this long after the person last touched it */
-const TICK_PUSH_MS = 300;
+const TICK_PUSH_MS = 0;
 const TICK_PULL_MS = 15_000;
 const TICK_WATCH_MS = 10 * 60_000;
 /** what this device and the server last agreed on (web/dashboard.ts `synced`) */
@@ -1031,7 +1032,9 @@ class Dashboard {
     if (this.data.pullError) throw new Error(`Your last entry may be saved already, and the record can't be looked at now. ${this.data.pullError}`);
     const was = this.data.landed();
     if (!was) return null;
-    if (!same.includes(was)) throw new Error(`Your last entry was saved after all: ${entryWords(was.event)}. This one isn't yet: tap again.`);
+    // a seal covers what came before it: with newer entries in since, it isn't the one asked for now
+    const other = !same.includes(was) || (was.event.type === "confirm" && was.event.seq !== this.data.state?.head.seq);
+    if (other) throw new Error(`Your last entry was saved after all: ${entryWords(was.event)}. This one isn't yet: tap again.`);
     this.foundSaved = true;
     return was.event;
   }
@@ -1997,6 +2000,8 @@ class Dashboard {
       }
       return a.owed;
     };
+    /** the entry just like this one the person was told about: a second tap adds it all the same */
+    let twinOk = 0;
     btn.addEventListener("click", () => {
       for (const el of [desc, amt, chips, ...rowsEl.querySelectorAll(".sp-in")]) clearBad(el);
       void runBusy(
@@ -2033,6 +2038,11 @@ class Dashboard {
           }
           let auto: ReturnType<typeof autoFx>;
           const added = await this.sign((st) => {
+            const twin = twinOf(st, me, { desc: text, date, currency: c, total, paid: [{ m: paidBy, amt: total }], owed });
+            if (twin && twin.seq !== twinOk) {
+              twinOk = twin.seq;
+              throw new Error(`You added this already, a moment ago (#${twin.seq} in History). If it's a second one, tap again.`);
+            }
             auto = this.autoFor(st, c, total, date, table);
             const body = { desc: text, date, kind: kind.value, currency: c, total, paid: [{ m: paidBy, amt: total }], owed };
             return { type: "expense", body: auto ? { ...body, fx: [auto.fx] } : body };
@@ -2051,8 +2061,11 @@ class Dashboard {
             layout();
           }
           summarize();
-          const conv = auto ? ` (${money(auto.converted, auto.fx.to)} at that day's market rate, recorded as automatic)` : "";
-          const noRate = tried && !auto ? ` ${NO_RATE_NOW}` : "";
+          twinOk = 0;
+          // found in the record from a lost try: what it says there, not what this look at the rates gave
+          const fx = added.type === "expense" ? added.body.fx?.length : 0;
+          const conv = this.foundSaved ? (fx ? " (with that day's market rate, recorded as automatic)" : "") : auto ? ` (${money(auto.converted, auto.fx.to)} at that day's market rate, recorded as automatic)` : "";
+          const noRate = tried && !fx ? ` ${NO_RATE_NOW}` : "";
           setStatus(status, "ok", `${this.foundSaved ? "It was saved" : "Added"}: ${text}, ${money(total, c)}${conv}. It's in History under ${dayWord(date)}.${noRate}`);
           // added from History: the person stays there and sees the new row (signed with their passkey: ticked already)
           if (this.tab === "history") this.showRow(added.seq);
@@ -2345,8 +2358,7 @@ class Dashboard {
           step("Getting today's market rate…");
           table = await this.tableFor(date);
         }
-        let pinned = false;
-        await this.sign((st) => {
+        const paid = await this.sign((st) => {
           // the latest entries came in just before signing and the row changed or went: never sign what it no longer says
           if (!p.li?.isConnected || !p.t || p.t.amount !== t.amount) throw new Error("The balances just changed. Look at Settle up again, then save.");
           // the way as the payee lists it in the record being signed on (newer entries may have come in since the
@@ -2359,10 +2371,10 @@ class Dashboard {
           }
           // one payment between the two members, for the row's whole amount (a party's balance moves the same whoever of it is picked)
           const auto = this.autoFor(st, cur, t.amount, date, table);
-          pinned = !!auto;
           const body = { from, to, currency: cur, amount: t.amount, date, ...(note ? { note } : {}), ...(via ? { via } : {}) };
           return { type: "payment", body: auto ? { ...body, fx: [auto.fx] } : body };
         }, step);
+        const pinned = paid.type === "payment" && !!paid.body.fx?.length;
         const st = this.data.state!;
         const me = this.me()?.member ?? null;
         const ghost = p.li;
@@ -3054,7 +3066,7 @@ class Dashboard {
     const token = this.tickToken();
     const me = this.me()?.member;
     if (!token || !me || !this.data.state || this.tickBusy) return;
-    if (!now && Date.now() - this.tickPullAt < 5_000) return;
+    if (!now && justNow(this.tickPullAt, 5_000)) return;
     this.tickPullAt = Date.now();
     this.tickBusy = true;
     try {

@@ -22,14 +22,14 @@ Object.defineProperty(globalThis, "localStorage", {
 });
 
 const { ApiError, StaleError, postEvent } = await import("../web/api.ts");
-const { GroupData, asksFor, entryWords } = await import("../web/groupdata.ts");
+const { GroupData, asksFor, entryWords, twinOf } = await import("../web/groupdata.ts");
 const { dropIfGone } = await import("../web/mytabs.ts");
 const { forgetMe, listAll, loadGroup, saveGroup, settleJoin } = await import("../web/store.ts");
 
 /** The server's record, and what happens to the next POST: "lost" = saved, no answer ("cut": and no network after it);
  * "never" = it didn't arrive; "twice" = the browser sent it twice by itself, and this answers the second one. */
 let record: SignedEvent[] = [];
-let next: "" | "lost" | "cut" | "never" | "twice" | "502" | "refused" = "";
+let next: "" | "lost" | "cut" | "never" | "twice" | "502" | "login page" | "refused" = "";
 let online = true;
 const json = (v: unknown, status = 200) => new Response(JSON.stringify(v), { status, headers: { "content-type": "application/json" } });
 (globalThis as any).fetch = async (url: unknown, init?: RequestInit) => {
@@ -42,13 +42,15 @@ const json = (v: unknown, status = 200) => new Response(JSON.stringify(v), { sta
   next = "";
   if (how === "never") throw new TypeError("no network");
   if (how === "refused") return json({ error: "no" }, 400);
+  // a sign-in page of the network it went through: 200, and it never reached the server
+  if (how === "login page") return new Response("<html>Sign in</html>", { status: 200 });
   const { event } = JSON.parse(String(init.body)) as { event: SignedEvent };
   if (event.seq !== record.length + 1) return json({ error: "stale" }, 409);
   record.push(event);
   if (how === "twice") return json({ error: "stale" }, 409);
   if (how === "cut") online = false;
   if (how === "lost" || how === "cut") throw new TypeError("connection lost");
-  return how === "502" ? new Response("bad gateway", { status: 502 }) : json({ head: null });
+  return how === "502" ? new Response("bad gateway", { status: 502 }) : json({ head: { seq: record.length, hash: "x" } });
 };
 
 const taxi = (desc = "Taxi", total = 1200) => ({ type: "expense" as const, body: { desc, date: "2026-12-19", currency: "EUR", total, paid: [{ m: "m1", amt: total }], owed: [{ m: "m1", amt: total }] } });
@@ -191,4 +193,32 @@ test("a group sent to the server from a page that was closed: kept here, and let
   data.state = { name: "Ski", head: { seq: 1, hash: "h" } } as any;
   data.saveHead();
   assert.equal(dropIfGone(here(), answer(true)), false);
+});
+
+test("a 200 that isn't the server's (a network's sign-in page) is no save: nothing is taken in, and the next try saves it once", async () => {
+  const data = await open();
+  const at = data.hashes.length;
+  next = "login page";
+  await assert.rejects((await add(data)).sent, /couldn't be read/);
+  assert.deepEqual([data.hashes.length, inRecord()], [at, []]);
+  assert.equal(data.landed(), null);
+  await (await add(data)).sent;
+  assert.deepEqual(inRecord(), ["Taxi"]);
+});
+
+test("after a reload the same expense typed once more is recognised: same person, same entry, the last ten minutes", async () => {
+  const data = await open();
+  next = "cut";
+  await assert.rejects((await add(data)).sent);
+  online = true;
+  const again = await open(); // the page was opened anew: it knows of no lost try
+  assert.equal(again.unsure.length, 0);
+  const st = again.state!;
+  const e = st.entries.at(-1)!;
+  const at = Date.parse(e.ts);
+  const body = taxi("taxi").body as any;
+  assert.equal(twinOf(st, "m1", body, at + 60_000)?.seq, e.seq);
+  assert.equal(twinOf(st, "m1", body, at + 11 * 60_000), null, "later it is another one");
+  assert.equal(twinOf(st, "m2", body, at + 60_000), null, "someone else's is theirs");
+  assert.equal(twinOf(st, "m1", (taxi("Taxi", 1300).body as any), at + 60_000), null);
 });

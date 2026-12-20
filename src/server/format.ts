@@ -113,7 +113,7 @@ export function whenText(b: { date: string; time?: string; end_date?: string }):
  */
 export function expenseLines(state: State, b: ExpenseBody, rateNotes: string[] = []): string[] {
   const payers = b.paid.length === 1 ? nameOf(state, b.paid[0]!.m) : b.paid.map((p) => `${nameOf(state, p.m)} ${num(p.amt, b.currency)}`).join(" + ");
-  let head = `${said(b.desc)}${b.place ? ` · ${said(b.place)}` : ""} · ${whenText(b)}${b.kind ? ` · ${b.kind}` : ""} · ${money(b.total, b.currency)} · paid by ${payers}`;
+  let head = `${said(b.desc)}${b.place ? ` · ${said(b.place)}` : ""} · ${whenText(b)}${b.kind ? ` · ${said(b.kind)}` : ""} · ${money(b.total, b.currency)} · paid by ${payers}`;
   if (b.items?.length) {
     const extra = b.total - b.items.reduce((s, i) => s + i.amt, 0);
     if (extra > 0) head += ` (incl. tip/tax ${num(extra, b.currency)})`;
@@ -168,7 +168,7 @@ export function entryLine(state: State, e: Entry, onChain?: OnChain, byPasskey?:
   if (e.kind === "expense") {
     const b = e.body;
     const paid = b.paid.map((s) => nameOf(state, s.m)).join(", ");
-    line = `#${e.seq} ${whenText(b)}${b.kind ? ` · ${b.kind}` : ""} · ${said(b.desc)}${b.place ? ` · ${said(b.place)}` : ""} · ${money(b.total, b.currency)} · paid ${paid} · ${sharesLine(state, b.owed, b.currency)}`;
+    line = `#${e.seq} ${whenText(b)}${b.kind ? ` · ${said(b.kind)}` : ""} · ${said(b.desc)}${b.place ? ` · ${said(b.place)}` : ""} · ${money(b.total, b.currency)} · paid ${paid} · ${sharesLine(state, b.owed, b.currency)}`;
   } else {
     const b = e.body;
     line = `#${e.seq} ${whenText(b)} · payment ${nameOf(state, b.from)} → ${nameOf(state, b.to)} ${money(b.amount, b.currency)}`;
@@ -192,7 +192,7 @@ export function addedSaid(state: State, actor: MemberId, saidBy: MemberId): stri
 
 function voidSuffix(v: Entry["voided"]): string {
   if (!v) return "";
-  return v.replaced_by !== undefined ? ` · REPLACED by #${v.replaced_by}` : ` · VOIDED (#${v.by_seq}${v.reason ? `: ${v.reason}` : ""})`;
+  return v.replaced_by !== undefined ? ` · REPLACED by #${v.replaced_by}` : ` · VOIDED (#${v.by_seq}${v.reason ? `: ${said(v.reason)}` : ""})`;
 }
 
 /** The note as an assistant gets to see it: an older one that quotes the chat comes without the quote, so nobody's
@@ -296,7 +296,7 @@ export function savedExpenseLines(state: State, seq: number, b: ExpenseBody, min
   const parts = [said(b.desc)];
   if (b.place) parts.push(said(b.place));
   if (showDate) parts.push(whenText(b));
-  if (b.kind) parts.push(b.kind);
+  if (b.kind) parts.push(said(b.kind));
   parts.push(money(b.total, b.currency), `paid by ${payers}`);
   const amts = b.owed.map((s) => s.amt);
   const equal = amts.every((a) => a === amts[0]);

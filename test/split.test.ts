@@ -93,3 +93,7 @@ test("a comma and three digits: thousands, except in a currency with three decim
   // the same for what each one owes: the rows and the total never read the same text differently
   assert.deepEqual(splitByAmounts(minor("12,500", "JOD"), rows("10,000", "2,500"), "JOD"), { owed: [{ m: "m1", amt: 10_000 }, { m: "m2", amt: 2_500 }], left: 0, blank: [] });
 });
+
+test("the hint never stops the form: an amount that is none gets no hint", () => {
+  for (const t of ["00,500", "012,500", "000,000"]) assert.equal(readAs(t, "TND"), "");
+});

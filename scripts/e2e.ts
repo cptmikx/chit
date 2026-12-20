@@ -2199,7 +2199,8 @@ async function stepD(ctx: Ctx, s: Seen): Promise<void> {
     await tickedOn(ana, empanadas, "the tablet's tick on the phone's open page, with nobody touching it");
     check(same((await tickRows(ana)).map((r) => r.ticked), (await tickRows(tablet)).map((r) => r.ticked)), "phone and tablet agree");
 
-    // ticked and closed in the same breath; then one ticked offline: both arrive
+    // ticked and closed in the same breath; then one ticked offline: both arrive. A browser may drop a closing page's
+    // last request (Chrome on Linux does, now and then): then the tick waits on the tablet and goes up on its next visit
     const next = async (desc: string) => (await write(ben, "chit_add_expense", { desc, kind: "other", currency: "ARS", total: "3000", paid_by: "Ben", split_equally: ["Ana", "Ben", "Cy"] })).done.data.seq as number;
     const stamps = await next("Stamps");
     await tablet.goto(a.dash);
@@ -2209,10 +2210,11 @@ async function stepD(ctx: Ctx, s: Seen): Promise<void> {
       await tablet.eval<boolean>(`(() => { const real = window.fetch; window.__stuck = 0; window.fetch = (u, o) => String(u).endsWith('/ticks') && (o?.method ?? 'GET') === 'GET' ? (window.__stuck++, new Promise(() => {})) : real(u, o); window.dispatchEvent(new Event('online')); const b = document.querySelector('.trow[data-seq="${stamps}"] > .tick'); if (!b || window.__stuck !== 1) return false; b.click(); location.href = 'about:blank'; return true; })()`),
       "the stamps ticked with a fetch still out, the page closed at once",
     );
-    await tickedOn(ana, stamps, "a tick made right before closing, on the phone");
     const coffee = await next("Coffee to go");
     await tablet.goto(a.dash);
     must((await dashboardReady(tablet)).ok, "the tablet with Ben's coffee");
+    check((await tickRows(tablet)).find((r) => r.seq === stamps)?.ticked === true, "the tablet kept the tick made right before closing");
+    await tickedOn(ana, stamps, "a tick made right before closing, on the phone by the tablet's next visit");
     const tries = await recordRequests(tablet);
     await tablet.send("Network.emulateNetworkConditions", { offline: true, latency: 0, downloadThroughput: -1, uploadThroughput: -1 });
     await tablet.tap(`.trow[data-seq="${coffee}"] > .tick`);

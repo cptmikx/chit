@@ -21,7 +21,7 @@ const compactAmount = (s: string) => s.trim().replace(/[\s\u00a0\u202f']/g, "");
 
 /** "12,500" in a currency with three decimals (KWD, TND): twelve and a half, or twelve thousand five hundred. */
 function eitherWay(raw: string, c: Currency): boolean {
-  return /^\d{1,3},\d{3}$/.test(raw) && /^[A-Z]{3}$/.test(c) && exponentOf(c) >= 3;
+  return /^(0|[1-9]\d{0,2}),\d{3}$/.test(raw) && /^[A-Z]{3}$/.test(c) && exponentOf(c) >= 3;
 }
 
 /** A typed amount as parseAmount reads it: "12,000" and "1,234.50" with thousands commas, "12,50" and "1.234,50" with a

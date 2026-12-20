@@ -7,7 +7,7 @@ import { applyEvent, ledgerFingerprint } from "../src/core/chain.ts";
 import { b64, eventHash, nameKey, sha256, utf8 } from "../src/core/codec.ts";
 import { ApiError, HaveTabError, StaleError, createTab, getConfig, getContinued, getEvents, maybeSaved, postEvent, type LinkedDevice } from "./api.ts";
 import { brandBar, button, copyButton, h, icon, nameText, replaceKids, runBusy, setLabel, setStatus, shareButton, statusLine } from "./dom.ts";
-import { GroupData, describeError } from "./groupdata.ts";
+import { GroupData, asksFor, describeError } from "./groupdata.ts";
 import { dashboardUrl, fmtDay, joinUrl, laterIso, tabUrl } from "./links.ts";
 import { loadCopy, within } from "./localcopy.ts";
 import { dropIfGone, keepTabs, syncMyTabs } from "./mytabs.ts";
@@ -258,8 +258,11 @@ export async function renderStartTab(root: HTMLElement, r: { with: string; from?
   // kept across retries: never a second tab for one tap, never a balance brought over twice
   const ids = { group: randomB64(16), viewKey: randomB64(24) };
   let invite: { seed: Uint8Array; pub: string } | null = null;
-  let signed: { event: SignedEvent; state: State; at: number; by: MyPasskey; link: MyLink | null } | null = null;
+  type Sent = { event: SignedEvent; state: State; at: number; by: MyPasskey; link: MyLink | null };
+  let signed: Sent | null = null;
   let made = false;
+  /** every one sent: with the answers lost, any of them may be the tab */
+  const sent: Sent[] = [];
   /** a try got no answer: the tab may be there */
   let maybe = false;
   let data: GroupData | null = null;
@@ -325,12 +328,21 @@ export async function renderStartTab(root: HTMLElement, r: { with: string; from?
           // noted before it goes: the key to it is only here, and the answer may never come (a closed page)
           const mine = { view_key: ids.viewKey, name: signed.state.name, me: { member: "m1", cred: p.passkey.cred }, tab: tabMemo(signed.state, other) };
           saveGroup(ids.group, { ...mine, starting: Date.now() });
+          if (!sent.includes(signed)) sent.push(signed);
           try {
             device = await createTab(signed.event, ids.viewKey, once, true);
             if (device) linkedNow.add(ids.group);
           } catch (err) {
             // a retry after a lost answer: the first try went through
-            const lost = err instanceof ApiError && err.status === 409 && err.code === "duplicate" && (await alreadyThere(ids.group, ids.viewKey, signed.state.head.hash));
+            let lost = false;
+            if (err instanceof ApiError && err.status === 409 && err.code === "duplicate") {
+              for (const s of sent) {
+                if (!(await alreadyThere(ids.group, ids.viewKey, s.state.head.hash))) continue;
+                signed = s;
+                lost = true;
+                break;
+              }
+            }
             maybe ||= maybeSaved(err);
             if (!lost) {
               if (!maybe) forgetGroup(ids.group); // refused: there is no such tab
@@ -580,9 +592,11 @@ async function appendOwn(data: GroupData, cred: B64, actor: MemberId, make: (st:
   for (let tries = 0; tries < 2; tries++) {
     if (data.unsure.length) {
       // an earlier one whose answer was lost may be in the record: looked at before anything more is signed
+      const same = data.unsure.filter((u) => asksFor(u, make));
       await data.pull();
       if (data.pullError) throw new Error(data.pullError);
-      data.landed();
+      const was = data.landed();
+      if (was && same.includes(was)) return true; // this very one is in already
     }
     const st = data.state!;
     const body = make(st);

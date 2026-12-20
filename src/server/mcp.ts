@@ -57,6 +57,7 @@ import {
   buildExpense,
   buildPayment,
   cashDuplicateOf,
+  codeOf,
   currenciesInUse,
   currencyOf,
   defaultCurrency,
@@ -80,7 +81,6 @@ import {
   type ExpenseArgs,
   type Notes,
   type PaymentArgs,
-  type TodayIn,
   tokenBody,
 } from "./build.ts";
 import {
@@ -245,7 +245,7 @@ function fallbackWhy(how: "imported" | "most"): string {
 function viewRatesOf(to: Currency, list: RateArg[] | undefined): ViewRates {
   const out: ViewRates = {};
   for (const [i, r] of (list ?? []).entries()) {
-    const from = currencyOf(r.from, `rates[${i}].from`);
+    const from = codeOf(r.from, `rates[${i}].from`);
     if (from === to) throw new InputError(`rates[${i}] converts ${to} into itself.`);
     out[from] = { rate: rateOf(r.rate, `rates[${i}].rate`), source: cleanText(r.source, 120) || "given in the chat" };
   }
@@ -391,8 +391,6 @@ interface Plan {
   tokenOf?: unknown;
   /** the build tried the automatic rate into this currency (the double-send guard's only notion of "automatic") */
   autoTo?: Currency;
-  /** no date was given: it is today's, in this zone (the double-send guard, around midnight) */
-  asToday?: TodayIn;
   /** the result once written (expenses and payments) */
   done?: (state: State, event: SignedEvent) => Out;
   /** the preview's text and data, without the OK line and the token */
@@ -1334,22 +1332,20 @@ function groupTools(ctx: McpContext): ToolSet {
   /** An expense or payment as a plan; a time of "now" is left out of the token (a minute passing changes nothing). */
   function entryPlan(s: State, kind: "expense" | "payment", built: Built<ExpenseBody | PaymentBody>, allow: boolean | undefined): Plan {
     const { body, notes } = built;
-    const asToday = built.dateIsToday ? { ...(built.zone ? { zone: built.zone } : {}) } : undefined;
-    // the same one, told to a friend's assistant (or to this one, longer ago): asked about, never refused
-    const own = duplicateOf(s, me, kind, body, ctx.now(), built.autoTo, asToday);
-    const alike = allow || own ? undefined : alikeOf(s, me, kind, body);
+    // maybe the same one, told to a friend's assistant or sent again past midnight: asked about, never refused
+    const own = duplicateOf(s, me, kind, body, ctx.now(), built.autoTo);
+    const alike = allow || own ? undefined : alikeOf(s, me, kind, body, ctx.now(), built.dateIsToday);
     if (alike) {
       const who = alike.actor === me ? "you" : nameOf(s, alike.actor);
       notes.warn.push(`it looks like #${alike.seq}, already recorded by ${who}`);
-      notes.other.push(`LOOKS THE SAME as #${alike.seq}, recorded by ${who} ${minutesAgo(alike.ts)}: ${entryLine(s, alike)}. Save this one only if the person says it is another one.`);
+      notes.other.push(`LOOKS THE SAME as #${alike.seq}, recorded by ${who} ${minutesAgo(alike.ts)}: ${entryLine(s, alike, undefined, byPasskey)}. Save this one only if the person says it is another one.`);
     }
     return {
       draft: kind === "expense" ? { type: "expense", body: body as ExpenseBody } : { type: "payment", body: body as PaymentBody },
       notes,
       tokenOf: alike ? { body: tokenBody(body, built.timeIsNow, built.auto), alike: alike.seq } : tokenBody(body, built.timeIsNow, built.auto),
-      ...(asToday ? { asToday } : {}),
       ...(built.autoTo ? { autoTo: built.autoTo } : {}),
-      preview: (state, after) => entryPreview(state, after, kind, body, notes, duplicateOf(state, me, kind, body, ctx.now(), built.autoTo, asToday)),
+      preview: (state, after) => entryPreview(state, after, kind, body, notes, duplicateOf(state, me, kind, body, ctx.now(), built.autoTo)),
       done: (state, event) => recorded(state, event, notes, !built.dateIsToday),
     };
   }
@@ -1363,7 +1359,7 @@ function groupTools(ctx: McpContext): ToolSet {
   function duplicateGuard(kind: "expense" | "payment", allow: boolean | undefined) {
     return (latest: State, plan: Plan) => {
       if (allow) return;
-      const dup = duplicateOf(latest, me, kind, plan.draft.body as ExpenseBody | PaymentBody, ctx.now(), plan.autoTo, plan.asToday);
+      const dup = duplicateOf(latest, me, kind, plan.draft.body as ExpenseBody | PaymentBody, ctx.now(), plan.autoTo);
       if (dup) throw alreadySaved(latest, dup.seq, dup.ts, { entry: rowData(latest, dup) }, true);
     };
   }
@@ -1491,7 +1487,11 @@ function groupTools(ctx: McpContext): ToolSet {
         (s): Plan => {
           const built = buildCash(s, me, args, ctx.now());
           const { body, notes } = built;
-          const asToday = built.dateIsToday ? { ...(built.zone ? { zone: built.zone } : {}) } : undefined;
+          const near = !args.allow_duplicate && built.dateIsToday && !cashDuplicateOf(s, body, ctx.now()) ? cashDuplicateOf(s, body, ctx.now(), 1) : undefined;
+          if (near) {
+            notes.warn.push(`it looks like cash source #${near.seq}, recorded ${minutesAgo(near.ts)} for the day before`);
+            notes.other.push(`LOOKS THE SAME as cash source #${near.seq}, recorded ${minutesAgo(near.ts)} and dated ${near.body.date}. Save this one only if the person says it is another one.`);
+          }
           const drew = body.replaces !== undefined ? drawsOn(s, body.replaces) : [];
           const lines = cashLines(s, body, notes, drew);
           const drewData = drew.map((d) => ({ seq: d.entry.seq, amount: d.amt }));
@@ -1499,9 +1499,8 @@ function groupTools(ctx: McpContext): ToolSet {
             draft: { type: "cash", body },
             notes,
             lines,
-            ...(asToday ? { asToday } : {}),
             preview: (st) => {
-              const dup = cashDuplicateOf(st, body, ctx.now(), asToday);
+              const dup = cashDuplicateOf(st, body, ctx.now());
               const warning = dup
                 ? [`WARNING: same as cash source #${dup.seq}, recorded ${minutesAgo(dup.ts)}. Saving needs allow_duplicate: true (only if it really is a second one).`]
                 : [];
@@ -1528,7 +1527,7 @@ function groupTools(ctx: McpContext): ToolSet {
         },
         (latest, plan) => {
           if (args.allow_duplicate) return;
-          const dup = cashDuplicateOf(latest, plan.draft.body as CashBody, ctx.now(), plan.asToday);
+          const dup = cashDuplicateOf(latest, plan.draft.body as CashBody, ctx.now());
           if (dup) throw alreadySaved(latest, dup.seq, dup.ts, { entry: cashLotData(latest, dup) }, true);
         },
       ),
@@ -1665,7 +1664,7 @@ function groupTools(ctx: McpContext): ToolSet {
               const before = describeSeq(st, n);
               const which = last ? `\nYour newest ${newest ? "live " : ""}entry, logged ${ago(logged.ts)}.` : "";
               const note = correction ? `\nNote: ${correction}.` : "";
-              return { text: `PREVIEW (not saved yet): void\n${before.line}${which}${note}\nReason: ${reason}`, data: { status: "preview", void: body, entry: before.data } };
+              return { text: `PREVIEW (not saved yet): void\n${before.line}${which}${note}\nReason: ${said(reason)}`, data: { status: "preview", void: body, entry: before.data } };
             },
           };
         },
@@ -1787,7 +1786,7 @@ function groupTools(ctx: McpContext): ToolSet {
         const autoTo = !args.in_currency && !args.each_currency && main && (perCurrency.length > 1 || single) ? main.currency : undefined;
         let allInOne = false;
         if (args.in_currency || autoTo) {
-          const to = args.in_currency ? currencyOf(args.in_currency, "in_currency") : autoTo!;
+          const to = args.in_currency ? codeOf(args.in_currency, "in_currency") : autoTo!;
           const extra = viewRatesOf(to, args.rates);
           // the market rate of each entry's own day fills in ONLY where no rate was given here; an entry's own recorded
           // rate always wins (core/convert.ts: the same rates, conversion and "nothing converts" rule as the dashboard)
@@ -1941,7 +1940,7 @@ function groupTools(ctx: McpContext): ToolSet {
         /** logged, voided or replaced at or after `since` (ISO times compare as text) */
         const fresh = (ts: string, voided: Voided | null) => since === undefined || ts >= since || (voided !== null && voided.ts >= since);
         if (args.rates?.length && !args.in_currency) throw new InputError("rates only work with in_currency.");
-        const viewTo = args.in_currency ? currencyOf(args.in_currency, "in_currency") : undefined;
+        const viewTo = args.in_currency ? codeOf(args.in_currency, "in_currency") : undefined;
         const viewRates = viewTo ? viewRatesOf(viewTo, args.rates) : {};
         // the market tables of the days on this page (filled in once the page is known)
         let tables: DayTables | undefined;
@@ -3028,7 +3027,7 @@ function noteLine(n: ReturnType<typeof noteRows>[number]): string {
   const parties = n.together ? ` (parties: ${n.together.length ? n.together.map((p) => p.names.join(" + ")).join(" · ") : "none"})` : "";
   const main = n.main_currency !== undefined ? ` (main currency: ${n.main_currency})` : "";
   const by = n.said_by_name !== undefined ? `note added by ${n.by_name}, said by ${n.said_by_name}` : `note by ${n.by_name}`;
-  return `#${n.seq} ${n.at.slice(0, 10)} · ${by}: ${n.text}${parties}${main}`;
+  return `#${n.seq} ${n.at.slice(0, 10)} · ${by}: ${said(n.text)}${parties}${main}`;
 }
 
 /** Kinds on live expenses, compared ASCII case-insensitively (first spelling kept), most used first. */

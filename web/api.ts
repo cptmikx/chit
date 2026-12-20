@@ -248,7 +248,10 @@ export async function postEvent(group: string, viewKey: string, event: SignedEve
     },
     "save the entry",
   );
-  return { head: asHead(body.head), device: asDevice(body.device) };
+  const head = asHead(body.head);
+  // a login page or a proxy can answer 200 too: only the record's own word for it counts as saved
+  if (!head || head.seq < event.seq) throw new ApiError(502, "The server's answer couldn't be read.");
+  return { head, device: asDevice(body.device) };
 }
 
 /** How this phone may create a group: the server's create key (the owner's /new#<key> link), or a one-time create
@@ -272,7 +275,7 @@ export async function createTab(event: SignedEvent, viewKey: string, once: boole
   } catch {
     // not JSON
   }
-  if (res.ok) return asDevice(body.device);
+  if (res.ok) return created(body);
   const msg = typeof body.error === "string" ? body.error : "";
   const code = typeof body.code === "string" ? body.code : undefined;
   const have = res.status === 409 && code === "have_tab" ? asTabs(body.tabs) : null;
@@ -298,6 +301,12 @@ export async function createGroup(auth: CreateAuth, event: SignedEvent, viewKey:
     },
     "create the group",
   );
+  return created(body);
+}
+
+/** The server's yes to a new record names its head; any other 200 (a login page, a proxy) is no answer. */
+function created(body: Json): LinkedDevice | null {
+  if (!asHead(body.head)) throw new ApiError(502, "The server's answer couldn't be read. Try again.");
   return asDevice(body.device);
 }
 
