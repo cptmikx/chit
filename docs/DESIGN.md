@@ -14,9 +14,10 @@ dashboard ◀── all events ── re-verifies every signature and the chain 
 
 ## Principles, most important first
 
-1. **Records can never be lost.** Append-only events: an event row is never updated or deleted (in the record's
+1. **Nothing in the record is rewritten.** Append-only events: an event row is never updated or deleted (in the record's
    database the only UPDATE marks a create code as used, in `create_codes`); and every browser that opens the dashboard keeps its own copy
-   of the full chain where the browser allows it (and can download it).
+   of the full chain where the browser allows it (and can download it). That copy is best effort: keep a backup of the
+   server's database too.
 2. **No balance changes without an appended record.** Balances are never stored: they are computed from the events,
    on the server and again in each browser. (A total shown in one currency also uses market rate tables for entries
    with no rate of their own; those tables are not part of the record.)

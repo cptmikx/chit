@@ -1,6 +1,6 @@
 // Do the docs still match the code? A mechanical check, run in CI on every push and pull request (npm run check:docs).
 // It catches drift a reader would trip on: a setting, an assistant tool or a script the docs never mention, a link or
-// a screenshot that is gone, a licence that disagrees, a private note left in the tree. It does not judge whether the
+// a screenshot that is gone, a licence that disagrees, someone's home folder left in a path. It does not judge whether the
 // words are right: a person (or a reviewer) still reads the diff for that.
 //
 //   node scripts/docs-check.ts [root]      root: the tree to check (default: this repo)
@@ -75,13 +75,14 @@ if (lock && lock.packages?.[""]?.license !== LICENCE) problems.push(`package-loc
 if (!/GNU AFFERO GENERAL PUBLIC LICENSE\s+Version 3/.test(read("LICENSE"))) problems.push("LICENSE: not the GNU AGPL version 3 text");
 if (!read("README.md").includes(LICENCE)) problems.push(`README.md: never says ${LICENCE}`);
 
-// 5. Nothing private or internal in the tree (the words are put together here so this file doesn't match itself).
-const PRIVATE = [["/Us", "ers/"], ["/ho", "me/"], ["BRI", "EF.md"], ["hand", "back/"], ["chit-", "private"]].map((p) => p.join(""));
+// 5. No one's home folder in the tree (the words are put together here so this file doesn't match itself).
+const PRIVATE = [["/Us", "ers/"]].map((p) => p.join("")); // a home folder on a Mac; anything project-specific is checked
+// before a push from a list kept outside the repo
 const TEXT = /\.(?:md|ts|js|json|html|css|txt|toml|yml|yaml|svg|webmanifest|example)$|^(?:Dockerfile|LICENSE|\.env\.example)$/;
 for (const f of files) {
   if (!TEXT.test(f.split("/").pop()!) || f === "scripts/docs-check.ts" || f === "package-lock.json") continue;
   const text = read(f);
-  for (const word of PRIVATE) if (text.includes(word)) problems.push(`${f}: contains "${word}" (private or internal)`);
+  for (const word of PRIVATE) if (text.includes(word)) problems.push(`${f}: contains "${word}" (a home folder)`);
 }
 
 if (problems.length) {

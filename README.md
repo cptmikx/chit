@@ -57,7 +57,7 @@ Also in the box:
   until you tap "Notify me" (a phone the server doesn't know as yours asks for your passkey once); your other groups
   then follow on a phone it knows, and each can be turned off.
 - **Tick off what you've seen.** A private mark in History, the same on each of your devices. The others in the
-  group never see it; the server keeps it, outside the record, so whoever runs the server could.
+  group never see it. With tick sync on, the server keeps it, outside the record, so whoever runs the server could.
 - **Ways to pay, and asking for it.** List your Revolut tag, IBAN or USDC address, signed by your passkey. "Ask to pay"
   tells the person who owes you, with your details ready to copy. Chit never moves money itself, and "paid" means someone
   said so.
