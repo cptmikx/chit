@@ -1285,12 +1285,18 @@ async function stepD(ctx: Ctx, s: Seen): Promise<void> {
     check(/^Tick off until .+, \d{1,2} [A-Z][a-z]{2}( \d{4})?$/.test(label), "each tick is a real button, named 'Tick off until <row>, <day>'", label);
     const TOPS = "Object.fromEntries([...document.querySelectorAll('.history-sec .trow')].map((w) => { const b = w.getBoundingClientRect(); return [w.dataset.seq, [Math.round(b.top + scrollY), Math.round(b.height)]]; }))";
     const tops0 = await ana.eval<Json>(TOPS);
+    const ON_SCREEN = `Math.round(document.querySelector('.trow[data-seq="${third}"]').getBoundingClientRect().top)`;
+    const seen0 = await ana.eval<number>(ON_SCREEN);
     await ana.tap(`.trow[data-seq="${third}"] > .tick`);
     const rows1 = await ana.waitFor<Array<{ seq: number; ticked: boolean }>>(`(() => { const r = ${TICK_ROWS}; return r[2] && r[2].ticked ? r : null; })()`, "the rows to be ticked off");
     check(!rows1[0]!.ticked && !rows1[1]!.ticked && rows1.slice(2).every((r) => r.ticked), "the tapped row and every row below it are ticked off; the two above are not", rows1);
     check(!(await ana.eval<boolean>("!!document.querySelector('.history-sec details.ent[open]')")), "ticking opens no card");
     const tops1 = await ana.eval<Json>(TOPS);
-    check(same(tops1, tops0), "the list stands still: every row keeps its place and height when rows are ticked off", { before: tops0, after: tops1 });
+    const seen1 = await ana.eval<number>(ON_SCREEN);
+    // the seen line has a gap of its own now, so rows under it move down the page; the page scrolls with them, so the
+    // row under the finger stays where it was on screen, and no row changes height
+    const heights = (t: Json) => Object.fromEntries(Object.entries(t).map(([k, v]) => [k, (v as number[])[1]]));
+    check(Math.abs(seen1 - seen0) <= 1 && same(heights(tops1), heights(tops0)), "the tapped row stays where it was on screen, and every row keeps its height, when rows are ticked off", { seen0, seen1, before: tops0, after: tops1 });
     const greyed = await ana.waitFor<string>("(() => { const e = document.querySelector('.history-sec .trow.ticked > .entry'); const c = e ? getComputedStyle(e).backgroundColor : ''; return /, 0\\)$|transparent/.test(c) ? c : null; })()", "a ticked card to settle into grey");
     check(!!greyed, "after the first tick the ticked cards are grey", greyed);
     // the announcement follows the toast by a short timer: wait for it, not for a fixed time (a busy machine is slower)

@@ -1085,7 +1085,7 @@ details.slip-group > .ent-face::after { content: none; }
 
 /* "You've seen up to here": a pencil tick, the words, then a pencil line drawn by hand to the edge (a day is only a
    small label: the line is the one rule in the list) */
-.seen-line { position: relative; z-index: 2; top: -5px; display: flex; align-items: center; height: 0; margin: 0; pointer-events: none; color: var(--pencil); font-size: 13px; font-weight: 700; letter-spacing: 0; }
+.seen-line { position: relative; z-index: 2; display: flex; align-items: center; height: 22px; margin: 0; pointer-events: none; color: var(--pencil); font-size: 13px; font-weight: 700; letter-spacing: 0; }
 .seen-tab { flex: none; display: inline-flex; align-items: center; height: 20px; margin-left: 16px; padding: 0 8px 0 6px; border-radius: 999px; background: var(--bg); }
 .seen-tick { flex: none; width: 16px; height: 16px; overflow: visible; }
 .seen-tick path { stroke-width: 2.6; }
@@ -1096,10 +1096,8 @@ details.slip-group > .ent-face::after { content: none; }
 .seen-line.draw { animation: seen-in var(--settle-ms) ease-out both; }
 @keyframes seen-in { from { opacity: 0; } }
 @keyframes pencil { from { stroke-dashoffset: 1; } }
-/* the list's gap after the line is taken back by what follows it: with the line or without, no row moves */
-.seen-line + .trow { margin-top: -10px; }
-.slips > .seen-line { top: -11px; }
-.slips > .seen-line + .day { margin-top: -22px; }
+/* in a gap of its own between two rows (the list's 10 px each side); between two days, the days' wider gap is cut back */
+.slips > .seen-line { margin: -10px 0; }
 .slips > .seen-line .seen-tab { margin-left: 0; padding-left: 4px; }
 
 /* History's line: the title, and while rows wait, "Tick off all N" at its end (on a phone it takes the reading hint's

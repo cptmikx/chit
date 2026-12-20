@@ -3805,7 +3805,7 @@ class Dashboard {
   }
 
   private seenLineEl(): HTMLElement {
-    // on the seam between two rows, taking no room of its own: it can move without moving them
+    // between two rows, in a gap of its own, so it never sits on a card's edge
     return h("p", "seen-line", h("span", "seen-tab", pencilTick("seen-tick"), h("span", "seen-l", "You've seen up to here")), pencilLine());
   }
 
