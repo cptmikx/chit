@@ -3431,6 +3431,7 @@ class Dashboard {
     const kids: Node[] = this.histHead(line);
     const alone = rows.length ? this.syncLine() : null;
     if (alone) kids.push(alone);
+    if (rows.length && this.ticksUnkept) kids.push(h("p", { class: "muted small", attrs: { role: "status" } }, "This browser isn't keeping your ticks: its storage is full or turned off."));
     // a new group: the same start as Balances had (add the first expense), never a blank list
     if (!st.entries.length) kids.push(this.firstRun(me));
     if (list.length) {
