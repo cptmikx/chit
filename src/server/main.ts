@@ -59,7 +59,7 @@
  *                   The contact claim pushes carry is PUBLIC_ORIGIN, never an email. Never logged; changing it makes
  *                   every phone turn notifications on again.
  */
-import { existsSync } from "node:fs";
+import { existsSync, realpathSync } from "node:fs";
 import type { Server } from "node:http";
 import { fileURLToPath } from "node:url";
 import { createApp, type AppOptions } from "./http.ts";
@@ -375,7 +375,9 @@ async function main(): Promise<void> {
   process.once("SIGINT", stop);
 }
 
-if (import.meta.main) {
+// started as the program, not imported by a test. Not import.meta.main: Node 24.2 says false there for a .ts file, and
+// the server would end at once without a word.
+if (process.argv[1] !== undefined && realpathSync(process.argv[1]) === fileURLToPath(import.meta.url)) {
   main().catch((error: unknown) => {
     process.stderr.write(`chit failed to start: ${error instanceof Error ? error.message : "unknown error"}\n`);
     process.exit(1);
