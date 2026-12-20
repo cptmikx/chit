@@ -6,7 +6,7 @@ import { applyEvent } from "../src/core/chain.ts";
 import { b64, canonical, sha256, utf8 } from "../src/core/codec.ts";
 import { ApiError, getEvents } from "./api.ts";
 import { loadCopy, saveCopy, within } from "./localcopy.ts";
-import { loadGroup, saveGroup } from "./store.ts";
+import { loadGroup, saveGroup, type GroupStore } from "./store.ts";
 
 export function describeError(err: unknown): string {
   if (err instanceof Error) {
@@ -147,6 +147,8 @@ export class GroupData {
 
   /** Fetch everything and check it; compare with this phone's copy. Throws only when there is nothing to show. */
   async loadAll(onProgress?: (done: number, total: number) => void): Promise<void> {
+    // read before asking the server: another tab of this browser may see a newer entry while this one is still checking
+    const seen = loadGroup(this.group)?.head;
     const localP = loadCopy(this.group);
     let server: SignedEvent[] | null = null;
     // the server's chain, checked page by page as it arrived
@@ -194,7 +196,7 @@ export class GroupData {
         return;
       }
     }
-    await this.adopt(serverFold, false);
+    await this.adopt(serverFold, false, seen);
     if (this.ok) this.keepCopy();
   }
 
@@ -207,12 +209,12 @@ export class GroupData {
   }
 
   /** Show a folded chain (what checked out, and where it stopped checking out). */
-  private async adopt(r: Folded, own: boolean): Promise<void> {
+  private async adopt(r: Folded, own: boolean, seen?: GroupStore["head"]): Promise<void> {
     this.state = r.state;
     this.events = r.events;
     this.hashes = r.hashes;
     this.failure = r.failure ? `Entry #${r.failure.seq} doesn't check out: ${r.failure.message}` : null;
-    await this.checks(own);
+    await this.checks(own, seen);
   }
 
   /** Save the verified chain on this phone, in the background. */
@@ -247,7 +249,8 @@ export class GroupData {
     this.keepCopy();
   }
 
-  private async checks(own: boolean): Promise<void> {
+  /** `seen`: the head this phone knew when the server was asked. */
+  private async checks(own: boolean, seen?: GroupStore["head"]): Promise<void> {
     this.fork = null;
     const st = this.state;
     if (!st) {
@@ -264,7 +267,6 @@ export class GroupData {
       return;
     }
     if (own) return;
-    const seen = loadGroup(this.group)?.head;
     if (seen && typeof seen.seq === "number" && typeof seen.hash === "string") {
       if (seen.seq <= this.hashes.length) {
         if (this.hashes[seen.seq - 1] !== seen.hash) {
@@ -274,7 +276,9 @@ export class GroupData {
         this.fork = `History was cut: this phone saw ${seen.seq} entries, the server now has ${this.hashes.length}.`;
       }
     }
-    if (!this.failure && !this.fork) this.saveHead();
+    if (this.failure || this.fork) return;
+    // what another tab saw meanwhile is newer: it stays
+    if ((loadGroup(this.group)?.head?.seq ?? 0) <= st.head.seq) this.saveHead();
   }
 
   saveHead(): void {

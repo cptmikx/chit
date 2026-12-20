@@ -2,6 +2,7 @@
 // server: what comes over, for whom, and what never leaves the list. Fixture people: Ana, Ben, Cy, Dana.
 import { beforeEach, test } from "node:test";
 import assert from "node:assert/strict";
+import { makeGroup } from "./helpers.ts";
 
 const kept = new Map<string, string>();
 const storage = {
@@ -203,4 +204,23 @@ test("a tab the server no longer opens leaves the list only when nothing here ev
   assert.equal(dropIfGone(g(), data(true, 1, 1)), true);
   assert.equal(loadGroup(DANA.group), null);
   assert.equal(dropIfGone({ group: TRIP, viewKey: "v", name: "Trip", store: loadGroup(TRIP)! } as any, data(true, 1, 1)), false, "a group never");
+});
+
+test("another tab of this browser sees a newer entry while this one still checks: no alarm, and its mark stays", async () => {
+  const g = await makeGroup();
+  await g.expense(g.admin, { desc: "Taxi", date: "2026-12-19", currency: "EUR", total: 1200, paid: [{ m: "m1", amt: 1200 }], owed: [{ m: "m1", amt: 1200 }] });
+  const ahead = { seq: 3, hash: "h".repeat(43) };
+  const open = async () => {
+    const d = new GroupData(g.group, g.viewKey);
+    await d.loadAll();
+    return d;
+  };
+  answer = () => {
+    saveGroup(g.group, { view_key: g.viewKey, head: ahead });
+    return json({ events: g.events, head: null, more: false });
+  };
+  assert.equal((await open()).fork, null);
+  assert.deepEqual(loadGroup(g.group)!.head, ahead);
+  // known before the server was asked: then entries are missing
+  assert.match((await open()).fork ?? "", /History was cut: this phone saw 3 entries, the server now has 2/);
 });
