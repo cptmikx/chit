@@ -11,7 +11,7 @@ import { button, h, icon, replaceKids, setStatus, statusLine, type Kid } from ".
 import { GroupData, describeError } from "./groupdata.ts";
 import { cleanInput, laterIso } from "./links.ts";
 import { passkeyErrorMessage, passkeyProblem, signWithPasskey } from "./passkey.ts";
-import { alsoNamed, doneLine, picksFor, pickLine, placeOf, saveLine, sameWays, startWays, type Chosen, type Outcome, type Place } from "./pay-all.ts";
+import { alsoNamed, doneLine, picksFor, pickLine, placeOf, saveLine, settleUnsure, startWays, sameWays, type Chosen, type Outcome, type Place } from "./pay-all.ts";
 import { listAll, loadGroup } from "./store.ts";
 
 /** "Base", "Ethereum": a network's name as people say it. */
@@ -24,8 +24,15 @@ const WAY_KINDS: ReadonlyArray<{ id: string; label: string }> = [{ id: "revolut"
 type Known = ReturnType<typeof listAll>[number];
 /** The person cancelled a passkey check, or let it time out: the ones after it aren't asked for. */
 class Stopped extends Error {}
-/** Signed and sent, but the answer was lost and the record couldn't be asked: it may be in there. */
-class Unconfirmed extends Error {}
+/** Signed and sent, but the answer was lost and the record couldn't be asked: it may be in there (`sent`: where, and
+ * its hash, to look for it later). */
+class Unconfirmed extends Error {
+  sent: { seq: number; hash: string };
+  constructor(message: string, sent: { seq: number; hash: string }) {
+    super(message);
+    this.sent = sent;
+  }
+}
 type Said = { kind: "busy" | "ok" | "error"; text: string };
 
 /** Who this device is in each record it knows: when it changes (signed in or out, here or in another window), the
@@ -87,9 +94,10 @@ export function waysSpot(): HTMLElement {
     draw();
     s.who = who();
     const all = listAll().sort((a, b) => Number(!!a.store.tab) - Number(!!b.store.tab));
-    const places: Place[] = [];
-    for (let i = 0; i < all.length; i += 4) places.push(...(await Promise.all(all.slice(i, i + 4).map(look))));
-    s.known = new Map(all.map((g) => [g.group, g]));
+    const looked: Array<{ place: Place; known: Known | null }> = [];
+    for (let i = 0; i < all.length; i += 4) looked.push(...(await Promise.all(all.slice(i, i + 4).map(look))));
+    const places = looked.map((x) => x.place);
+    s.known = new Map(looked.flatMap((x) => (x.known ? [[x.known.group, x.known] as const] : [])));
     s.places = places;
     if (!s.loaded) {
       const start = startWays(places);
@@ -105,16 +113,19 @@ export function waysSpot(): HTMLElement {
     recheck();
   };
   let restarted = false;
-  /** Signed in or out somewhere meanwhile (here or in another window): what was typed, ticked and said was for who
-   * this device was before, so it all starts again from the records. */
-  const recheck = () => {
-    if (!s.loaded || s.saving || s.loading || who() === s.who) return;
+  /** What was typed, ticked and said was for who this device was before: it all starts again from the records. */
+  const reset = () => {
     s.loaded = false;
     s.adding = false;
     s.mine = [];
     s.draft = [];
     s.chosen.clear();
     s.said.clear();
+  };
+  /** Signed in or out somewhere meanwhile (here or in another window). */
+  const recheck = () => {
+    if (!s.loaded || s.saving || s.loading || who() === s.who) return;
+    reset();
     restarted = true;
     void load();
   };
@@ -189,31 +200,52 @@ export function waysSpot(): HTMLElement {
   });
   f.save.addEventListener("click", () => void saveAll());
 
-  /** One place, from its record as it is now. A record this device has no one in isn't asked for: nothing can be saved
-   * there from here, and its key stays on this device. */
-  async function look(g: Known): Promise<Place> {
+  /** One place, from its record as it is now, and who this device is there. That is read again right before (another
+   * window may have signed out meanwhile); a record it has no one in isn't asked for: nothing can be saved there from
+   * here, and its key stays on this device. */
+  async function look(g: Known): Promise<{ place: Place; known: Known | null }> {
     const at = { group: g.group, name: g.name, tab: !!g.store.tab };
-    const me = g.store.me ?? null;
-    if (!me) return placeOf(at, null, false, null);
-    const data = new GroupData(g.group, g.viewKey);
+    const store = loadGroup(g.group);
+    const me = store?.me ?? null;
+    if (!store || !me) return { place: placeOf(at, null, false, null), known: null };
+    const known: Known = { ...g, viewKey: store.view_key, store };
+    const data = new GroupData(g.group, store.view_key);
     data.known = true;
     try {
       await data.loadAll();
     } catch {
-      return placeOf(at, null, false, me);
+      return { place: placeOf(at, null, false, me), known };
     }
-    return placeOf(at, data.offline ? null : data.state, data.ok, me);
+    return { place: placeOf(at, data.offline ? null : data.state, data.ok, me), known };
+  }
+
+  /** A write whose answer was lost, held against its record looked at again; null: it couldn't be (nor where this
+   * device has no one any more). */
+  async function settle(group: string, sent: { seq: number; hash: string }, ways: PayWay[]): Promise<"saved" | "has" | "failed" | null> {
+    const g = loadGroup(group);
+    if (!g?.me) return null;
+    const data = new GroupData(group, g.view_key);
+    data.known = true;
+    try {
+      await data.loadAll();
+    } catch {
+      return null;
+    }
+    if (data.offline || !data.ok || !data.state) return null;
+    const m = data.state.members.find((x) => x.id === g.me!.member);
+    return settleUnsure(sent, data.hashes, m?.pay_to?.ways ?? [], ways);
   }
 
   /** Sign the list in one place, on its record as it is right now: "saved", or "same" when it has it already. */
   async function saveIn(p: Place, ways: PayWay[], step: (t: string) => void): Promise<"saved" | "same"> {
     const was = s.known.get(p.group);
-    // who this device is there, read again: the one the list was drawn for, or nothing is signed
-    const still = () => {
+    // who this device is there, read again: the one the list was drawn for, or nothing is signed (or, once signed,
+    // sent)
+    const still = (signed = false) => {
       const now = loadGroup(p.group);
       const me = was?.store.me;
       if (!was || !me || !now?.me || now.view_key !== was.viewKey || now.me.member !== me.member || now.me.cred !== me.cred) {
-        throw new Error("Who you are there changed on this device meanwhile, so nothing was signed. Look again.");
+        throw new Error(signed ? "Who you are there changed on this device while you were signing, so nothing was sent there." : "Who you are there changed on this device meanwhile, so nothing was signed. Look again.");
       }
       return now.me;
     };
@@ -258,11 +290,15 @@ export function waysSpot(): HTMLElement {
     }
     step("Saving…");
     try {
-      await data.send(signed, st, next, () => postEvent(p.group, viewKey, signed));
+      // the prompt can stay open a while: still the same person here, right before it is sent
+      await data.send(signed, st, next, () => {
+        still(true);
+        return postEvent(p.group, viewKey, signed);
+      });
     } catch (err) {
       if (err instanceof StaleError) throw new Error("Something was added there while you were signing, so this one wasn't. Save again for it.");
       // the answer lost, and the record couldn't be asked after it
-      if (data.pullError && data.unsure.some((u) => u.event === signed)) throw new Unconfirmed(describeError(err));
+      if (data.pullError && data.unsure.some((u) => u.event === signed)) throw new Unconfirmed(describeError(err), { seq: signed.seq, hash: next.head.hash });
       throw err;
     }
     return "saved";
@@ -271,6 +307,9 @@ export function waysSpot(): HTMLElement {
   async function saveAll(): Promise<void> {
     // a second tap while it saves (or looks again after) does nothing; a way half typed is added or cancelled first
     if (s.saving || s.loading || !s.loaded || s.adding) return;
+    // signed in or out somewhere since the list was drawn: it starts again first
+    if (who() !== s.who) return recheck();
+    const was = s.who;
     const on = picksFor(s.places, s.draft, s.mine, s.chosen).filter((p) => p.ticked);
     if (!on.length) return setStatus(f.status, "error", "Tick at least one group or tab.");
     const problem = passkeyProblem();
@@ -286,7 +325,7 @@ export function waysSpot(): HTMLElement {
     s.said.clear();
     setStatus(f.status, "busy", `Saving to ${on.length === 1 ? "1 place" : `${on.length} places`}, one at a time…`);
     draw();
-    const done: Array<{ place: Place; outcome: Outcome }> = [];
+    const done: Array<{ place: Place; outcome: Outcome; sent?: { seq: number; hash: string } }> = [];
     let stopped = false;
     for (const p of on) {
       const say = (kind: Said["kind"], text: string) => {
@@ -306,25 +345,34 @@ export function waysSpot(): HTMLElement {
         say("ok", r === "same" ? "Had these already: nothing to sign." : "Saved.");
       } catch (err) {
         stopped = err instanceof Stopped;
-        done.push({ place: p.place, outcome: err instanceof Unconfirmed ? "unsure" : "failed" });
+        done.push(err instanceof Unconfirmed ? { place: p.place, outcome: "unsure", sent: err.sent } : { place: p.place, outcome: "failed" });
         say("error", describeError(err));
       }
     }
-    // still saving while each record is looked at again: one whose answer was lost may turn out saved (what each
-    // record says now stands beside what was said, drawn below)
+    // who this device is changed while saving: nothing typed, ticked or said is carried over to whoever it is now
+    const moved = who() !== was;
+    if (moved) reset();
+    // a box ticked by hand counted for this save: where it was saved, the next list ticks it as the person's own
+    else for (const d of done) if ((d.outcome === "saved" || d.outcome === "same") && s.chosen.get(d.place.group)?.on) s.chosen.delete(d.place.group);
+    // still saving while each record is looked at again (what each says now stands beside what was said)
     await load();
+    // one whose answer was lost: saved only when its own entry is in the record
     for (const d of done) {
-      const now = s.places.find((x) => x.group === d.place.group);
-      if (d.outcome === "unsure" && now && !now.out && sameWays(now.ways, ways)) {
-        d.outcome = "saved";
-        s.said.set(d.place.group, { kind: "ok", text: "Saved: the record has it." });
-      }
+      if (d.outcome !== "unsure" || !d.sent) continue;
+      const r = await settle(d.place.group, d.sent, ways);
+      if (!r) continue;
+      d.outcome = r;
+      if (moved) continue;
+      s.said.set(
+        d.place.group,
+        r === "saved" ? { kind: "ok", text: "Saved: the record has it." } : r === "has" ? { kind: "ok", text: "Has them now (maybe from another device)." } : { kind: "error", text: "Not saved: the answer was lost, and the record doesn't have it. Save again for it." },
+      );
     }
-    if (done.some((d) => d.outcome === "saved" || d.outcome === "same")) s.mine.push(ways);
+    if (!moved && done.some((d) => d.outcome === "saved" || d.outcome === "same")) s.mine.push(ways);
     s.saving = false;
     f.save.removeAttribute("aria-busy");
     const line = doneLine(done);
-    setStatus(f.status, line.ok ? "ok" : "error", line.text);
+    setStatus(f.status, line.ok && !moved ? "ok" : "error", moved ? `${line.text} Who you are on this device changed meanwhile, so the list starts again from your records.` : line.text);
     live.textContent = "";
     draw();
     // Save gone with nothing left to save (and the focus with it): the outcome is where it goes
@@ -332,6 +380,8 @@ export function waysSpot(): HTMLElement {
       f.status.tabIndex = -1;
       f.status.focus({ preventScroll: true });
     }
+    // signed in or out during the last look
+    recheck();
   }
 
   function draw(): void {

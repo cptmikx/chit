@@ -82,14 +82,14 @@ export interface Chosen {
 /** Each place against the list in the form (`draft`), the person's own lists (`mine`: the one the form started from,
  * and each saved from it since, so a place a save missed is still theirs to retry), and the boxes the person ticked or
  * unticked by hand (`chosen`, by group): unticked stays so; ticked holds only while the place has the ways it had then
- * (other ways since: asked again, never overwritten unseen). */
+ * (other ways since, whatever they are: unticked until ticked again, never overwritten unseen). */
 export function picksFor(places: readonly Place[], draft: readonly PayWay[], mine: ReadonlyArray<readonly PayWay[]>, chosen: ReadonlyMap<string, Chosen>): Pick[] {
   return places.map((place) => {
     const kind: Kind = place.out ? "out" : !place.ways.length && !place.at ? "none" : sameWays(place.ways, draft) ? "same" : mine.some((m) => sameWays(place.ways, m)) ? "before" : "other";
     // the record refuses a list it has already (none, and an empty form, too)
     const can = kind !== "out" && !sameWays(place.ways, draft);
     const c = chosen.get(place.group);
-    const hand = !c ? undefined : !c.on ? false : sameWays(c.ways, place.ways) ? true : undefined;
+    const hand = c ? c.on && sameWays(c.ways, place.ways) : undefined;
     return { place, kind, can, ticked: can && (hand ?? (kind === "none" || kind === "before")) };
   });
 }
@@ -133,22 +133,32 @@ export function alsoNamed(p: Place, all: readonly Place[]): string {
  * - same: had the list already, nothing signed
  * - unsure: signed and sent, the answer lost and the record not reachable to ask
  * - failed: not saved (said why)
+ * - has: the answer lost, and the record has the list but not this entry (set some other way, maybe another device)
  * - skipped: not asked, after a cancelled passkey check
  */
-export type Outcome = "saved" | "same" | "unsure" | "failed" | "skipped";
+export type Outcome = "saved" | "same" | "unsure" | "has" | "failed" | "skipped";
+
+/** A write whose answer was lost, held against its record looked at again (`hashes`: the record's entry hashes;
+ * `there`: the person's ways in it now): saved only when its own entry is in there; the same ways without it were set
+ * some other way; neither: it didn't get in. */
+export function settleUnsure(sent: { seq: number; hash: string }, hashes: readonly string[], there: readonly PayWay[], ways: readonly PayWay[]): "saved" | "has" | "failed" {
+  if (hashes[sent.seq - 1] === sent.hash) return "saved";
+  return sameWays(there, ways) ? "has" : "failed";
+}
 
 /** The line under the list once saving is done: each kind counted or named, never one for another. */
 export function doneLine(done: ReadonlyArray<{ place: Place; outcome: Outcome }>): { ok: boolean; text: string } {
   if (done.every((d) => d.outcome === "saved")) return { ok: true, text: done.length === 1 ? "Saved there." : `Saved in all ${done.length}.` };
   const named = (o: Outcome) => done.filter((d) => d.outcome === o).map((d) => (d.place.tab ? `your tab with ${d.place.name}` : d.place.name));
   const saved = named("saved").length;
-  const [same, unsure, failed, skipped] = (["same", "unsure", "failed", "skipped"] as const).map(named);
+  const [same, has, unsure, failed, skipped] = (["same", "has", "unsure", "failed", "skipped"] as const).map(named);
   const ok = !unsure!.length && !failed!.length && !skipped!.length;
   return {
     ok,
     text: [
       saved ? `Saved in ${saved}.` : "",
       same!.length ? `Had them already: ${same!.join(", ")}.` : "",
+      has!.length ? `Has them now, maybe from another device: ${has!.join(", ")}.` : "",
       unsure!.length ? `Not confirmed: ${unsure!.join(", ")}.` : "",
       failed!.length ? `Not saved: ${failed!.join(", ")}.` : "",
       skipped!.length ? `Not asked: ${skipped!.join(", ")}.` : "",
