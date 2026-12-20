@@ -12,7 +12,9 @@
 //   t11 (run before t10) the assistant's own link, opened in another browser of Ana's: one signature, the assistant can
 //       log at once; "Find my tabs" brings it to her phone; a second one with the same friend is never made by accident
 //   t10 both switches off: tabs read and take entries; closing and starting are refused
-// Screenshots (390 px, light and dark) go to $E2E_TAB_SHOTS when set. Nothing here writes docs/screens.
+//   t12 (--screens only) the README's start page, on a server, database and phones of its own: Ana with tabs with Dana
+//       and Eli and three groups, all in EUR, a few weeks of entries; docs/screens/home.png once every number is in
+// Screenshots (390 px, light and dark) go to $E2E_TAB_SHOTS when set. Only t12 writes docs/screens (home.png).
 import type { ChildProcess } from "node:child_process";
 import { mkdirSync } from "node:fs";
 import { join } from "node:path";
@@ -714,7 +716,149 @@ export async function tabsFlow(kit: TabKit, tmp: string): Promise<void> {
       const msg = await ana.waitFor<string>("document.querySelector('.message h1')?.textContent || null", "the /tab message");
       check(msg === "Not on this server yet", "/tab: Not on this server yet", msg);
     });
+
+    // ------------------------------------------------------------ t12
+    if (process.argv.includes("--screens")) await readmeHome(kit, tmp, ON, shot, top);
   } finally {
     await kit.stopProcess(server);
   }
+}
+
+/** Ana's start page as the README shows it (docs/screens/home.png), on a server, a database and phones of its own, so
+ * no step above changes: tabs with Dana and Eli (each joined) and three groups, each in EUR with EUR its main currency,
+ * a few entries in each over three weeks, logged by her Claude. The picture is taken once every row, the number on top
+ * and the chart are in and stay put, with nothing loading and nothing in the console. */
+async function readmeHome(
+  kit: TabKit,
+  tmp: string,
+  on: Record<string, string>,
+  shot: (p: PhoneLike, name: string, prep?: () => Promise<unknown>) => Promise<void>,
+  top: (p: PhoneLike) => Promise<unknown>,
+): Promise<void> {
+  const { step, check, sleep } = kit;
+  const must: TabKit["must"] = kit.must;
+  await step("t12. The README's start page (--screens): Ana with Dana and Eli, Flat, Lisbon trip and Ski week, all in EUR, three weeks of entries; docs/screens/home.png once it has settled", async () => {
+    const port = await kit.freePort();
+    const origin = `http://localhost:${port}`;
+    const createKey = kit.randomText(40);
+    const server = await kit.startServer({ port, origin, dbPath: join(tmp, "home.sqlite"), createKey, extra: on });
+    try {
+      const ana = await kit.openPhone("Ana (home)");
+      const day = (n: number) => new Date(Date.now() - n * 86_400_000).toISOString().slice(0, 10);
+
+      // a group made on her phone, EUR its main currency, the others invited; her Claude connected to it
+      const group = async (name: string, others: string[]): Promise<Client> => {
+        await ana.goto(`${origin}/new#${createKey}`);
+        await ana.waitFor("(() => { const c = document.getElementById('g-cur'); return !!document.querySelector('#g-name') && !!c && !c.closest('.field').hidden; })()", "the create form with 'Main currency'");
+        await ana.type("#g-name", name);
+        await ana.type("#me-name", "Ana");
+        await ana.type("#g-cur", "EUR");
+        await ana.tap({ button: "Create group" });
+        const link = await ana.waitFor<string>(kit.errorOr("#app", "document.querySelector('.welcome .linkbox')?.textContent.trim() || null"), `${name} made`, 30_000);
+        must(!link.startsWith("ERROR"), `${name} is made`, link);
+        for (const o of others) await kit.dashInvite(ana, o);
+        return kit.connect(link);
+      };
+      const flat = await group("Flat", ["Cy"]);
+      const lisbon = await group("Lisbon trip", ["Ben", "Cy"]);
+      const ski = await group("Ski week", ["Ben", "Eli"]);
+
+      // a tab her Claude asked for (on the Lisbon trip's link), started on her phone; the friend joins on theirs
+      const tab = async (friend: string): Promise<void> => {
+        const asked = await kit.ok(lisbon, "chit_start_tab", { with: friend });
+        await ana.goto(asked.data.url);
+        await ana.waitFor(kit.hasButton("Start with my passkey"), `the start page for ${friend}`);
+        await ana.tap({ button: "Start with my passkey" });
+        const joinLink = await ana.waitFor<string>(kit.errorOr("#app", "document.querySelector('[data-step=\"send\"] .linkbox')?.textContent.trim() || null"), `the tab with ${friend} and its join link`, 30_000);
+        must(!joinLink.startsWith("ERROR"), `the tab with ${friend} is started`, joinLink);
+        const phone = await kit.openPhone(`${friend} (home)`);
+        await phone.goto(joinLink);
+        await phone.waitFor(kit.hasButton("Join with my passkey"), `${friend}'s Join`);
+        await phone.tap({ button: "Join with my passkey" });
+        await phone.waitFor(kit.errorOr("#app", "document.querySelector('.tab-steps') ? true : null"), `${friend} in the tab`, 30_000);
+        must((await kit.dashboardReady(phone)).ok, `${friend}'s tab verifies`);
+      };
+      await tab("Dana");
+      await tab("Eli");
+
+      const add = (c: Client, group: string, desc: string, total: string, kind: string, ago: number, paid_by: string, split: string[]) =>
+        kit.ok(c, "chit_add_expense", { group, desc, total, currency: "EUR", kind, date: day(ago), paid_by, split_equally: split, confirmed: true });
+      await add(ski, "Ski week", "Chalet deposit", "300", "stay", 22, "Eli", ["me", "Ben", "Eli"]);
+      await add(ski, "Ski week", "Lift passes", "174", "sport", 21, "Ben", ["me", "Ben", "Eli"]);
+      await add(ski, "Ski week", "Fondue night", "96.60", "food", 20, "me", ["me", "Ben", "Eli"]);
+      await add(lisbon, "Lisbon trip", "Apartment, 3 nights", "354.90", "stay", 18, "me", ["me", "Ben", "Cy"]);
+      await add(lisbon, "Lisbon trip", "Dinner at the harbour", "86.40", "food", 17, "Ben", ["me", "Ben", "Cy"]);
+      await add(lisbon, "Lisbon trip", "Tram passes", "21.60", "transport", 16, "Cy", ["me", "Ben", "Cy"]);
+      await add(lisbon, "Lisbon trip", "Sintra tickets", "36", "activities", 16, "Ben", ["me", "Ben", "Cy"]);
+      await add(flat, "Flat", "Big shop", "64.80", "groceries", 13, "Cy", ["me", "Cy"]);
+      await add(lisbon, "Dana", "Concert tickets", "90", "activities", 11, "me", ["me", "Dana"]);
+      await add(flat, "Flat", "Internet, December", "40", "fees", 9, "me", ["me", "Cy"]);
+      await add(lisbon, "Dana", "Lunch", "27.40", "food", 6, "Dana", ["me", "Dana"]);
+      await add(flat, "Flat", "Cleaning things", "18.50", "shopping", 5, "Cy", ["me", "Cy"]);
+      await add(lisbon, "Eli", "Taxi to the airport", "32", "transport", 4, "Eli", ["me", "Eli"]);
+      await add(flat, "Flat", "Groceries", "51.30", "groceries", 2, "Cy", ["me", "Cy"]);
+      await add(lisbon, "Eli", "Coffee and cake", "9.20", "food", 1, "me", ["me", "Eli"]);
+
+      // the start page, read until it stays the same: every row's standing, the number on top, the chart
+      const errorsBefore = ana.errors.length;
+      /** what the page's own log says failed to load (its address), to tell the test server's missing rates apart */
+      const failed: string[] = [];
+      const unwatch = ana.cdp.on((msg) => {
+        if (msg.sessionId === ana.sessionId && msg.method === "Log.entryAdded" && msg.params.entry?.level === "error") failed.push(String(msg.params.entry.url ?? msg.params.entry.text));
+      });
+      await ana.goto(`${origin}/`);
+      const READ = `(async () => {
+        await document.fonts.ready;
+        const t = (e) => (e ? e.textContent.replace(/\\s+/g, ' ').trim() : '');
+        const rows = (q) => [...document.querySelectorAll(q + ' > ul.grouplist > li')].map((li) => t(li.querySelector('.gl-name')) + ' · ' + t(li.querySelector('.gl-sum')));
+        const band = document.querySelector('.home-stand');
+        const card = document.querySelector('.home-spend');
+        if (!band || band.hidden || band.classList.contains('is-wait') || !band.querySelector('.hero-amt')) return null;
+        if (!card || card.hidden || card.classList.contains('is-wait') || !card.querySelector('.hs-total')) return null;
+        if (/Loading|Adding it up/.test(document.body.innerText)) return null;
+        return {
+          people: rows('.home-people'),
+          groups: rows('.home-groups'),
+          top: [t(band.querySelector('.st-label')), t(band.querySelector('.hero-amt')), t(band.querySelector('.stand-two p:first-child b')), t(band.querySelector('.stand-two p:last-child b')), t(band.querySelector('.st-sub'))],
+          spent: [t(card.querySelector('.hs-k')), t(card.querySelector('.hs-total')), t(card.querySelector('.hs-sub'))],
+          bars: [...card.querySelectorAll('.hs-col > .hs-col-bar')].filter((b) => parseFloat(b.style.height) > 0).length,
+        };
+      })()`;
+      let seen = await ana.waitFor<Json>(READ, "the start page with its numbers", 30_000);
+      for (let i = 0; i < 30; i++) {
+        await sleep(1000);
+        const again = await ana.eval<Json>(READ);
+        if (again && JSON.stringify(again) === JSON.stringify(seen)) break;
+        seen = again ?? seen;
+      }
+      check(
+        JSON.stringify(seen.people) === JSON.stringify(["Dana · Dana owes you 31.30 EUR", "Eli · You owe Eli 11.40 EUR"]) &&
+          JSON.stringify(seen.groups) === JSON.stringify(["Flat · You owe Cy 47.30 EUR", "Lisbon trip · Cy and Ben owe you 188.60 EUR", "Ski week · You owe Eli 93.60 EUR"]),
+        "People: Dana, Eli; Groups: Flat, Lisbon trip, Ski week; each with where Ana stands in EUR",
+        seen,
+      );
+      check(JSON.stringify(seen.top) === JSON.stringify(["All together, you get back", "67.60 EUR", "219.90", "152.30", ""]), "on top: all together, she gets back 67.60 EUR (219.90 owed to her, 152.30 she owes), nothing left out", seen.top);
+      check(/^Your share, /.test(seen.spent[0]) && seen.spent[1] === "523.10 EUR" && /^15 expenses · .* · you paid 591$/.test(seen.spent[2]) && seen.bars >= 10, "what she spent: 523.10 EUR over 15 expenses, she paid 591, a bar for each day with some", { spent: seen.spent, bars: seen.bars });
+      const fits = await ana.eval<Json>("(() => { window.scrollTo(0, 0); const g = document.querySelector('.home-groups').getBoundingClientRect(); return { bottom: Math.round(g.bottom), screen: innerHeight }; })()");
+      check(fits.bottom <= fits.screen, "the number on top, People and Groups are all in the first screen", fits);
+      unwatch();
+      // a test server has no market rates (MARKET_RATES off): /api/rates answers 404, which the page takes as "no table"
+      // and the browser still logs. That and nothing else.
+      const said = ana.errors.slice(errorsBefore);
+      const noRates = (u: string) => URL.canParse(u, origin) && new URL(u, origin).pathname === "/api/rates";
+      check(
+        said.length === failed.length && said.every((e) => e === "log: Failed to load resource: the server responded with a status of 404 (Not Found)") && failed.every(noRates),
+        "nothing in the console but the test server's 404 for market rates",
+        { said, failed },
+      );
+      await shot(ana, "24-readme-home", () => top(ana));
+      await ana.send("Emulation.setEmulatedMedia", { features: [{ name: "prefers-color-scheme", value: "light" }] });
+      await top(ana);
+      await sleep(450);
+      await ana.screenshot(join(import.meta.dirname, "..", "docs", "screens", "home.png"));
+      await ana.send("Emulation.setEmulatedMedia", { features: [] });
+    } finally {
+      await kit.stopProcess(server);
+    }
+  });
 }

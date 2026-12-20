@@ -10,18 +10,17 @@
 </p>
 
 <p align="center">
-  <img src="docs/screens/dashboard-light.png" width="240" alt="The group dashboard: who owes whom, verified on this phone">
-  &nbsp;
-  <img src="docs/screens/add-open.png" width="240" alt="Adding an expense on the dashboard, split three ways">
-  &nbsp;
-  <img src="docs/screens/history-open.png" width="240" alt="History: a corrected taxi, a voided payment, a signed note">
+  <img src="docs/screens/chat.png" width="320" alt="Talking to Claude, drawn: a receipt and a voice note, two questions answered with a tap each, then the dinner saved as entry 12 and signed">
 </p>
 
-```
-you:     [receipt photo] "I paid 140k with tip. I had half the lamb and the empanadas. Rest is Ben and Cy."
-Claude:  shows the split  ->  you: "yes"  ->  saved as #12, signed
-anyone:  "who owes what?"  ·  "simplify debts"  ·  "I paid Ben 50 USD"
-```
+**Say what you paid, by voice or with a photo.** Claude asks only what the receipt can't tell it, you tap an answer,
+and the entry is saved and signed. Then ask anything: *who owes what?* · *simplify debts* · *I paid Ben 50 USD*.
+
+<p align="center">
+  <img src="docs/screens/dashboard-light.png" width="240" alt="A group's page: who owes whom, checked on this phone, and the history">
+  &nbsp;
+  <img src="docs/screens/home.png" width="240" alt="The start page: every group and tab, and where you stand across them">
+</p>
 
 > **Early days.** Chit is in early development. It works, and we use it every day, but expect rough edges. Something
 > odd, missing or wrong? [Open an issue](https://github.com/cptmikx/chit/issues). Pull requests are very welcome.
@@ -51,13 +50,14 @@ charged, what the cash cost, or that day's public market rate, marked automatic.
 
 Also in the box:
 
-- **With one friend, no group.** A private tab for two: who paid, split evenly or one owes it all. On a new phone, "Find
-  my tabs" on the start page brings them over.
-- **Notifications, if you want them.** One short message when someone changes your balance (or for everything new, your
-  choice), straight from your server to your phone. Off until you tap "Notify me" (a phone the server doesn't know
-  as yours asks for your passkey once); your other groups then follow on a phone it knows, and each can be turned off.
+- **With one friend, no group.** A private tab for two: who paid, split evenly or one owes it all. On a new phone, open
+  one of your groups there; then "Find my tabs" on the start page brings them over.
+- **Notifications, if you want them.** One short message when someone changes your balance or asks you to pay (or for
+  everything new, your choice), sent by your server through your phone's push service, encrypted for that phone. Off
+  until you tap "Notify me" (a phone the server doesn't know as yours asks for your passkey once); your other groups
+  then follow on a phone it knows, and each can be turned off.
 - **Tick off what you've seen.** A private mark in History, the same on each of your devices. The others in the
-  group never see it.
+  group never see it; the server keeps it, outside the record, so whoever runs the server could.
 - **Ways to pay, and asking for it.** List your Revolut tag, IBAN or USDC address, signed by your passkey. "Ask to pay"
   tells the person who owes you, with your details ready to copy. Chit never moves money itself, and "paid" means someone
   said so.
@@ -79,8 +79,8 @@ Also in the box:
 - **Balances are a pure function of the events**, in whole minor units per currency. The record
   holds no balance.
 - **Two check codes** are a short form of it all (`#47 · K7Q2-M9XA` for the record, `G·A1B2-C3D4` for the membership).
-  Same code on two phones means the same history. Your assistant gets them with each answer and is told to warn you if
-  one it saw earlier changes.
+  Same code on two phones: a quick sign of the same history (8 characters of the hash; `scripts/verify.ts` checks the
+  whole chain). Your assistant gets them with its answers and is told to warn you if one it saw earlier changes.
 - **Verify without trusting the server:** `node scripts/verify.ts record.json` rebuilds the chain with this repo's
   code from a record downloaded on the dashboard.
 
@@ -124,8 +124,8 @@ It prints a dashboard link. All settings (`PORT`, `DB_PATH`, `PUBLIC_ORIGIN`, ..
 ## Connect your assistant
 
 Joining or creating a group ends on a page with **your connector link** (`https://<server>/mcp/<secret>`). It is
-your key: anyone with it can add entries as you. Lost or leaked? Revoke it on the dashboard under Group › My links, in
-every group and tab that uses it, and make a new one.
+your key: anyone with it can add entries as you. Lost or leaked? Revoke it on the dashboard under Group › My links
+(Settings › My links in a tab), in every group and tab that uses it, and make a new one.
 
 With Claude as the worked example: **Settings** (in some apps **Customize**) › **Connectors** › **Add custom
 connector**, paste the link, name it `Chit`, sign-in none. Then, in a new chat: *"show the chit group"*.
