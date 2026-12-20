@@ -858,7 +858,7 @@ export class Store {
 
   /**
    * Whether this server takes one more entry in the record (`f`: the group before it, `bytes`: the entry's stored
-   * size), else FullError. Taking rights away and closing a tab always find room (ALWAYS).
+   * size), else FullError. Taking rights away and closing a tab go on into the places kept for them (ALWAYS, SPARE_EVENTS).
    */
   private checkRoom(f: Facts, event: SignedEvent, bytes: number): void {
     if (ALWAYS.has(event.type)) return;
@@ -973,9 +973,10 @@ export class Store {
       throw new BrokenError(detail);
     }
     if (!state) throw new NotFoundError();
-    // An append that finished while we folded wins: it holds the newer state.
+    // An append that finished while we folded wins: it holds the newer state. Dropped from memory since: once more
     const raced = this.cache.get(group);
     if (raced && raced.head.seq >= state.head.seq) return raced;
+    if ((this.facts.get(group)?.state.head.seq ?? 0) > state.head.seq) return this.fold(group, bytes);
     this.remember(group, state, { state: light(state), ...facts });
     return state;
   }
@@ -998,6 +999,9 @@ export class Store {
     const group = genesis.group;
     return this.mutex.run(group, async () => {
       const state = await applyEvent(null, genesis);
+      // the same one sent again after its answer got lost: said first, or the fresh tab it made itself would be in its
+      // way (freshSource). Only to who has that group's view key, so it tells nobody anything new
+      if (this.viewKeyOf(group) === viewKey) throw new GroupTakenError();
       // a tab a person starts themselves (MEMBER_TABS): their passkey (the genesis signature proved it) must be a joined
       // member of a record here that is not a tab; found by folding, checked again inside the transaction below
       const pkh = state.members[0]!.pkh!;

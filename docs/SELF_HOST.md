@@ -175,7 +175,7 @@ link stops working; what was logged for them stays.
   `chit.sqlite`, start, then compare a group's check code with a phone's (or run `scripts/verify.ts`, below). A phone that
   saw entries newer than the copy says "History was cut" and can still download them.
 - A backup holds every group's read key and entries: keep it private. Nobody can sign with it.
-- Events are only ever added; a group takes 50,000 of them. Other tables (rates, ticks, waiting messages) are tidied.
+- Events are only ever added; a group takes up to 50,000 of them (see Limits). Other tables (rates, ticks, waiting messages) are tidied.
 - Phones that open the dashboard also keep a full copy of the record, where the browser allows it, and can download it.
 - Never run two machines against the same database.
 

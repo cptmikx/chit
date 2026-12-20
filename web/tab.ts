@@ -31,12 +31,18 @@ export interface MyPasskey {
   closed: boolean;
 }
 
-/** The events of a record this phone knows: its own copy, else the server's first page (enough for the people). */
+/** The events of a record this phone knows: its own copy, else the server's, page by page. */
 async function eventsOf(group: string, viewKey: string): Promise<SignedEvent[] | null> {
   const kept = await within(loadCopy(group), 1500, null);
   if (kept?.length) return kept;
   try {
-    return (await getEvents(group, viewKey, 0)).events;
+    const events: SignedEvent[] = [];
+    for (let more = true; more; ) {
+      const page = await getEvents(group, viewKey, events.length);
+      events.push(...page.events);
+      more = page.more && page.events.length > 0;
+    }
+    return events;
   } catch {
     return null;
   }

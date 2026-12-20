@@ -1168,6 +1168,23 @@ test("a dead push service never slows or fails a write", async (t) => {
   assert.ok(env.logs.some((l) => l.route === "push" && l.status === 0), "the hanging sends ended by the timeout");
 });
 
+test("a shared phone turned on by the next person counts for them: refused when they have their number of devices already", async (t) => {
+  const env = await boot();
+  t.after(() => env.running.close());
+  const g = await createGroup(env);
+  const ben = await inviteAndJoin(env, g, "Ben");
+  const shared = phone();
+  const whose = async () => (await api(env, `/api/g/${g.id}/push/check`, { method: "POST", headers: { "x-view-key": g.viewKey }, json: { endpoint: shared.endpoint } })).body.member;
+  assert.equal((await subscribe(env, g, ben.member, shared)).status, 201);
+  for (let i = 1; i < DEVICES_PER_MEMBER; i++) assert.equal((await subscribe(env, g, "m1", phone())).status, 201);
+  assert.equal((await subscribe(env, g, "m1", shared)).status, 201);
+  assert.equal(await whose(), "m1");
+  assert.equal((await subscribe(env, g, ben.member, shared)).status, 201);
+  assert.equal((await subscribe(env, g, "m1", phone())).status, 201);
+  assert.equal((await subscribe(env, g, "m1", shared)).status, 409);
+  assert.equal(await whose(), ben.member);
+});
+
 test("caps: a member's eleventh device is refused, nobody's pushed out; a group takes at most its number; subscribing is rate-limited", async (t) => {
   const env = await boot();
   t.after(() => env.running.close());

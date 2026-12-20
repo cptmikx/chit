@@ -27,6 +27,8 @@ interface Kept {
   shown?: boolean;
   /** "Not now" on the offer over History: not offered again for this group on this phone */
   asked?: boolean;
+  /** they were on, the phone's push address ended, and only the person's passkey can turn them on again: said once */
+  lost?: boolean;
 }
 
 const KEPT = "chit:notify:";
@@ -212,7 +214,7 @@ async function turnOn(
     await pushCall(group, viewKey, "POST", "", { ...body, ...proof });
   }
   const before = kept(group).endpoint;
-  keep(group, { member, endpoint: sub.endpoint, mode });
+  keep(group, { member, endpoint: sub.endpoint, mode }, ["lost"]);
   // the browser gave a new address: the old one goes from the server too
   if (before && before !== sub.endpoint) await pushCall(group, viewKey, "DELETE", "", { endpoint: before }).catch(() => {});
   status.set(group, { on: true, mode, member });
@@ -223,7 +225,7 @@ async function turnOff(group: string, viewKey: string, r: ServiceWorkerRegistrat
   const endpoint = sub?.endpoint ?? kept(group).endpoint;
   if (endpoint) await pushCall(group, viewKey, "DELETE", "", { endpoint });
   // a choice with no address = turned off by hand: never on again by itself (autoOn)
-  keep(group, { mode: kept(group).mode ?? DEFAULT_MODE, asked: true }, ["endpoint"]);
+  keep(group, { mode: kept(group).mode ?? DEFAULT_MODE, asked: true }, ["endpoint", "lost"]);
   // the browser's subscription is shared by every group on this device: drop it only when none uses it
   if (sub && !othersOn(sub.endpoint, group)) await sub.unsubscribe().catch(() => false);
   status.set(group, { on: false, mode: status.get(group)?.mode ?? DEFAULT_MODE, member: null });
@@ -249,8 +251,9 @@ async function check(group: string, viewKey: string, key: string): Promise<void>
     try {
       await turnOn(group, viewKey, k.member, k.mode ?? DEFAULT_MODE, key, r);
       return;
-    } catch {
-      /* stays off; the card says so */
+    } catch (err) {
+      // stays off and the card says so; where only the passkey can bring them back, the offer over History does too, once
+      if (err instanceof ProveError && !k.lost) keep(group, { lost: true }, ["asked"]);
     }
   }
   status.set(group, { on: false, mode: k.mode ?? DEFAULT_MODE, member: null });
@@ -491,12 +494,13 @@ export function notifyCard(o: NotifyCardOpts): HTMLElement {
     if (state === "on" && on) mode = on.mode;
     if (o.place === "ask") {
       const phone = matchMedia("(pointer: coarse)").matches;
-      const offer = phone && !kept(o.group).asked && (state === "off" || state === "need-me" || (state === "ios-home" && w !== null));
+      const lost = kept(o.group).lost === true;
+      const offer = (phone || lost) && !kept(o.group).asked && (state === "off" || state === "need-me" || (state === "ios-home" && w !== null));
       // just turned on from here: the line that says so stays until the page is next opened
       const said = state === "on" && st.classList.contains("ok");
       el.hidden = !offer && !said;
       if (el.hidden) return;
-      const t = h("p", { class: "nt-ask-t", attrs: { id: "notify-t-ask" } }, bell(), h("span", null, said ? "Notifications are on" : "Know when your balance changes"));
+      const t = h("p", { class: "nt-ask-t", attrs: { id: "notify-t-ask" } }, bell(), h("span", null, said ? "Notifications are on" : lost ? "Notifications stopped on this device" : "Know when your balance changes"));
       if (said) return replaceKids(el, t, st);
       const later = h("button", { class: "linkish small", attrs: { type: "button" }, onclick: () => (keep(o.group, { asked: true }), changed()) }, "Not now");
       const yes = state === "ios-home" ? button("Show me how", "btn primary") : state === "off" ? notifyButton(w!.member) : meButton();

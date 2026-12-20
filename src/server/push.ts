@@ -408,6 +408,14 @@ export class Pusher {
     }
     if (!this.limiter.take(`${group}:${member}`)) throw new PushError(429, "Too many changes to notifications in this group in the last hour. Try again later.");
     const url = target.url.href;
+    const roomFor = () => {
+      const mine = n((this.db.prepare("SELECT COUNT(*) AS c FROM push_subs WHERE group_id = ? AND member = ?").get(group, member) as { c: number }).c);
+      if (mine < DEVICES_PER_MEMBER) return;
+      throw new PushError(
+        409,
+        `${m.name} already gets notifications on ${DEVICES_PER_MEMBER} devices in this group. Turn them off on one you no longer use; a phone that was reset drops out by itself after the next message.`,
+      );
+    };
     this.storage(() =>
       this.tx(() => {
         const had = here();
@@ -416,16 +424,11 @@ export class Pusher {
           if (had.p256dh !== p256dhText || had.auth !== authText) {
             throw new PushError(409, "Notifications on this device were turned on with other keys. Turn them off, then on again.");
           }
+          if (had.member !== member) roomFor();
           this.db.prepare("UPDATE push_subs SET member = ?, mode = ? WHERE id = ?").run(member, mode, n(had.id));
           return;
         }
-        const mine = n((this.db.prepare("SELECT COUNT(*) AS c FROM push_subs WHERE group_id = ? AND member = ?").get(group, member) as { c: number }).c);
-        if (mine >= DEVICES_PER_MEMBER) {
-          throw new PushError(
-            409,
-            `${m.name} already gets notifications on ${DEVICES_PER_MEMBER} devices in this group. Turn them off on one you no longer use; a phone that was reset drops out by itself after the next message.`,
-          );
-        }
+        roomFor();
         const all = n((this.db.prepare("SELECT COUNT(*) AS c FROM push_subs WHERE group_id = ?").get(group) as { c: number }).c);
         if (all >= DEVICES_PER_GROUP) throw new PushError(409, `This group already has notifications on ${DEVICES_PER_GROUP} devices. Turn some off first.`);
         this.db

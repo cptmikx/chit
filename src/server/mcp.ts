@@ -354,6 +354,8 @@ export interface UnverifiedGroup {
   /** the name it started with ("" if unknown): a label only */
   name: string;
   error: string;
+  /** why it can't be used, when it isn't that its record does not verify */
+  why?: string;
 }
 
 /** A connector link: the same key, the groups it works in (in the order it got them), and what every group shares. */
@@ -811,14 +813,14 @@ export function createMcpServer(link: LinkContext): McpServer {
       ? [
           `This link is in ${rows.length + unverified.length} ledgers. Pass group to choose (a group's name, or for a tab the friend's name); left out, reads show the default.`,
           ...rows.map(row),
-          ...unverified.map((u) => `  ${u.name || "A ledger"} · not usable now: its stored record does not verify, so nothing can be read or added there`),
+          ...unverified.map((u) => `  ${u.name || "A ledger"} · not usable now: ${u.why ?? "its stored record does not verify"}, so nothing can be read or added there`),
           `Default for reads: ${ledgerName(def)} (${why}). Every write must pass group: without it nothing is saved.`,
           `${ledgerName(def)} in full:`,
         ]
       : [
           `This link is in ${rows.length + unverified.length} groups. Pass group (its name) to choose; left out, it is the default.`,
           ...rows.map(row),
-          ...unverified.map((u) => `  ${u.name || "A group"} · not usable now: its stored record does not verify, so nothing can be read or added there`),
+          ...unverified.map((u) => `  ${u.name || "A group"} · not usable now: ${u.why ?? "its stored record does not verify"}, so nothing can be read or added there`),
           `Default: ${def.name} (${why}). A write with no group comes back as a preview first: pass group on every write.`,
           `${def.name} in full:`,
         ];
@@ -2811,10 +2813,9 @@ function groupTools(ctx: McpContext): ToolSet {
       const token = args.confirm_token?.trim();
       if (!token) return needsToken(await preview(await store.state(group)), "chit_import");
       const limitText = `Import limit reached (${ctx.importLimiter.limit} imports an hour per person in this group). Nothing was written; try again later.`;
-      if (!ctx.importLimiter.available(limitKey)) throw new InputError(limitText);
       let result!: BatchRun;
       let im!: ImportMatches;
-      const { events, state: after, previous } = await store.appendMany(group, async (latest, apply) => {
+      const { events, state: after, previous } = await ctx.importLimiter.admitted(limitKey, () => new InputError(limitText), (admit) => store.appendMany(group, async (latest, apply) => {
         // sent twice, or partly in the record already: the token hashes the entries, not the record, so check the record itself
         const p = await plan(latest);
         im = p.im;
@@ -2840,8 +2841,8 @@ function groupTools(ctx: McpContext): ToolSet {
         // the kept entries' dry run, built on this same state and confirmed by the token: applied as they are
         for (const event of p.kept.events) await apply(event);
         result = p.kept.result;
-        if (!ctx.importLimiter.take(limitKey)) throw new InputError(limitText);
-      });
+        admit();
+      }));
       return afterWrite(events[events.length - 1]!, after, () => importOut(previous, after, result, source, events, undefined, im));
     }),
   );
@@ -2900,14 +2901,13 @@ function groupTools(ctx: McpContext): ToolSet {
       const token = args.confirm_token?.trim();
       if (!token) return needsToken(await preview(await store.state(group)), "chit_amend");
       const limitText = `Amend limit reached (${ctx.amendLimiter.limit} chit_amend calls an hour per person in this group). Nothing was written; try again later.`;
-      if (!ctx.amendLimiter.available(limitKey)) throw new InputError(limitText);
       let result!: BatchRun;
       const { events, state: after, previous } = await ctx.limiter.counted(limitKey, writeLimit, () =>
-        store.appendMany(group, async (latest, apply) => {
+        ctx.amendLimiter.admitted(limitKey, () => new InputError(limitText), (admit) => store.appendMany(group, async (latest, apply) => {
           result = await batchAll(latest, args.changes, mode, apply);
           if ((await scopedToken(result.bodies)) !== token) throw new ChangedError(await preview(latest));
-          if (!ctx.amendLimiter.take(limitKey)) throw new InputError(limitText);
-        }),
+          admit();
+        })),
       );
       return afterWrite(events[events.length - 1]!, after, () => amendOut(previous, after, result, reason, events, undefined));
     }),

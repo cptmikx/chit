@@ -556,8 +556,8 @@ async mutex. On boot, fold lazily on first use.
 (`src/server/limits.ts`), not of the fold: a phone accepts any record the fold accepts.
 
 - *Room.* A group takes entries up to 49,900 events and 32 MB stored, one member at most half of either, and at most 10
-  working connector links per member (`Store.checkRoom`, 400 `full`). `revoke`, `remove_member` and `close` always find
-  room (100 places are kept free for them). A record past a limit stays readable.
+  working connector links per member (`Store.checkRoom`, 400 `full`). The last 100 places up
+  to the fold's own 50,000 are kept for `revoke`, `remove_member` and `close`. A record past a limit stays readable.
 - *Memory.* Folded states are kept up to 48 MB of stored JSON (a state takes about 1.3 times its JSON), the least
   recently used go first, larger records are folded one at a time, and room is made before a fold. What decides rights
   (members, links, closed) is kept for every group folded so far (`Store.rights`), so a check inside a transaction never

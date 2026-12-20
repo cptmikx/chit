@@ -525,7 +525,8 @@ export function createApp(options: AppOptions): Handler {
       try {
         return (await options.ticks.person(group, token)).member;
       } catch (error) {
-        if (error instanceof TickError) return null; // that link ended: the passkey is asked for
+        // that link ended, or the group it was made in can't be read now: the passkey is asked for
+        if (error instanceof TickError || error instanceof BrokenError || error instanceof TooLargeError || error instanceof NotFoundError) return null;
         throw error;
       }
     };
@@ -593,6 +594,9 @@ export function createApp(options: AppOptions): Handler {
           // out of stays invisible (and does not make a one-group link a several-group one)
           const good = store.lastVerified(group);
           if (good && activeSession(good, key, good.head.ts)) unverified.push({ group, name: store.firstName(group), error: error.message });
+          // too large to be read here: whether the link still works in it can't be told, so it has no name. It counts
+          // all the same: a write that names no group must never slip into another one
+          else if (error instanceof TooLargeError) unverified.push({ group, name: "", error: error.message, why: "its record is too large for this server" });
           continue;
         }
         const session = activeSession(state, key, at);
@@ -619,59 +623,59 @@ export function createApp(options: AppOptions): Handler {
         // Stateless server: no standalone SSE stream (GET) and no sessions to end (DELETE).
         return json({ jsonrpc: "2.0", error: { code: -32000, message: "Method not allowed." }, id: null }, 405, { allow: "POST" });
       }
-      const server = createMcpServer({
-        store,
-        groups,
-        unverified,
-        saidByWrites,
-        mainCurrencyWrites,
-        archiveWrites,
-        requestWrites,
-        payToWrites,
-        ...(options.chain ? { chain: options.chain } : {}),
-        notify: options.pusher !== undefined,
-        ...(options.market ? { market: options.market } : {}),
-        autoRate,
-        ...(options.rateBudgetMs !== undefined ? { rateBudgetMs: options.rateBudgetMs } : {}),
-        linkReuse,
-        tabWrites,
-        memberTabs,
-        sessionKey: key,
-        seed,
-        publicOrigin,
-        now,
-        limiter,
-        importLimiter,
-        amendLimiter,
-        batchLimiter,
-        log: (fields) => log({ route: "mcp.tool", ...fields }),
-      });
-      const transport = new WebStandardStreamableHTTPServerTransport({
-        sessionIdGenerator: undefined,
-        enableJsonResponse: true,
-      });
-      // read here, to count the messages of a batch before any of them runs
-      let parsedBody: unknown;
-      try {
-        parsedBody = await readJson(request, undefined, MCP_MAX_BODY_BYTES);
-      } catch (error) {
-        if (!(error instanceof HttpError)) throw error;
-        return json({ jsonrpc: "2.0", error: { code: error.status === 413 ? -32000 : -32700, message: error.message }, id: null }, error.status);
-      }
-      if (Array.isArray(parsedBody) && parsedBody.length > MCP_BATCH) {
-        return json({ jsonrpc: "2.0", error: { code: -32600, message: `Invalid Request: at most ${MCP_BATCH} messages in one batch` }, id: null }, 400);
-      }
-      await server.connect(transport);
-      try {
-        return await mcpLanes.run(
-          person,
-          () => transport.handleRequest(request, { parsedBody }),
-          () => new HttpError(429, "too many requests at once from this person; try again in a moment", "rate_limited"),
-        );
-      } finally {
-        await transport.close().catch(() => {});
-        await server.close().catch(() => {});
-      }
+      // a person's turn comes before their request is even read: those that wait take no memory
+      const answer = async (): Promise<Response> => {
+        const server = createMcpServer({
+          store,
+          groups,
+          unverified,
+          saidByWrites,
+          mainCurrencyWrites,
+          archiveWrites,
+          requestWrites,
+          payToWrites,
+          ...(options.chain ? { chain: options.chain } : {}),
+          notify: options.pusher !== undefined,
+          ...(options.market ? { market: options.market } : {}),
+          autoRate,
+          ...(options.rateBudgetMs !== undefined ? { rateBudgetMs: options.rateBudgetMs } : {}),
+          linkReuse,
+          tabWrites,
+          memberTabs,
+          sessionKey: key,
+          seed,
+          publicOrigin,
+          now,
+          limiter,
+          importLimiter,
+          amendLimiter,
+          batchLimiter,
+          log: (fields) => log({ route: "mcp.tool", ...fields }),
+        });
+        const transport = new WebStandardStreamableHTTPServerTransport({
+          sessionIdGenerator: undefined,
+          enableJsonResponse: true,
+        });
+        // read here, to count the messages of a batch before any of them runs
+        let parsedBody: unknown;
+        try {
+          parsedBody = await readJson(request, undefined, MCP_MAX_BODY_BYTES);
+        } catch (error) {
+          if (!(error instanceof HttpError)) throw error;
+          return json({ jsonrpc: "2.0", error: { code: error.status === 413 ? -32000 : -32700, message: error.message }, id: null }, error.status);
+        }
+        if (Array.isArray(parsedBody) && parsedBody.length > MCP_BATCH) {
+          return json({ jsonrpc: "2.0", error: { code: -32600, message: `Invalid Request: at most ${MCP_BATCH} messages in one batch` }, id: null }, 400);
+        }
+        await server.connect(transport);
+        try {
+          return await transport.handleRequest(request, { parsedBody });
+        } finally {
+          await transport.close().catch(() => {});
+          await server.close().catch(() => {});
+        }
+      };
+      return await mcpLanes.run(person, answer, () => new HttpError(429, "too many requests at once from this person; try again in a moment", "rate_limited"));
     } finally {
       seed.fill(0);
     }

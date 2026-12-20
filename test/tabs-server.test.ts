@@ -1019,6 +1019,18 @@ test("starting fresh: one fresh tab per closed one, whoever asks first, whatever
   }
 });
 
+test("starting fresh, the answer lost: the very same start sent again is told it's there (duplicate), not that it was started already", async (t) => {
+  const env = await boot({ tabWrites: true, memberTabs: true });
+  t.after(() => env.running.close());
+  const c = await closedTab(env, { anaGroup: true });
+  const { ledger, event } = await genesisEvent(env, { name: "Ana and Dana", admin: "Ana", passkey: c.ana, seed: null, tab: "Dana", from: { group: c.tab.id, head: c.head } });
+  const send = (viewKey: string) => api(env, "/api/groups", { method: "POST", json: { event, view_key: viewKey } });
+  assert.equal((await send(ledger.viewKey)).status, 201);
+  const again = await send(ledger.viewKey);
+  assert.deepEqual([again.status, again.body.code], [409, "duplicate"]);
+  assert.equal((await events(env, ledger)).length, 1);
+});
+
 test("starting fresh at the same time: exactly one wins; after a restart (even with the marks table emptied) it stays used", async (t) => {
   const path = dbPath();
   let env: Env | null = await boot({ dbPath: path, tabWrites: true, memberTabs: true });

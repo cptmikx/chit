@@ -215,6 +215,30 @@ test("a record too large for this server's memory is never folded, at start or l
   assert.equal(r.body.result.structuredContent.seq ?? r.body.result.structuredContent.entry?.seq, 12_001, r.body.result.content[0].text);
 });
 
+test("a link in two groups, one of them too large to be read: a write that names no group is never saved in the other one unasked", async (t) => {
+  const a = await makeGroup({ name: "Flat" });
+  const b = await makeGroup({ name: "Old trip" });
+  const path = dbFile();
+  stored(path, a, b);
+  const db = new DatabaseSync(path);
+  db.prepare("INSERT INTO events (group_id, seq, hash, json) VALUES (?, 2, 'x', printf('%.*c', 68000000, 'x'))").run(b.group);
+  db.close();
+  // the same link, let into the first group too
+  const running = await startServer({ port: 0, host: "127.0.0.1", dbPath: path, publicOrigin: a.origin, createKey: KEY, linkReuse: true, now: () => Date.parse(a.state.head.ts) + 1000, log: () => {} });
+  t.after(() => running.close());
+  const index = new DatabaseSync(path);
+  index.prepare("INSERT OR IGNORE INTO session_groups (key, group_id) VALUES (?, ?)").run(await pubOf(a.admin.seed), b.group);
+  index.close();
+  const call = async (args: Record<string, unknown>) => {
+    const res = await fetch(`${running.url}/mcp`, { method: "POST", headers: { authorization: `Bearer ${b64(a.admin.seed)}`, "content-type": "application/json", accept: "application/json, text/event-stream" }, body: JSON.stringify(toolCall("chit_add_expense", args)) });
+    return ((await res.json()) as any).result;
+  };
+  const taxi = { desc: "Taxi", currency: "EUR", total: "9", split_equally: ["Ana"], confirmed: true };
+  const asked = await call(taxi);
+  assert.notEqual(asked.structuredContent.status, "recorded", asked.content[0].text);
+  assert.equal((await call({ ...taxi, group: "Flat" })).structuredContent.status, "recorded");
+});
+
 // ---------------------------------------------------------------- answers
 
 test("pages go by size as well as by number, whole events only, and say when more follow", async (t) => {
@@ -240,18 +264,38 @@ test("pages go by size as well as by number, whole events only, and say when mor
   assert.deepEqual(all, g.events);
   assert.deepEqual((({ events, more }) => ({ events, more }))(await get(n + 1)), { events: [], more: false });
 
-  // chit_record: the same over the connector, the record once
+  // chit_record: the same over the connector, the record once, every page of it
   const rec = await env.tool(g.admin.seed, "chit_record");
   assert.ok(rec.size < RECORD_PAGE_BYTES * 1.2, String(rec.size));
   assert.equal(rec.body.result.structuredContent, undefined);
   const first = JSON.parse(rec.body.result.content[0].text);
   assert.deepEqual(first.events, g.events.slice(0, first.events.length));
   assert.deepEqual([first.more, first.next_after_seq, first.record_head.hash], [true, first.events.length, g.state.head.hash]);
-  // an entry larger than a page still comes, alone
-  const h = await env.tool(g.admin.seed, "chit_history", { limit: 200 });
-  const { entries, next_before_seq } = h.body.result.structuredContent;
-  assert.ok(entries.length >= 1 && entries.length < n, String(entries.length));
-  assert.equal(next_before_seq, entries.at(-1).seq);
+  const record: SignedEvent[] = [];
+  for (let page: any = first; ; page = JSON.parse((await env.tool(g.admin.seed, "chit_record", { after_seq: page.next_after_seq })).body.result.content[0].text)) {
+    record.push(...page.events);
+    if (!page.more) break;
+  }
+  assert.deepEqual(record, g.events);
+  // chit_history: newest first, no row twice and none left out
+  const seqs: number[] = [];
+  let before: number | undefined;
+  let turns = 0;
+  do {
+    const h = (await env.tool(g.admin.seed, "chit_history", { limit: 200, ...(before ? { before_seq: before } : {}) })).body.result.structuredContent;
+    assert.equal(h.next_before_seq ?? h.entries.at(-1).seq, h.entries.at(-1).seq);
+    seqs.push(...h.entries.map((e: { seq: number }) => e.seq));
+    before = h.next_before_seq;
+    turns++;
+  } while (before);
+  assert.ok(turns > 1);
+  assert.deepEqual(seqs, Array.from({ length: n }, (_, i) => n + 1 - i));
+  // one entry is a page of its own when it is larger than one
+  const store = Store.open(":memory:");
+  await store.createGroup(g.events[0]!, g.viewKey, g.events[0]!.ts);
+  await store.append(g.group, async () => g.events[1]!);
+  assert.deepEqual([store.eventsAfter(g.group, 0, 500, 10).events.length, store.eventsAfter(g.group, 1, 500, 10).events[0]!.seq], [1, 2]);
+  store.close();
 });
 
 test("one request asks for a few things at most: a longer batch is refused whole, and a large answer ends it", async (t) => {
@@ -309,6 +353,23 @@ test("the hour's writes, imports and amends are a person's, whichever of their l
   let last: any;
   for (let i = 0; i < 41; i++) last = (await preview(i % 2 ? second : g.admin.seed)).body.result;
   assert.match(last.content[0].text, /^Too many chit_import and chit_amend calls in the last hour \(40 per person/);
+});
+
+test("three imports an hour are the person's, whichever link: a refused one takes no place, the fourth is not written", async (t) => {
+  const g = await makeGroup();
+  const second = await g.delegate(g.admin, { label: "Other phone" });
+  const env = await boot({ g });
+  t.after(() => env.running.close());
+  const run = async (seed: Uint8Array, n: number, token?: string) =>
+    (await env.tool(seed, "chit_import", { source: "Old app", entries: [{ type: "expense", desc: `Old ${n}`, currency: "EUR", total: `${n}`, paid_by: "Ana", split_equally: ["Ana"], date: "2026-11-01" }], ...(token ? { confirmed: true, confirm_token: token } : {}) })).body.result;
+  for (let n = 1; n <= 4; n++) {
+    const seed = n % 2 ? g.admin.seed : second;
+    const look = await run(seed, n);
+    assert.equal((await run(seed, n, "wrong")).structuredContent?.status === "recorded", false, "a wrong yes writes nothing");
+    const done = await run(seed, n, look.structuredContent.confirm_token);
+    if (n < 4) assert.notEqual(done.isError, true, done.content[0].text);
+    else assert.match(done.content[0].text, /^Import limit reached \(3 imports an hour per person in this group\)\. Nothing was written/);
+  }
 });
 
 // ---------------------------------------------------------------- someone who is in no group here

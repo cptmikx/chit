@@ -93,7 +93,7 @@ export async function sendWebResponse(response: Response, res: ServerResponse, m
       const { done, value } = await reader.read();
       if (done) break;
       for (let at = 0; at < value.byteLength && !res.destroyed; at += PIECE) {
-        if (!res.write(value.subarray(at, at + PIECE))) await drained(res, value.byteLength - at);
+        if (!res.write(value.subarray(at, at + PIECE))) await drained(res, value.byteLength); // all of it: the rest of the piece stays in memory too
       }
     }
   } finally {
