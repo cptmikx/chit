@@ -318,6 +318,8 @@ export interface When {
   dateIsToday: boolean;
   /** today's date where the person is (the zone given, else the group's last one, else UTC) */
   today: string;
+  /** that zone (none known: UTC) */
+  zone?: string;
   /** preview lines: the day assumed when no time zone is known, and what could not be read */
   lines: string[];
   /** needs a look: a relative day ("yesterday") counted in UTC because no time zone is known */
@@ -389,7 +391,7 @@ export function whenOf(
     }
   }
   if (leftovers.length) lines.push(`Kept in the note as given (could not read it): ${leftovers.join("; ")}.`);
-  const out: When = { date, timeIsNow, dateIsToday, today: now.date, lines, warn, leftovers };
+  const out: When = { date, timeIsNow, dateIsToday, today: now.date, ...(zone ? { zone } : {}), lines, warn, leftovers };
   if (time) out.time = time;
   if (end) out.end_date = end;
   if (tz) out.tz = tz;
@@ -931,6 +933,8 @@ export interface Built<B> {
   timeIsNow: boolean;
   /** no date was given: it is today (a saved result then leaves the date out) */
   dateIsToday: boolean;
+  /** the zone that day was taken in (none known: UTC) */
+  zone?: string;
   /** the day whose market table the automatic rate asked for (the entry's date); set whenever the rule applied */
   autoDay?: string;
   /** the currency the automatic rate was tried into in THIS build (whether or not a table was there) */
@@ -1356,7 +1360,7 @@ export function buildExpense(state: State, actor: MemberId, args: ExpenseArgs, n
   if (imported) body.imported = imported;
   if (voice.said_by) body.said_by = voice.said_by;
   const done = auto && autoApplies(args, old, cur, when.date) ? applyAuto(state, body, total, when.today, auto, notes, args.pin_rate ? `#${n}` : undefined) : undefined;
-  return { body, notes, timeIsNow: when.timeIsNow, dateIsToday: when.dateIsToday, ...autoFields(done) };
+  return { body, notes, timeIsNow: when.timeIsNow, dateIsToday: when.dateIsToday, ...(when.zone ? { zone: when.zone } : {}), ...autoFields(done) };
 }
 
 /**
@@ -1467,7 +1471,7 @@ export function buildPayment(state: State, actor: MemberId, args: PaymentArgs, n
   const via = viaFor(state, to, args, old, viaOn, notes);
   if (via) body.via = via;
   const done = auto && autoApplies(args, old, cur, when.date) ? applyAuto(state, body, amount, when.today, auto, notes, args.pin_rate ? `#${n}` : undefined) : undefined;
-  return { body, notes, timeIsNow: when.timeIsNow, dateIsToday: when.dateIsToday, ...autoFields(done) };
+  return { body, notes, timeIsNow: when.timeIsNow, dateIsToday: when.dateIsToday, ...(when.zone ? { zone: when.zone } : {}), ...autoFields(done) };
 }
 
 /**
@@ -1603,7 +1607,7 @@ export function buildCash(state: State, actor: MemberId, args: CashArgs, nowMs: 
   if (note) body.note = note;
   if (args.replaces !== undefined) body.replaces = args.replaces;
   if (voice.said_by) body.said_by = voice.said_by;
-  return { body, notes, timeIsNow: false, dateIsToday: when.dateIsToday };
+  return { body, notes, timeIsNow: false, dateIsToday: when.dateIsToday, ...(when.zone ? { zone: when.zone } : {}) };
 }
 
 // ---------------------------------------------------------------- duplicate guard
@@ -1669,9 +1673,22 @@ function sameEntry(kind: Entry["kind"], a: ExpenseBody | PaymentBody, b: Expense
   return kind !== "expense" || sameShares((a as ExpenseBody).owed, (b as ExpenseBody).owed);
 }
 
+/** What was sent had no date, so it took today's, in this zone (none known: UTC). */
+export interface TodayIn {
+  zone?: string;
+}
+
+/** The day to compare `e` by: sent again a few minutes later with no date, the same message lands on the next day once
+ * midnight has passed. An entry dated the day it was logged counts as today's then; one dated otherwise was dated by
+ * the person, and stays what it is. */
+function dayFor(e: { ts: string; body: { date: string; tz?: string } }, date: string, asToday: TodayIn | undefined): string {
+  if (!asToday || e.body.date === date) return e.body.date;
+  return e.body.date === today(Date.parse(e.ts), e.body.tz ?? asToday.zone) ? date : e.body.date;
+}
+
 /**
  * A double send: a live entry of the same kind, by the same actor, logged in the last 10 minutes, that is the same
- * expense or payment (matchKey with the guard's fields, then the shares).
+ * expense or payment (matchKey with the guard's fields, then the shares). `asToday`: it was sent without a date.
  */
 export function duplicateOf(
   state: State,
@@ -1680,17 +1697,48 @@ export function duplicateOf(
   body: ExpenseBody | PaymentBody,
   nowMs: number,
   autoInto?: Currency,
+  asToday?: TodayIn,
 ): Entry | undefined {
   const key = matchKey(kind, body, true, autoInto);
   const since = new Date(nowMs - DUPLICATE_WINDOW_MS).toISOString();
   return state.entries.find(
-    (e) => e.kind === kind && e.actor === actor && !e.voided && e.ts >= since && matchKey(e.kind, e.body, true, autoInto) === key && sameEntry(kind, e.body, body),
+    (e) =>
+      e.kind === kind &&
+      e.actor === actor &&
+      !e.voided &&
+      e.ts >= since &&
+      matchKey(e.kind, { ...e.body, date: dayFor(e, body.date, asToday) }, true, autoInto) === key &&
+      sameEntry(kind, e.body, body),
   );
+}
+
+/**
+ * A live entry that may be this very one, told to another assistant: both people of a payment say it happened, or two
+ * friends log the same dinner. A payment: same people, same amount, within 2 days. An expense: someone else's, same
+ * day, same total, same payers, the same people sharing it, whatever it was called. Never refused, only asked about.
+ */
+export function alikeOf(state: State, actor: MemberId, kind: Entry["kind"], body: ExpenseBody | PaymentBody): Entry | undefined {
+  const days = (e: Entry) => Math.abs(Date.parse(e.body.date) - Date.parse(body.date)) / 86_400_000;
+  const people = (xs: Share[]) => xs.map((s) => s.m).sort();
+  const paid = (b: ExpenseBody) => b.paid.map((s) => `${s.m}:${s.amt}`).sort();
+  for (let i = state.entries.length - 1; i >= 0; i--) {
+    const e = state.entries[i]!;
+    if (e.kind !== kind || e.voided || e.seq === body.replaces || e.body.imported !== undefined || e.body.currency !== body.currency) continue;
+    if (e.kind === "payment") {
+      const b = body as PaymentBody;
+      if (e.body.from === b.from && e.body.to === b.to && e.body.amount === b.amount && days(e) <= 2) return e;
+      continue;
+    }
+    const b = body as ExpenseBody;
+    if (e.actor === actor || e.body.total !== b.total || e.body.date !== b.date) continue;
+    if (canonical([paid(e.body), people(e.body.owed)]) === canonical([paid(b), people(b.owed)])) return e;
+  }
+  return undefined;
 }
 
 /** A live cash source of the same person, amount and cost (currencies included), day and source, recorded in the last
  * 10 minutes. A correction (replaces) is never one: sent twice, the second finds its target no longer live. */
-export function cashDuplicateOf(state: State, body: CashBody, nowMs: number): CashLot | undefined {
+export function cashDuplicateOf(state: State, body: CashBody, nowMs: number, asToday?: TodayIn): CashLot | undefined {
   if (body.replaces !== undefined) return undefined;
   const since = new Date(nowMs - DUPLICATE_WINDOW_MS).toISOString();
   return state.cash.find(
@@ -1702,7 +1750,7 @@ export function cashDuplicateOf(state: State, body: CashBody, nowMs: number): Ca
       c.body.amount === body.amount &&
       c.body.cost_currency === body.cost_currency &&
       c.body.cost === body.cost &&
-      c.body.date === body.date &&
+      dayFor(c, body.date, asToday) === body.date &&
       nameKey(c.body.source) === nameKey(body.source),
   );
 }

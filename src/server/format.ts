@@ -86,7 +86,7 @@ export function fxLine(fx: Fx[] | undefined, currency: Currency): string | undef
   if (!fx?.length) return undefined;
   return fx
     .map((f) => {
-      let text = `${rateText(currency, f.rate, f.to)} (${f.source}${f.as_of ? `, ${f.as_of}` : ""})`;
+      let text = `${rateText(currency, f.rate, f.to)} (${said(f.source)}${f.as_of ? `, ${f.as_of}` : ""})`;
       if (f.charged !== undefined) text += `, ${money(f.charged, f.to)} in all`;
       return text;
     })
@@ -113,7 +113,7 @@ export function whenText(b: { date: string; time?: string; end_date?: string }):
  */
 export function expenseLines(state: State, b: ExpenseBody, rateNotes: string[] = []): string[] {
   const payers = b.paid.length === 1 ? nameOf(state, b.paid[0]!.m) : b.paid.map((p) => `${nameOf(state, p.m)} ${num(p.amt, b.currency)}`).join(" + ");
-  let head = `${b.desc}${b.place ? ` · ${b.place}` : ""} · ${whenText(b)}${b.kind ? ` · ${b.kind}` : ""} · ${money(b.total, b.currency)} · paid by ${payers}`;
+  let head = `${said(b.desc)}${b.place ? ` · ${said(b.place)}` : ""} · ${whenText(b)}${b.kind ? ` · ${b.kind}` : ""} · ${money(b.total, b.currency)} · paid by ${payers}`;
   if (b.items?.length) {
     const extra = b.total - b.items.reduce((s, i) => s + i.amt, 0);
     if (extra > 0) head += ` (incl. tip/tax ${num(extra, b.currency)})`;
@@ -121,7 +121,7 @@ export function expenseLines(state: State, b: ExpenseBody, rateNotes: string[] =
   }
   const lines = [head, ...b.owed.map((s) => `  ${nameOf(state, s.m)} ${num(s.amt, b.currency)}`), ...rateLines(b.fx, b.currency, rateNotes)];
   const facts = b.note ? withoutChatQuote(b.note) : "";
-  if (facts) lines.push(`Note: ${facts}`);
+  if (facts) lines.push(`Note: ${said(facts)}`);
   if (b.imported) lines.push(`Imported: ${b.imported}`);
   if (b.replaces !== undefined) lines.push(`Replaces #${b.replaces} (the old one gets voided)`);
   return lines;
@@ -131,10 +131,16 @@ export function paymentLines(state: State, b: PaymentBody, rateNotes: string[] =
   const lines = [`${nameOf(state, b.from)} paid ${nameOf(state, b.to)} ${money(b.amount, b.currency)} · ${whenText(b)}`, ...rateLines(b.fx, b.currency, rateNotes)];
   if (b.via) lines.push(`Paid ${viaText(b.via)}`);
   const facts = b.note ? withoutChatQuote(b.note) : "";
-  if (facts) lines.push(`Note: ${facts}`);
+  if (facts) lines.push(`Note: ${said(facts)}`);
   if (b.imported) lines.push(`Imported: ${b.imported}`);
   if (b.replaces !== undefined) lines.push(`Replaces #${b.replaces} (the old one gets voided)`);
   return lines;
+}
+
+/** Words a member typed, inside a line whose fields are set apart by " · ": without that mark of their own, so that no
+ * description can pass for another field ("… · Ways to pay Ana: …"). The data beside the text keeps them as typed. */
+export function said(text: string): string {
+  return text.replace(/ ?· ?/g, ", ");
 }
 
 /** Whether an event carries its member's passkey signature itself (the state doesn't say; the store does). */
@@ -162,7 +168,7 @@ export function entryLine(state: State, e: Entry, onChain?: OnChain, byPasskey?:
   if (e.kind === "expense") {
     const b = e.body;
     const paid = b.paid.map((s) => nameOf(state, s.m)).join(", ");
-    line = `#${e.seq} ${whenText(b)}${b.kind ? ` · ${b.kind}` : ""} · ${b.desc}${b.place ? ` · ${b.place}` : ""} · ${money(b.total, b.currency)} · paid ${paid} · ${sharesLine(state, b.owed, b.currency)}`;
+    line = `#${e.seq} ${whenText(b)}${b.kind ? ` · ${b.kind}` : ""} · ${said(b.desc)}${b.place ? ` · ${said(b.place)}` : ""} · ${money(b.total, b.currency)} · paid ${paid} · ${sharesLine(state, b.owed, b.currency)}`;
   } else {
     const b = e.body;
     line = `#${e.seq} ${whenText(b)} · payment ${nameOf(state, b.from)} → ${nameOf(state, b.to)} ${money(b.amount, b.currency)}`;
@@ -287,8 +293,8 @@ export function myShareLine(mine: MyShare): string {
  */
 export function savedExpenseLines(state: State, seq: number, b: ExpenseBody, mine: MyShare, showDate: boolean): string[] {
   const payers = b.paid.length === 1 ? nameOf(state, b.paid[0]!.m) : b.paid.map((p) => `${nameOf(state, p.m)} ${num(p.amt, b.currency)}`).join(" + ");
-  const parts = [b.desc];
-  if (b.place) parts.push(b.place);
+  const parts = [said(b.desc)];
+  if (b.place) parts.push(said(b.place));
   if (showDate) parts.push(whenText(b));
   if (b.kind) parts.push(b.kind);
   parts.push(money(b.total, b.currency), `paid by ${payers}`);
@@ -318,7 +324,7 @@ export function savedPaymentLine(state: State, seq: number, b: PaymentBody, show
 /** "#14 Ana: 1,000,000.00 ARS for 400.00 EUR (ATM Banco Nacion) · 1 ARS = 0.0004 EUR · 600,000.00 ARS left" */
 export function cashViewLine(state: State, v: CashLotView): string {
   const left = v.remaining < 0 ? `overdrawn by ${money(-v.remaining, v.currency)}` : `${money(v.remaining, v.currency)} left`;
-  return `#${v.seq} ${nameOf(state, v.member)}: ${money(v.amount, v.currency)} for ${money(v.cost, v.cost_currency)} (${v.source}) · ${rateText(v.currency, v.rate, v.cost_currency)} · ${left}`;
+  return `#${v.seq} ${nameOf(state, v.member)}: ${money(v.amount, v.currency)} for ${money(v.cost, v.cost_currency)} (${said(v.source)}) · ${rateText(v.currency, v.rate, v.cost_currency)} · ${left}`;
 }
 
 export function cashViewData(state: State, v: CashLotView) {
@@ -334,7 +340,7 @@ export function cashViewData(state: State, v: CashLotView) {
 /** A cash event as a history line. */
 export function cashLotLine(state: State, lot: CashLot): string {
   const b = lot.body;
-  let line = `#${lot.seq} ${b.date} · cash: ${nameOf(state, b.member)} got ${money(b.amount, b.currency)} for ${money(b.cost, b.cost_currency)} (${b.source})`;
+  let line = `#${lot.seq} ${b.date} · cash: ${nameOf(state, b.member)} got ${money(b.amount, b.currency)} for ${money(b.cost, b.cost_currency)} (${said(b.source)})`;
   if (b.said_by !== undefined) line += ` · ${addedSaid(state, lot.actor, b.said_by)}`;
   else if (lot.actor !== b.member) line += ` · logged by ${nameOf(state, lot.actor)}`;
   return line + voidSuffix(lot.voided);
