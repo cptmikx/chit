@@ -188,9 +188,12 @@ browser normalises before posting), so one signature has one encoding and one ev
 - **Ticking off History (the dashboard only, nothing in the record):** each person ticks off, on their own phone,
   what they have seen. A History row not ticked off yet has a quiet ring on its kind tile's corner (the tile is the
   button, never the card's own tap); a tap ticks that row and every row under it down to "You've seen up to here", a
-  pencil line drawn by hand, the one rule in the list (days are plain labels). "Tick off all N" sits on History's
+  pencil line drawn by hand, the one rule in the list (days are plain labels), in a gap of its own between two rows; when
+  rows come in or the line moves, the row being read stays put on screen. "Tick off all N" sits on History's
   title line; on a phone that has never ticked, one quiet line under it says "Tap a circle: seen from here down. Only
-  you see it." (gone for good after the first tick, `chit:ticked-once`), and until then no row is drawn grey: whoever never ticks keeps a normal History. Such a row someone else added says the
+  you see it." (gone for good after the first tick, `chit:ticked-once`). No row is drawn grey in a group until the
+  person has ticked in that group, here or on another device of theirs whose ticks came down (`tickedInGroup`): whoever
+  never ticks keeps a normal History, and a group opened for the first time stays in full colour. Such a row someone else added says the
   person's part, "your share 4,500.00" (never "you owe": one row is not a balance). Each tick shows "Ticked off 5 ·
   Undo" for a few seconds; Undo un-ticks exactly the rows that tap ticked, on the state as it is then, so a tick made
   in another tab of the same browser since, or rows that came in since, stay as they are. Nothing is signed, no balance
@@ -258,10 +261,10 @@ browser normalises before posting), so one signature has one encoding and one ev
   add form with no word why; "This is me" sat on the Group tab only. History now shows "Add expenses here too" with
   "This is me: use my passkey" where the form goes. With `TICK_SYNC` that same passkey check links the device, so the
   add form and the person's ticks arrive together.
-- **Recap (this device, `chit:history-view`):** once the person ticks, a small "Recap" button sits on History's title
-  line beside "Tick off all" (on that line, so the list never moves when it appears). Pressed: every row in full
-  colour, no rings, no seen line, no "Tick off all", a recap of the trip. It changes only the look; the ticks stay as
-  they were.
+- **The Ticks switch (this device, `chit:history-view`):** once the person has ticked in the group, a small "Ticks"
+  switch, on, sits on History's title line beside "Tick off all" (on that line, so the list never moves when it
+  appears). Off: every row in full colour, no rings, no seen line, no "Tick off all", a recap of the trip. It changes
+  only the look; the ticks stay as they were.
 
 ### Any append-only store (`foldLog`)
 
