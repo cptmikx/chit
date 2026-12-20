@@ -23,6 +23,9 @@ Claude:  shows the split  ->  you: "yes"  ->  saved as #12, signed
 anyone:  "who owes what?"  ·  "simplify debts"  ·  "I paid Ben 50 USD"
 ```
 
+> **Early days.** Chit is in early development. It works, and we use it every day, but expect rough edges. Something
+> odd, missing or wrong? [Open an issue](https://github.com/cptmikx/chit/issues). Pull requests are very welcome.
+
 ## What it is
 
 Chit is a shared expense ledger for a group of friends. Instead of filling in forms, each person connects their own
@@ -170,7 +173,7 @@ of free disk. `npm run e2e:screens` runs its main part and refreshes the picture
 
 ## Status
 
-Young: started in December 2026 and used daily by a small group of friends. **Not audited.** Known limits, also
+Early development: started in December 2026 and used daily by a small group of friends. **Not audited.** Known limits, also
 spelled out in [docs/DESIGN.md](docs/DESIGN.md):
 
 - Whoever runs the server sees connector links as they pass, so it could add entries as a member until that link
@@ -188,7 +191,7 @@ spelled out in [docs/DESIGN.md](docs/DESIGN.md):
 
 ## Contributing
 
-Issues and pull requests are welcome. Setup, tests and the few rules (changes to money, signing or the fold need
+Chit is early, so every issue and pull request counts: a bug, a confusing word, a missing feature. Setup, tests and the few rules (changes to money, signing or the fold need
 tests and a second review): [CONTRIBUTING.md](CONTRIBUTING.md). Found a security problem? Please report it
 privately: [SECURITY.md](SECURITY.md).
 
