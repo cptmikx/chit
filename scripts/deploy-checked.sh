@@ -27,3 +27,11 @@ done
 [ "$ok" = 1 ] || { echo "DEPLOY FAILED"; exit 1; }
 sleep 5
 curl -s -m 40 -o /dev/null -w "health %{http_code}\n" "https://$APP.fly.dev/health"
+# every file the live page names, and the service worker, must be there (a file left out of the image once broke
+# notifications: the worker's install fetches them all)
+PAGE=$(curl -s -m 40 "https://$APP.fly.dev/")
+for f in $(printf '%s' "$PAGE" | grep -o '\(href\|src\)="/[^"]*"' | sed 's/^[a-z]*="//; s/"$//') /sw.js /icon.svg /apple-touch-icon.png /icon-512.png; do
+  code=$(curl -s -m 40 -o /dev/null -w "%{http_code}" "https://$APP.fly.dev$f")
+  [ "$code" = 200 ] || { echo "LIVE FILE MISSING: $f ($code)"; exit 1; }
+done
+echo "live files all there"

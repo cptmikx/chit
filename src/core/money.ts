@@ -4,6 +4,7 @@
 import type { CashBody, Currency, DecimalString, Entry, ExpenseBody, Item, Minor, Net, PaymentBody, Share } from "./types.ts";
 import { ChainError } from "./errors.ts";
 import { textProblem } from "./codec.ts";
+import { checkVia } from "./payto.ts";
 
 const EXP0 = new Set(["BIF", "CLP", "DJF", "GNF", "ISK", "JPY", "KMF", "KRW", "PYG", "RWF", "UGX", "UYI", "VND", "VUV", "XAF", "XOF", "XPF"]);
 const EXP3 = new Set(["BHD", "IQD", "JOD", "KWD", "LYD", "OMR", "TND"]);
@@ -39,7 +40,8 @@ const DAY_RE = /^([0-9]{4})-([0-9]{2})-([0-9]{2})$/;
 // said_by (who was speaking, when two people share one assistant account) is optional everywhere: a body without it
 // is exactly what it was before, byte for byte, so no older event changes its hash.
 const EXPENSE_KEYS = ["desc", "date", "time", "end_date", "kind", "place", "tz", "currency", "total", "paid", "items", "owed", "fx", "note", "replaces", "imported", "said_by"];
-const PAYMENT_KEYS = ["from", "to", "currency", "amount", "date", "time", "fx", "note", "replaces", "imported", "said_by"];
+// via (how it was paid, PAY_TO_WRITES) likewise: absent, a payment is what it always was
+const PAYMENT_KEYS = ["from", "to", "currency", "amount", "date", "time", "fx", "note", "replaces", "imported", "said_by", "via"];
 /** "HH:MM", 00:00..23:59. */
 const TIME_RE = /^(?:[01][0-9]|2[0-3]):[0-5][0-9]$/;
 /** An end_date is at most this many days after date. */
@@ -446,6 +448,7 @@ export function validatePayment(b: PaymentBody): void {
   if (o.imported !== undefined) text(o.imported, 1, 120, "imported");
   if (o.replaces !== undefined) seqNo(o.replaces, "replaces");
   if (o.said_by !== undefined) memberId(o.said_by, "said_by");
+  if (o.via !== undefined) checkVia(o.via);
 }
 
 /**

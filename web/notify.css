@@ -6,7 +6,7 @@
 
 .welcome .notify-card { margin-top: 12px; padding: 16px; }
 /* opened at the card (?notify=1): its heading clears the sticky tabs, as "Add an expense" does */
-.notify-sec { scroll-margin-top: 76px; }
+.notify-sec { scroll-margin-top: calc(84px + env(safe-area-inset-top)); }
 .nt-title { display: flex; align-items: center; gap: 8px; }
 .welcome .nt-title { margin: 0 0 6px; font-size: 18px; font-weight: 800; letter-spacing: -0.015em; }
 .dash .nt-title { align-items: center; }
@@ -89,3 +89,12 @@ details.nt-claude { margin-top: 12px; }
 details.nt-claude p { font-size: 15px; }
 details.nt-claude .steps { margin: 10px 0 8px; }
 .nt-prompt { font-family: var(--font); font-size: 14px; line-height: 1.45; word-break: normal; overflow-wrap: anywhere; }
+
+/* ---------------------------------------------------------------- the one offer over History, on a phone */
+
+.nt-ask { margin: 0 0 18px; padding: 14px 16px; }
+.nt-ask-t { display: flex; align-items: center; gap: 8px; margin: 0; font-weight: 700; }
+.nt-ask-t .icon { flex: none; color: var(--accent); }
+.nt-ask-row { display: flex; align-items: center; gap: 16px; margin-top: 10px; }
+.nt-ask-row .linkish.small { margin-top: 0; }
+#app:not([data-tab="history"]) .nt-ask { display: none; }

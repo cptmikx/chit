@@ -50,7 +50,11 @@ Also in the box:
 - **With one friend, no group.** A private tab for two: who paid, split evenly or one owes it all.
 - **Notifications, if you want them.** One short message when someone else adds or changes something, straight from your
   server to your phone. Off until you tap "Notify me".
-- **Tick off what you've seen.** A private mark in History; nobody else sees it, nothing needs confirming.
+- **Tick off what you've seen.** A private mark in History, the same on each of your devices; nobody else sees it.
+- **Ways to pay, and asking for it.** List your Revolut tag, IBAN or USDC address, signed by your passkey. "Ask to pay"
+  tells the person who owes you, with your details ready to copy. Chit never moves money itself.
+- **Where you stand, across everything.** The start page adds up all your groups and tabs, worked out on your phone.
+- **Archive a trip that is over.** It moves out of the way; the next expense brings it back.
 
 ## How it works, in 60 seconds
 
@@ -81,9 +85,10 @@ git clone https://github.com/cptmikx/chit.git && cd chit
 npm ci
 npm run build:web
 
-export CREATE_KEY="$(openssl rand -hex 32)"     # whoever has this can create groups
-echo "create link: http://localhost:8080/new#$CREATE_KEY"
-npm start                                         # http://localhost:8080, data in ./data/chit.sqlite
+cp .env.example .env                                      # the features, switched on
+echo "CREATE_KEY=$(openssl rand -hex 32)" >> .env         # whoever has this key can create groups
+echo "create link: http://localhost:8080/new#$(sed -n 's/^CREATE_KEY=//p' .env)"
+npm start                                                 # http://localhost:8080, data in ./data/chit.sqlite
 ```
 
 `curl http://localhost:8080/health` answers `{"ok":true}`.
@@ -92,11 +97,10 @@ npm start                                         # http://localhost:8080, data 
 `127.0.0.1`: passkeys are tied to the address). Name the group and yourself; your computer asks twice for Touch ID,
 Windows Hello or your phone: once to make the passkey, once to sign. Then invite people from the dashboard.
 
-**Or look at a filled sample group first** (made-up people, software passkeys). In a second terminal, with the same
-key in `CREATE_KEY`:
+**Or look at a filled sample group first** (made-up people, software passkeys). In a second terminal:
 
 ```sh
-printf %s "$CREATE_KEY" | node scripts/sample-group.ts http://localhost:8080
+sed -n 's/^CREATE_KEY=//p' .env | node scripts/sample-group.ts http://localhost:8080
 ```
 
 It prints a dashboard link. Settings (`PORT`, `DB_PATH`, `PUBLIC_ORIGIN`, ...) are listed in
@@ -126,6 +130,7 @@ Things to say:
 | "Ben and Cy share their money, treat them as one" | a signed note; balances show "Ben + Cy" as one line |
 | "add Dana to all the stays except the first night" | one preview of every corrected entry, one yes |
 | "that dinner was 150k, not 140k" | a new entry replaces the old one; nothing is deleted |
+| "ask Cy to pay me back" | a request on Cy's phone and to Cy's assistant, with your ways to be paid; withdraw it any time |
 | "who owes what?" · "simplify debts" | balances in the group's main currency (each currency on request) and the fewest payments that settle everyone |
 | "show everything in EUR" | a converted view: each entry at its own rate, the market rate of its own day where it has none |
 

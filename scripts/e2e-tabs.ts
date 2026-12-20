@@ -2,19 +2,22 @@
 // TAB_WRITES and MEMBER_TABS on, then the same database with both off. Fixture people: Ana, Dana.
 //   t1  Ana makes a group with the create key; Dana joins it (each has a passkey from a group)
 //   t2  Ana starts a tab with Dana from home: exactly one passkey signature, no new passkey
-//   t3  "Let Claude log here too": one signature; Ana's existing Claude link now reads the tab too
+//   t3  that one signature let Ana's existing Claude link in too: it reads the tab at once, with no reconnect
 //   t4  Ana adds "Lunch 24 EUR, I paid, split evenly" with the form's four choices: one signature
 //   t5  Dana opens the link: what she sees; joins with the passkey she already has: one signature
 //   t6  the assistant: a write with no group on a link in two ledgers is refused; with group "Dana" it is saved
 //   t7  home: People (Dana, where Ana stands) and Groups
 //   t8  Ana closes it: one signature; nothing more; her link stops there; readable
 //   t9  a fresh one with the balance, in every currency; Dana joins and marks a payment
+//   t11 (run before t10) the assistant's own link, opened in another browser of Ana's: one signature, the assistant can
+//       log at once; "Find my tabs" brings it to her phone; a second one with the same friend is never made by accident
 //   t10 both switches off: tabs read and take entries; closing and starting are refused
 // Screenshots (390 px, light and dark) go to $E2E_TAB_SHOTS when set. Nothing here writes docs/screens.
 import type { ChildProcess } from "node:child_process";
 import { mkdirSync } from "node:fs";
 import { join } from "node:path";
 import type { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { readable } from "./readable.ts";
 
 type Json = any;
 
@@ -22,6 +25,7 @@ export interface PhoneLike {
   name: string;
   errors: string[];
   sessionId: string;
+  authenticatorId: string;
   cdp: { on(fn: (msg: Json) => void): () => void };
   goto(url: string): Promise<void>;
   eval<T = Json>(expression: string): Promise<T>;
@@ -83,18 +87,20 @@ export async function tabsFlow(kit: TabKit, tmp: string): Promise<void> {
   const port = await kit.freePort();
   const origin = `http://localhost:${port}`;
   const env = { port, origin, dbPath: join(tmp, "tabs.sqlite"), createKey: kit.randomText(40) };
-  const ON = { TAB_WRITES: "on", MEMBER_TABS: "on" };
+  const ON = { TAB_WRITES: "on", MEMBER_TABS: "on", TICK_SYNC: "on" };
   let server: ChildProcess | null = await step(`t0. a second server on ${origin} with TAB_WRITES and MEMBER_TABS on, a temp DB`, () => kit.startServer({ ...env, extra: ON }));
   if (SHOTS) mkdirSync(SHOTS, { recursive: true });
 
-  /** light and dark at 390 px; `prep` puts the page where it should be before each */
+  /** light and dark at 390 px: the screen reads well (scripts/readable.ts), and a picture of it when $E2E_TAB_SHOTS is
+   * set; `prep` puts the page where it should be before each */
   const shot = async (p: PhoneLike, name: string, prep?: () => Promise<unknown>) => {
-    if (!SHOTS) return;
     for (const scheme of ["light", "dark"]) {
       await p.send("Emulation.setEmulatedMedia", { features: [{ name: "prefers-color-scheme", value: scheme }] });
       if (prep) await prep();
-      await sleep(450);
-      await p.screenshot(join(SHOTS, `${name}-${scheme}.png`));
+      await sleep(SHOTS ? 450 : 300);
+      const r = await p.eval<Json>(readable("body"));
+      check(r.problems.length === 0 && r.texts > 0, `${name} reads well (${scheme})`, r.problems);
+      if (SHOTS) await p.screenshot(join(SHOTS, `${name}-${scheme}.png`));
     }
     await p.send("Emulation.setEmulatedMedia", { features: [] });
   };
@@ -105,6 +111,10 @@ export async function tabsFlow(kit: TabKit, tmp: string): Promise<void> {
   const noGroupWord = async (p: PhoneLike, where: string) => {
     const found = await p.eval<string[]>(GROUP_WORD);
     check(!found.length, `${where}: the word "group" appears nowhere on screen`, found);
+  };
+  const noGroupWordIn = async (p: PhoneLike, selector: string) => {
+    const text = await p.eval<string>(`document.querySelector(${JSON.stringify(selector)})?.innerText ?? ''`);
+    check(text !== "" && !/\bgroups?\b/i.test(text), `${selector}: no word "group"`, text);
   };
   const signs = async (p: PhoneLike) => (await p.passkeys()).signCount;
 
@@ -147,6 +157,12 @@ export async function tabsFlow(kit: TabKit, tmp: string): Promise<void> {
       const page = await ana.eval<Json>("({ band: document.querySelector('.invite-from')?.innerText, title: document.querySelector('h1.invite-name')?.innerText, me: document.querySelector('.join-as')?.innerText, lede: document.querySelector('.slip-lede')?.innerText, hint: document.querySelector('.tab-start .hint')?.innerText, primaries: document.querySelectorAll('#app .btn.primary').length })");
       check(page.band === "With a friend" && page.me === "You are Ana." && /Nobody else can join/.test(page.lede) && page.primaries === 1, "the start page: 'With a friend', 'You are Ana.', nobody else can join, one primary button", page);
       check(/One Face ID/.test(page.hint), "it says: one Face ID", page.hint);
+      const opt = await ana.eval<Json>("(() => { const l = document.querySelector('.tab-claude-opt'); const b = document.querySelector('#tab-claude'); return l && b ? { seen: l.getClientRects().length > 0, on: b.checked, text: l.innerText.replace(/\\s+/g, ' ').trim(), h: Math.round(l.getBoundingClientRect().height) } : null; })()");
+      check(
+        opt?.seen && opt.on && opt.h >= 44 && opt.text === "Claude can log here too Your Claude link reads and logs in this tab. Anyone who uses that Claude account sees it too.",
+        "a ticked box says Claude can log here too, and who sees it then",
+        opt,
+      );
       await noGroupWord(ana, "the start page");
       await shot(ana, "02-start", () => top(ana));
       const before = await ana.passkeys();
@@ -164,35 +180,21 @@ export async function tabsFlow(kit: TabKit, tmp: string): Promise<void> {
       check(tabs.join(",") === "History,Balances,Settings", "tabs: History, Balances, Settings", tabs);
       const steps = await ana.eval<Json>("[...document.querySelectorAll('.tab-step')].map((s) => ({ n: s.dataset.step, title: s.querySelector('.tab-step-title').textContent, lede: s.querySelector('.tab-step-lede').textContent, buttons: [...s.querySelectorAll('.tab-step-acts button')].map((b) => b.textContent.trim()) }))");
       check(
-        steps.length === 2 && steps[0].title === "Send Dana the link" && JSON.stringify(steps[0].buttons) === JSON.stringify(["Share the link", "Later"]),
-        "step 1: 'Send Dana the link' with Share the link and an equal Later",
+        steps.length === 1 && steps[0].title === "Send Dana the link" && JSON.stringify(steps[0].buttons) === JSON.stringify(["Share the link", "Later"]),
+        "one step: 'Send Dana the link' with Share the link and an equal Later",
         steps,
       );
-      check(
-        steps[1]?.title === "Let Claude log here too" &&
-          steps[1].lede === "The same Claude link can then read and log in this tab. Anyone who uses that Claude account sees it too." &&
-          JSON.stringify(steps[1].buttons) === JSON.stringify(["Let Claude log here", "Not now"]),
-        "step 2: 'Let Claude log here too', in the agreed words, with an equal Not now",
-        steps[1],
-      );
+      const inNow = await ana.eval<string>("document.querySelector('.tab-claude-in')?.innerText.replace(/\\s+/g, ' ').trim() ?? ''");
+      check(inNow === "Claude can log here now: “lunch with Dana, I paid 24, split evenly”.", "it says Claude can log here now, and what to tell it", inNow);
       const joinLink = await ana.eval<string>("document.querySelector('[data-step=\"send\"] .linkbox')?.textContent.trim() ?? ''");
       must(new RegExp(`^${origin}/join/[A-Za-z0-9_-]{16,32}#[A-Za-z0-9_-]+\\.m2\\.[A-Za-z0-9_-]{43}$`).test(joinLink), "Dana's join link (m2)", joinLink.replace(/#.*/, "#..."));
       await shot(ana, "03-send-step", () => scrollTo(ana, ".tab-steps"));
-      await shot(ana, "04-claude-step", () => scrollTo(ana, '[data-step="claude"]', 80));
       return { dash, joinLink, group: new URL(dash).pathname.split("/")[2]! };
     });
 
     // ------------------------------------------------------------ t3
     const anaMcp = await kit.connect(t1.anaLink);
-    await step("t3. 'Let Claude log here': one signature; Ana's existing link now reads the tab as 'just you and Dana'", async () => {
-      const g0 = await kit.ok(anaMcp, "chit_group");
-      check(g0.data.groups === undefined, "before: Ana's link is in one ledger (Flat)", g0.text.split("\n")[0]);
-      const s0 = await signs(ana);
-      await ana.tap({ button: "Let Claude log here", within: '[data-step="claude"]' });
-      const said = await ana.waitFor<string>(kit.errorOr('[data-step="claude"]', "document.querySelector('[data-step=\"claude\"] .status.ok')?.textContent.trim() || null"), "Claude step done", 30_000);
-      must(!said.startsWith("ERROR"), "the link was brought in", said);
-      check(/^Done\. Tell Claude: “lunch with Dana, I paid 24, split evenly”\.$/.test(said), "it says what to tell Claude", said);
-      check((await signs(ana)) === s0 + 1, "one passkey signature");
+    await step("t3. Ana's existing link, with nothing more done and no reconnect, reads the tab as 'just you and Dana'", async () => {
       const g1 = await kit.ok(anaMcp, "chit_group");
       check(/^This link is in 2 ledgers/.test(g1.text) && /just you and Dana \(group "Dana"\)/.test(g1.text), "chit_group: 2 ledgers, the tab as 'just you and Dana'", g1.text.split("\n").slice(0, 4));
     });
@@ -255,6 +257,7 @@ export async function tabsFlow(kit: TabKit, tmp: string): Promise<void> {
       must((await kit.dashboardReady(dana)).ok, "Dana's dashboard verifies");
       const title = await dana.eval<string>("document.querySelector('h1.band-title')?.innerText ?? ''");
       check(title === "Ana", "Dana's title: Ana", title);
+      await dana.waitFor("document.querySelector('[data-step=\"claude\"]') ? true : null", "Dana's Claude step, once her records were read");
       const steps = await dana.eval<string[]>("[...document.querySelectorAll('.tab-step-title')].map((t) => t.textContent)");
       check(JSON.stringify(steps) === JSON.stringify(["Let Claude log here too"]), "after joining, only 'Let Claude log here too' is offered", steps);
       await dana.tap({ button: "Not now", within: '[data-step="claude"]' });
@@ -457,7 +460,219 @@ export async function tabsFlow(kit: TabKit, tmp: string): Promise<void> {
       check(/^Ana owes you 5\.00\s*USD/.test(hero), "left: Ana owes Dana 5.00 USD", hero);
     });
 
+    await step("t9g. Flat grows to three while Ana has 'Dana paid, I owe all' typed in: the ordinary form keeps it (paid by Dana, only Ana in)", async () => {
+      await ana.goto(t1.flat);
+      must((await kit.dashboardReady(ana)).ok, "Flat verifies");
+      await ana.eval("(() => { document.querySelector('.add-card').open = true; return true; })()");
+      await ana.type("#add-desc", "Tickets");
+      await ana.type("#add-amt", "30");
+      await ana.tap('#add-split4 [data-c="them-all"]');
+      await kit.dashInvite(ana, "Eli");
+      await openTab(ana, "history");
+      const form = await ana.waitFor<Json>("(() => { const p = document.querySelector('#add-payer'); if (!p.getClientRects().length) return null; return { payer: p.selectedOptions[0].textContent, amt: document.querySelector('#add-amt').value, sum: document.querySelector('.more-sum').textContent, on: [...document.querySelectorAll('#add-split .pchip[aria-pressed=\"true\"]')].map((c) => c.querySelector('.pchip-n').textContent) }; })()", "the ordinary form, three people");
+      check(form.payer === "Dana" && form.amt === "30" && JSON.stringify(form.on) === '["Ana"]' && /Ana$/.test(form.sum), "paid by Dana, only Ana in, the amount still there", form);
+    });
+
     // ------------------------------------------------------------ t10
+    // ------------------------------------------------------------ t11
+    /** Another browser of the same person: their passkey, and Flat opened there with "This is me". */
+    const otherBrowser = async (from: PhoneLike, name: string): Promise<PhoneLike> => {
+      const { credentials } = await from.send("WebAuthn.getCredentials", { authenticatorId: from.authenticatorId });
+      const p = await kit.openPhone(name);
+      for (const c of credentials) {
+        await p.send("WebAuthn.addCredential", {
+          authenticatorId: p.authenticatorId,
+          credential: { credentialId: c.credentialId, isResidentCredential: true, rpId: c.rpId, privateKey: c.privateKey, userHandle: c.userHandle, signCount: c.signCount },
+        });
+      }
+      await p.goto(t1.flat);
+      must((await kit.dashboardReady(p)).ok, `Flat in ${name}`);
+      await p.waitFor(kit.hasButton("This is me: use my passkey"), "'This is me'");
+      await p.tap({ button: "This is me: use my passkey" });
+      await p.waitFor(kit.errorOr("#app", "!!document.querySelector('#link-label') || null"), "known there", 30_000);
+      return p;
+    };
+    const rows = (p: PhoneLike) => p.eval<string[]>("[...document.querySelectorAll('.home-people li[data-g] .gl-name')].map((x) => x.textContent)");
+    const message = "(() => { const m = document.querySelector('.tab-have'); return m ? { title: m.querySelector('h1').textContent, text: m.querySelector('.lede').textContent, buttons: [...m.querySelectorAll('button, a.btn')].map((b) => b.textContent.trim()) } : null; })()";
+
+    await step("t11a. The assistant gives Ana a link for Cy; she opens it in another browser: one signature, and the same assistant logs there at once", async () => {
+      const asked = await kit.ok(anaMcp, "chit_start_tab", { with: "Cy" });
+      check(new RegExp(`^${origin}/tab#with=Cy&link=[A-Za-z0-9_-]{43}$`).test(asked.data.url), "the link names the friend and which connector asked (its public key)", asked.data.url);
+      const laptop = await otherBrowser(ana, "Ana's laptop (tabs)");
+      await laptop.goto(asked.data.url);
+      await laptop.waitFor(kit.hasButton("Start with my passkey"), "the start page in the other browser");
+      check(await laptop.eval<boolean>("document.querySelector('#tab-claude').checked && document.querySelector('.tab-claude-opt').getClientRects().length > 0 && !document.querySelector('.tab-claude-none').getClientRects().length"), "'Claude can log here too' is there and ticked, though this browser never made the link");
+      await shot(laptop, "16-asked", () => top(laptop));
+      const s0 = await signs(laptop);
+      await laptop.tap({ button: "Start with my passkey" });
+      const said = await laptop.waitFor<string>(kit.errorOr("#app", "document.querySelector('.tab-claude-in')?.innerText.trim() || null"), "started", 30_000);
+      check(said === "Claude can log here now. Go back to it and say “done”.", "'Claude can log here now. Go back to it and say “done”.'", said);
+      check((await signs(laptop)) === s0 + 1, "one signature for both");
+      const done = await kit.ok(anaMcp, "chit_add_expense", { group: "Cy", desc: "Museum", total: "18", currency: "EUR", paid_by: "Cy", split_equally: ["me", "Cy"], confirmed: true });
+      check(done.data.status === "recorded" && /just you and Cy/.test(done.text), "the assistant logs with group 'Cy', no reconnect", done.text.split("\n").slice(-3));
+    });
+
+    await step("t11b. Ana's phone, linked by what she signed on it, lists it by itself; a phone never linked doesn't until 'Find my tabs', one signature, which then holds for her ticks in every record too", async () => {
+      await ana.goto(`${origin}/`);
+      const signed0 = await signs(ana);
+      const cyGroup = await ana.waitFor<string>("[...document.querySelectorAll('.home-people li[data-g]')].find((x) => x.querySelector('.gl-name').textContent === 'Cy')?.dataset.g ?? null", "Cy on home by itself");
+      check((await signs(ana)) === signed0 && !(await ana.eval<boolean>("!!document.querySelector('.find-tabs button')")), "no signature asked for, and no button");
+      // her phone as an older build left it: nothing on it is linked, and Cy never came
+      await ana.eval(`(() => { for (const k of Object.keys(localStorage)) { if (k === 'chit:g:${cyGroup}' || k.startsWith('chit:tick-sync:')) { localStorage.removeItem(k); continue; } if (!k.startsWith('chit:g:')) continue; const g = JSON.parse(localStorage.getItem(k)); for (const f of ['tick_link', 'tabs_link', 'tabs_dead']) delete g[f]; localStorage.setItem(k, JSON.stringify(g)); } return true; })()`);
+      await ana.goto(`${origin}/`);
+      await ana.waitFor("document.querySelector('.find-tabs button') ? true : null", "'Find my tabs' on home");
+      check(!(await rows(ana)).includes("Cy"), "Cy isn't here yet", await rows(ana));
+      await noGroupWordIn(ana, ".find-tabs");
+      await shot(ana, "17-find", () => scrollTo(ana, ".find-tabs", 200));
+      const s0 = await signs(ana);
+      await ana.tap({ button: "Find my tabs" });
+      const row = await ana.waitFor<string>(
+        kit.errorOr(".find-tabs", "(() => { const li = [...document.querySelectorAll('.home-people li[data-g]')].find((x) => x.querySelector('.gl-name').textContent === 'Cy'); return li && li.querySelector('.gl-sum') ? li.innerText.replace(/\\s+/g, ' ').trim() : null; })()"),
+        "Cy on home",
+        30_000,
+      );
+      check(row === "Cy You owe Cy 9.00 EUR · Cy hasn't joined yet", "People: Cy · You owe Cy 9.00 EUR · Cy hasn't joined yet", row);
+      check((await signs(ana)) === s0 + 1, "one signature");
+      check(!(await ana.eval<boolean>("!!document.querySelector('.find-tabs button')")), "the button is gone");
+      // that one proof is the person's, not one record's: her ticks with Cy go up with it, nothing more asked
+      const cyDash = await ana.eval<string>(`document.querySelector('.home-people li[data-g="${cyGroup}"] a').href`);
+      await ana.goto(cyDash);
+      await ana.waitFor(`JSON.parse(localStorage.getItem('chit:g:${cyGroup}') || '{}').tick_link && localStorage.getItem('chit:tick-sync:${cyGroup}') ? true : null`, "the tab with Cy linked by the same proof");
+      check((await signs(ana)) === s0 + 1 && !(await ana.eval<boolean>("!!document.querySelector('.tick-sync')")), "still the one signature; nothing says the ticks are only here");
+      await ana.goto(`${origin}/tab#with=cy`);
+      const have = await ana.waitFor<Json>(message, "'You already have one'");
+      check(have.title === "You already have one with Cy" && have.text === "Claude can log here already." && JSON.stringify(have.buttons) === JSON.stringify(["Open you and Cy", "A different Cy? Start a new one"]), "starting another with Cy leads to the one she has", have);
+    });
+
+    await step("t11c. Dana has one with Ben that Claude isn't in, made in another browser; the assistant's link on her phone: no second one is made, one more signature lets Claude into it", async () => {
+      const danaMcp = await kit.connect(t1.danaLink);
+      const laptop = await otherBrowser(dana, "Dana's laptop (tabs)");
+      await laptop.goto(`${origin}/tab#with=Ben`);
+      await laptop.waitFor(kit.hasButton("Start with my passkey"), "the start page");
+      await laptop.tap(".tab-claude-opt");
+      check(!(await laptop.eval<boolean>("document.querySelector('#tab-claude').checked")), "she unticks Claude");
+      await laptop.tap({ button: "Start with my passkey" });
+      await laptop.waitFor(kit.errorOr("#app", "document.querySelector('.tab-steps') ? true : null"), "started", 30_000);
+      check(!(await laptop.eval<boolean>("!!document.querySelector('.tab-claude-in, .tab-noclaude')")), "nothing about Claude: she said no");
+      const made = new URL(await laptop.eval<string>("location.href")).pathname.split("/")[2]!;
+      const asked = await kit.ok(danaMcp, "chit_start_tab", { with: "Ben" });
+      check(asked.data.status === "link", "the assistant isn't told of a tab it isn't in", asked.text.split("\n")[0]);
+      // her phone as an older build left it: not linked, so it never heard of the one from the laptop
+      await dana.eval(`(() => { for (const k of Object.keys(localStorage)) { if (k === 'chit:g:${made}') { localStorage.removeItem(k); continue; } if (!k.startsWith('chit:g:')) continue; const g = JSON.parse(localStorage.getItem(k)); for (const f of ['tick_link', 'tabs_link', 'tabs_dead']) delete g[f]; localStorage.setItem(k, JSON.stringify(g)); } return true; })()`);
+      await dana.goto(asked.data.url);
+      await dana.waitFor(kit.hasButton("Start with my passkey"), "the start page on her phone, which doesn't know that one");
+      await dana.tap({ button: "Start with my passkey" });
+      const have = await dana.waitFor<Json>(message, "'You already have one'", 30_000);
+      check(
+        have.title === "You already have one with Ben" && /^Claude isn't in it yet\. The same Claude link can then read and log/.test(have.text) && have.buttons[0] === "Let Claude log here",
+        "no second one: 'You already have one with Ben', with 'Let Claude log here'",
+        have,
+      );
+      await noGroupWord(dana, "the 'already have one' page");
+      await shot(dana, "18-have-one", () => top(dana));
+      const href = await dana.eval<string>("document.querySelector('.tab-have a.btn').href");
+      check(new URL(href).pathname.split("/")[2] === made, "it is the one from the other browser", href.replace(/#.*/, "#..."));
+      await dana.goto(href);
+      const line = await dana.waitFor<string>("document.querySelector('.tab-noclaude')?.innerText.replace(/\\s+/g, ' ').trim() || null", "the line under its title");
+      check(line === "Claude can't see this yet · Let Claude log here", "opened: 'Claude can't see this yet · Let Claude log here'", line);
+      await shot(dana, "19-noclaude", () => top(dana));
+      await dana.goto(asked.data.url);
+      await dana.waitFor(message, "'You already have one', at once now");
+      const s0 = await signs(dana);
+      await dana.tap({ button: "Let Claude log here" });
+      const said = await dana.waitFor<string>(kit.errorOr(".tab-have", "document.querySelector('.tab-have .status.ok')?.textContent.trim() || null"), "Claude let in", 30_000);
+      check(said === "Done: Claude can log here now. Go back to it and say “done”.", "'Done: Claude can log here now. Go back to it and say “done”.'", said);
+      check((await signs(dana)) === s0 + 1, "one signature");
+      const g = await kit.ok(danaMcp, "chit_group", { group: "Ben" });
+      check(/just you and Ben/.test(g.text), "the same assistant reads it at once, by name", g.text.split("\n")[0]);
+    });
+
+    await step("t11d. Ana's home across all of it: the number on top is what the rows add up to, what she spent by kind and by place; drawn at once the next time, and gone with 'Not you?'", async () => {
+      const day = (n: number) => new Date(Date.now() - n * 86_400_000).toISOString().slice(0, 10);
+      const add = (o: Json) => kit.ok(anaMcp, "chit_add_expense", { group: "Flat", currency: "EUR", paid_by: "me", split_equally: ["me", "Dana"], confirmed: true, ...o });
+      await add({ desc: "Rent", total: "640", kind: "stay", date: day(44), paid_by: "Dana" });
+      await add({ desc: "Big shop", total: "96.40", kind: "groceries", date: day(20) });
+      await add({ desc: "Dinner", total: "58", kind: "food", date: day(9) });
+      await add({ desc: "Bus passes", total: "44", kind: "transport", date: day(2) });
+      const BAND = "(() => { const b = document.querySelector('.home-stand'); const t = (q) => b?.querySelector(q)?.textContent.replace(/\\s+/g, ' ').trim() ?? ''; return b && b.querySelector('.hero-amt') ? { label: t('.st-label'), amount: t('.hero-amt'), get: t('.stand-two p:first-child b'), owe: t('.stand-two p:last-child b'), sub: t('.st-sub') } : null; })()";
+      const CARD = "(() => { const c = document.querySelector('.home-spend'); if (!c || c.hidden || !c.querySelector('.hs-total')) return null; const t = (e) => e.textContent.replace(/\\s+/g, ' ').trim(); return { title: t(c.querySelector('.hs-k')), total: t(c.querySelector('.hs-total')), sub: t(c.querySelector('.hs-sub')), kinds: [...c.querySelectorAll('.hs-rows:not(.hs-where) .hs-row')].map((r) => t(r.querySelector('.hs-name')) + ' ' + t(r.querySelector('.hs-val'))), where: [...c.querySelectorAll('.hs-where .hs-row')].map((r) => t(r.querySelector('.hs-name')) + ' ' + t(r.querySelector('.hs-val'))), ranges: [...c.querySelectorAll('.hs-range button')].map(t), cols: c.querySelectorAll('.hs-col').length }; })()";
+      await ana.goto(`${origin}/`);
+      await ana.waitFor("/Dana/.test(document.querySelector('.home-groups li .gl-sum')?.textContent ?? '') || null", "Flat's row, refreshed here without opening it");
+      const band = await ana.waitFor<Json>(BAND, "the number on top");
+      const rowTexts = await ana.eval<string[]>("[...document.querySelectorAll('.home-people > ul li .gl-sum, .home-groups > ul li .gl-sum')].map((x) => x.textContent)");
+      // the rows in words, added up here in cents: "Dana owes you 12.00 EUR" counts up, "You owe Dana 5.00 EUR" down
+      let get = 0;
+      let owe = 0;
+      for (const m of rowTexts.join(" · ").matchAll(/(You owe [^·]*?|[^·]*? owes you) ([\d,]+\.\d\d) EUR/g)) {
+        const c = Math.round(Number(m[2]!.replace(/,/g, "")) * 100);
+        if (m[1]!.startsWith("You owe")) owe += c;
+        else get += c;
+      }
+      const eur = (c: number) => (c / 100).toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+      check(get + owe > 0 && band.amount === `${eur(Math.abs(get - owe))} EUR` && band.label === (get > owe ? "All together, you get back" : "All together, you owe"), "the number on top is the rows added up", { band, rowTexts, get, owe });
+      check(!get || !owe || (band.get === eur(get) && band.owe === eur(owe)), "and what is owed to her and what she owes, apart", { band, get, owe });
+      check(/USD/.test(rowTexts.join(" ")) === /^Not in it, no rate into EUR: .*USD/.test(band.sub), "dollars with no rate are named, not added", { band, rowTexts });
+      const card = await ana.waitFor<Json>(CARD, "what she spent");
+      check(card.kinds[0] === "Places to stay 320" && card.kinds.includes("Groceries 48") && card.kinds.includes("Getting around 22") && card.where[0].startsWith("Flat ") && card.ranges.join() === "30 days,All", "by kind (her halves), by place, two ranges", card);
+      await shot(ana, "21-numbers", () => top(ana));
+      await shot(ana, "22-spent", () => scrollTo(ana, ".home-spend"));
+      await ana.tap('.hs-range [data-range="30d"]');
+      const month = await ana.eval<Json>(CARD);
+      check(month.cols <= 30 && !month.kinds.some((k: string) => k.startsWith("Places")) && month.kinds[0] === "Groceries 48", "30 days: the rent before that is out", month);
+      await ana.tap(".hs-rows .hs-row");
+      const one = await ana.eval<Json>(CARD);
+      check(one.title === "Groceries" && one.total === "48.20 EUR" && /^1 expense · \d+% of your spending$/.test(one.sub), "a kind tapped is read out on top", one);
+      await shot(ana, "23-one-kind", () => scrollTo(ana, ".home-spend"));
+      await ana.tap('.hs-range [data-range="all"]');
+
+      // the next visit: no "Adding it up…", the same numbers in the very first picture, and nothing drawn twice; a table
+      // opened meanwhile stays open (watched from the page's first moment)
+      const watch = await ana.send("Page.addScriptToEvaluateOnNewDocument", {
+        source: `window.__draws = []; window.__top = []; new MutationObserver((l) => { for (const m of l) { const e = m.target.closest && m.target.closest('.home-stand, .home-spend, .home-cur'); if (e && m.target === e && m.addedNodes.length) window.__draws.push(e.className); } const t = document.querySelector('.home-stand')?.innerText; if (t && t !== window.__top.at(-1)) window.__top.push(t); }).observe(document, { childList: true, subtree: true });`,
+      });
+      await ana.goto(`${origin}/`);
+      const again = await ana.waitFor<Json>(BAND, "the number on top again");
+      await ana.eval("(() => { document.querySelector('.hs-table').open = true; return true; })()");
+      check(JSON.stringify(again) === JSON.stringify(band), "the same numbers at once", { again, band });
+      await sleep(1500);
+      const seen = await ana.eval<Json>("({ draws: window.__draws, top: window.__top, open: document.querySelector('.hs-table').open, kept: Object.keys(JSON.parse(localStorage.getItem('chit:home-stats')).slices).length })");
+      check(seen.top.length === 1 && seen.draws.filter((d: string) => d.includes("home-stand")).length <= 1 && seen.draws.filter((d: string) => d.includes("home-spend")).length <= 1 && seen.open === true, "drawn once, and left alone by the check that follows", seen);
+      await ana.send("Page.removeScriptToEvaluateOnNewDocument", { identifier: watch.identifier });
+
+      // the same words as on Flat's own page
+      const flatRow = await ana.eval<string>("document.querySelector('.home-groups li .gl-sum').textContent");
+      await ana.goto(t1.flat);
+      must((await kit.dashboardReady(ana)).ok, "Flat");
+      const head = await ana.eval<string>("(document.querySelector('.standing .st-label').textContent + ' ' + (document.querySelector('.standing .hero-amt')?.textContent ?? '')).trim()");
+      check(head === flatRow, "Flat's row says what Flat's page says", { head, flatRow });
+
+      // dollars on top: what has no rate into them is named instead
+      await ana.goto(`${origin}/`);
+      await ana.waitFor(BAND, "the number on top");
+      await ana.eval("(() => { const s = document.querySelector('.cur-pick'); s.value = 'USD'; s.dispatchEvent(new Event('change')); return true; })()");
+      const usd = await ana.waitFor<string>("(() => { const t = document.querySelector('.home-stand').textContent; return /no rate into USD/.test(t) ? t : null; })()", "in USD");
+      check(/EUR/.test(usd), "USD picked: the euros are named", usd);
+      await ana.goto(`${origin}/`);
+      check((await ana.waitFor<string>("document.querySelector('.cur-pick')?.value || null", "the pick")) === "USD", "the currency picked stays");
+      await ana.eval("(() => { const s = document.querySelector('.cur-pick'); s.value = 'EUR'; s.dispatchEvent(new Event('change')); return true; })()");
+      await ana.waitFor("/no rate into EUR/.test(document.querySelector('.home-stand').textContent) || !/no rate/.test(document.querySelector('.home-stand').textContent) || null", "EUR again");
+
+      // another phone of hers, unlinked in Flat: none of its numbers stay, on the page or in the browser
+      const p = await otherBrowser(ana, "Ana's old phone (tabs)");
+      await p.goto(`${origin}/`);
+      await p.waitFor(CARD, "her numbers there");
+      await p.eval("(() => { for (const k of Object.keys(localStorage).filter((x) => x.startsWith('chit:g:'))) { const g = JSON.parse(localStorage.getItem(k)); if (g.me) g.me = { member: g.me.member, cred: 'c29tZW9uZSBlbHNl' }; localStorage.setItem(k, JSON.stringify(g)); } return true; })()");
+      // as another window of that browser would have done it: this one is told, and shows it at once
+      await p.eval("(() => { window.dispatchEvent(new StorageEvent('storage', { key: Object.keys(localStorage).find((x) => x.startsWith('chit:g:')) })); return true; })()");
+      check(await p.eval<boolean>("(document.querySelector('.home-stand')?.hidden ?? true) && (document.querySelector('.home-spend')?.hidden ?? true)"), "changed in another window: her numbers go from this one at once");
+      await p.send("Page.addScriptToEvaluateOnNewDocument", { source: "window.__first = null; new MutationObserver(() => { window.__first ??= document.querySelector('.home-stand')?.innerText || null; }).observe(document, { childList: true, subtree: true });" });
+      await p.goto(`${origin}/`);
+      const first = await p.waitFor<string>("window.__first || null", "the first picture after someone else signed in");
+      check(/Adding it up/.test(first), "someone else here now: nothing of hers is drawn from what was kept", first);
+      const gone = await p.waitFor<Json>("(() => { const b = document.querySelector('.home-stand'); return !b || b.hidden ? { card: !!document.querySelector('.home-spend:not([hidden])'), sums: [...document.querySelectorAll('.home-groups .gl-sum')].map((x) => x.textContent), kept: Object.keys(JSON.parse(localStorage.getItem('chit:home-stats')).slices).length } : null; })()", "no numbers once the records are in");
+      check(!gone.card && !gone.sums.length && gone.kept === 0, "and nothing is worked out for a passkey that isn't in the records", gone);
+    });
+
     await step("t10. The same database with both switches off: the tabs read and take entries; closing is refused; /tab says it isn't on", async () => {
       await kit.stopProcess(server);
       server = null;
@@ -468,9 +683,25 @@ export async function tabsFlow(kit: TabKit, tmp: string): Promise<void> {
       await ana.type("#add-desc", "Coffee");
       await ana.type("#add-amt", "4");
       await ana.eval("(() => { const c = document.getElementById('add-cur'); c.value = 'EUR'; c.dispatchEvent(new Event('change')); return true; })()");
+      // two people have the four choices; shares and amounts are one tap further, and Evenly leads back
+      const SPLIT = `(() => { const on = (q) => { const e = document.querySelector(q); return !!e && e.getClientRects().length > 0; }; return { four: on('#add-split4'), payer: on('#add-payer'), seg: on('#add-mode'), rows: [...document.querySelectorAll('#add-rows .sp-row')].filter((r) => r.getClientRects().length).map((r) => r.querySelector('.sp-who').innerText.replace(/\\s+/g, ' ').trim()), line: document.querySelector('.add-each').innerText.replace(/\\s+/g, ' ').trim() }; })()`;
+      await ana.tap("#add-other-way");
+      const shares = await ana.eval<Json>(SPLIT);
+      check(!shares.four && shares.payer && shares.seg && JSON.stringify(shares.rows) === JSON.stringify(["Ana 2.00 EUR", "Dana 2.00 EUR"]), "'Split by shares or amounts' puts Paid by and a row each where the four choices were", shares);
+      await shot(ana, "20-two-shares", () => scrollTo(ana, ".add-sec", 72));
+      await ana.tap('#add-mode [data-mode="even"]');
+      const back = await ana.eval<Json>(SPLIT);
+      check(back.four && !back.payer && !back.seg && !back.rows.length, "Evenly: the four choices again", back);
+      await ana.tap("#add-other-way");
+      await ana.tap('#add-mode [data-mode="amounts"]');
+      await ana.eval("(() => { const i = document.querySelectorAll('#add-rows .sp-in'); i[0].value = '1'; i[0].dispatchEvent(new Event('input')); i[1].value = '3'; i[1].dispatchEvent(new Event('input')); return true; })()");
+      const sums = await ana.eval<Json>(SPLIT);
+      check(sums.line === "Adds up to 4.00 EUR.", "1 and 3 of 4: 'Adds up to 4.00 EUR.'", sums);
       await ana.tap({ button: "Add with my passkey" });
       const said = await ana.waitFor<string>(kit.errorOr(".add-actions", "document.querySelector('.add-actions .status.ok')?.textContent.trim() || null"), "the coffee saved", 30_000);
       check(!said.startsWith("ERROR"), "an entry in a stored tab still goes in with the switches off", said);
+      const coffee = await ana.waitFor<string>("[...document.querySelectorAll('.history-sec .trow')].map((r) => r.textContent.replace(/\\s+/g, ' ')).find((t) => /Coffee/.test(t)) || null", "the coffee in History");
+      check(/1\.00/.test(coffee) && /3\.00/.test(coffee) && (await ana.eval<Json>(SPLIT)).four, "the card holds 1.00 and 3.00; the form is back to the four choices", coffee);
       await openTab(ana, "group");
       await ana.tap({ button: "Close it", within: ".tab-close-sec" });
       await ana.tap({ button: "Close it with my passkey" });

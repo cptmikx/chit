@@ -6,17 +6,55 @@
 // permission back from a site whose push shows nothing), and a newer one of the same group replaces the one still on
 // screen, saying how many came before. A tap opens the group at that entry.
 // A changed sw.js installs at once and takes over open pages (an open older page keeps working: nothing it calls
-// changed). Its install fetches every file again into the same cache, so the name stays (scripts/e2e.ts reads it).
+// changed). The cache keeps its name (scripts/e2e.ts reads it).
+//
+// The page's script and styles are one set per build: the page names them `/app.js?v=<build>` (src/server/http.ts
+// serveShell), and each is kept under that full name, taken from the copy first (a build's file never changes). So a
+// page kept here loads its own build's files, a fresh page fetches the fresh ones, and a new script never meets old
+// styles. When a fresh page is kept, its files are fetched with it and older builds' files go.
 const CACHE = "chit-shell-v1";
 const SHELL = "/";
-const FILES = ["/app.js", "/app.css", "/notify.css", "/icon.svg", "/apple-touch-icon.png", "/icon-512.png", "/manifest.webmanifest"];
+const BUILT = ["/app.js", "/app.css", "/notify.css"];
+const FILES = ["/icon.svg", "/apple-touch-icon.png", "/icon-512.png", "/manifest.webmanifest"];
 const PAGE = /^\/(?:$|new\/?$|(?:g|join)\/[A-Za-z0-9_-]{1,64}\/?$)/;
+const NAMED = /(?:src|href)="(\/(?:app\.js|app\.css|notify\.css)\?v=[A-Za-z0-9_-]{1,32})"/g;
+
+/** the build files a page names */
+function builtOf(html) {
+  return [...html.matchAll(NAMED)].map((m) => m[1]);
+}
+
+/** Keep a page, then its build's files: the page on screen asks for them itself (and they are kept as they come), so
+ * only what is still missing after `wait` ms is fetched here. Then other builds' files go. */
+async function keepPage(cache, res, wait) {
+  const html = await res.clone().text();
+  const want = builtOf(html);
+  await cache.put(SHELL, res);
+  if (wait) await new Promise((resolve) => setTimeout(resolve, wait));
+  for (const u of want) if (!(await cache.match(u))) await keepBuilt(cache, u);
+  for (const k of await cache.keys()) {
+    const u = new URL(k.url);
+    if (BUILT.includes(u.pathname) && !want.includes(u.pathname + u.search)) await cache.delete(k);
+  }
+}
+
+/** One build file, kept only when the server says it is that build. */
+async function keepBuilt(cache, u) {
+  const res = await fetch(u, { cache: "no-store" });
+  const v = new URL(u, self.location.origin).searchParams.get("v");
+  if (res.ok && res.headers.get("x-chit-build") === v) await cache.put(u, res.clone());
+  return res;
+}
 
 self.addEventListener("install", (event) => {
   event.waitUntil(
     caches
       .open(CACHE)
-      .then((c) => c.addAll([SHELL, ...FILES]))
+      .then(async (c) => {
+        await c.addAll(FILES);
+        const page = await fetch(SHELL, { cache: "no-store" });
+        if (page.ok) await keepPage(c, page, 0);
+      })
       .then(() => self.skipWaiting()),
   );
 });
@@ -30,6 +68,43 @@ self.addEventListener("activate", (event) => {
   );
 });
 
+/** The page: the network first; on a weak signal, after 2.5 s, the kept copy (with its own build's files). Either way
+ * the fresh page is kept, with its files, for next time. */
+async function page(event, request) {
+  const cache = await caches.open(CACHE);
+  const kept = await cache.match(SHELL);
+  let copy = null;
+  const fresh = fetch(request).then((res) => {
+    if (res.ok) copy = res.clone();
+    return res;
+  });
+  event.waitUntil(fresh.then(() => copy && keepPage(cache, copy, 5000)).catch(() => undefined));
+  if (!kept) return fresh;
+  fresh.catch(() => undefined);
+  const slow = new Promise((resolve) => setTimeout(() => resolve(null), 2500));
+  try {
+    return (await Promise.race([fresh, slow])) || kept;
+  } catch {
+    return kept;
+  }
+}
+
+/** A build file by its full name: the kept copy, else the network (and kept). Offline with nothing kept under this
+ * name: whatever copy of that file there is, so the page still opens. */
+async function built(request, url) {
+  const cache = await caches.open(CACHE);
+  const name = url.pathname + url.search;
+  const kept = await cache.match(name);
+  if (kept) return kept;
+  try {
+    return await keepBuilt(cache, name);
+  } catch (err) {
+    for (const k of await cache.keys()) if (new URL(k.url).pathname === url.pathname) return cache.match(k);
+    throw err;
+  }
+}
+
+/** Icons and the manifest: the network first. */
 async function networkFirst(request, key) {
   const cache = await caches.open(CACHE);
   const kept = await cache.match(key);
@@ -38,7 +113,6 @@ async function networkFirst(request, key) {
     return res;
   });
   if (!kept) return fresh;
-  // weak signal: after 2.5 s use the copy; the request keeps going and refreshes the copy for next time
   fresh.catch(() => undefined);
   const slow = new Promise((resolve) => setTimeout(() => resolve(null), 2500));
   try {
@@ -55,9 +129,14 @@ self.addEventListener("fetch", (event) => {
   if (url.origin !== self.location.origin) return;
   // every page of the app is the same file: one copy under "/" serves them all
   if (req.mode === "navigate" && PAGE.test(url.pathname)) {
-    event.respondWith(networkFirst(new Request(SHELL, { cache: "no-store" }), SHELL));
+    event.respondWith(page(event, new Request(SHELL, { cache: "no-store" })));
     return;
   }
+  if (BUILT.includes(url.pathname) && url.searchParams.has("v")) {
+    event.respondWith(built(req, url));
+    return;
+  }
+  // a build file asked for with no build (a page from before this worker): straight from the network, not kept
   if (FILES.includes(url.pathname)) event.respondWith(networkFirst(req, url.pathname));
 });
 

@@ -1,8 +1,11 @@
 /** Short, phone-readable text for tool results, plus the matching structured data. */
+import { withoutChatQuote } from "../core/note-text.ts";
+import { viaValue, wayLabel } from "../core/payto.ts";
 import { rateText } from "../core/show.ts";
 import { groupFingerprint, ledgerFingerprint } from "../core/chain.ts";
 import { apportion, convertMinor, formatMinor } from "../core/money.ts";
-import type { CashLot, CashLotView, Currency, Entry, ExpenseBody, Fx, MemberId, Minor, Net, PaymentBody, Share, State, Transfer } from "../core/types.ts";
+import type { CashLot, CashLotView, Currency, Entry, ExpenseBody, Fx, MemberId, Minor, Net, PaymentBody, PayVia, Share, State, Transfer } from "../core/types.ts";
+import type { OnChain } from "./payto.ts";
 
 /** A member's name; a party key ("m2+m3") reads "Ben + Cy". */
 export function nameOf(state: State, id: MemberId): string {
@@ -117,7 +120,8 @@ export function expenseLines(state: State, b: ExpenseBody, rateNotes: string[] =
     if (extra < 0) head += ` (incl. discount ${num(-extra, b.currency)})`;
   }
   const lines = [head, ...b.owed.map((s) => `  ${nameOf(state, s.m)} ${num(s.amt, b.currency)}`), ...rateLines(b.fx, b.currency, rateNotes)];
-  if (b.note) lines.push(`Note: ${b.note}`);
+  const facts = b.note ? withoutChatQuote(b.note) : "";
+  if (facts) lines.push(`Note: ${facts}`);
   if (b.imported) lines.push(`Imported: ${b.imported}`);
   if (b.replaces !== undefined) lines.push(`Replaces #${b.replaces} (the old one gets voided)`);
   return lines;
@@ -125,7 +129,9 @@ export function expenseLines(state: State, b: ExpenseBody, rateNotes: string[] =
 
 export function paymentLines(state: State, b: PaymentBody, rateNotes: string[] = []): string[] {
   const lines = [`${nameOf(state, b.from)} paid ${nameOf(state, b.to)} ${money(b.amount, b.currency)} · ${whenText(b)}`, ...rateLines(b.fx, b.currency, rateNotes)];
-  if (b.note) lines.push(`Note: ${b.note}`);
+  if (b.via) lines.push(`Paid ${viaText(b.via)}`);
+  const facts = b.note ? withoutChatQuote(b.note) : "";
+  if (facts) lines.push(`Note: ${facts}`);
   if (b.imported) lines.push(`Imported: ${b.imported}`);
   if (b.replaces !== undefined) lines.push(`Replaces #${b.replaces} (the old one gets voided)`);
   return lines;
@@ -140,8 +146,14 @@ export function isConfirmed(state: State, e: { seq: number; actor: MemberId }): 
   return c !== null && e.seq <= c;
 }
 
-/** One line per entry, for history and void previews. */
-export function entryLine(state: State, e: Entry): string {
+/** How a payment was made, every value in full: "via USDC on Base to 0x4b1e… · tx 0xab…", "via Revolut to @ana". */
+export function viaText(v: PayVia): string {
+  return `via ${wayLabel(v)} to ${viaValue(v)}${v.kind === "crypto" && v.tx ? ` · tx ${v.tx}` : ""}`;
+}
+
+/** One line per entry, for history and void previews. `onChain`: what a chain lookup found for a payment (nothing
+ * while there is no lookup). */
+export function entryLine(state: State, e: Entry, onChain?: OnChain): string {
   let line: string;
   if (e.kind === "expense") {
     const b = e.body;
@@ -150,6 +162,9 @@ export function entryLine(state: State, e: Entry): string {
   } else {
     const b = e.body;
     line = `#${e.seq} ${whenText(b)} · payment ${nameOf(state, b.from)} → ${nameOf(state, b.to)} ${money(b.amount, b.currency)}`;
+    if (b.via) line += ` · ${viaText(b.via)}`;
+    const chain = onChain?.(e.seq);
+    if (chain) line += ` · on chain: ${chain}`;
   }
   const fx = e.body.fx?.[0];
   if (fx) line += ` · ${rateText(e.body.currency, fx.rate, fx.to)}${fx.lots ? " (cash)" : ""}`;
@@ -168,6 +183,12 @@ export function addedSaid(state: State, actor: MemberId, saidBy: MemberId): stri
 function voidSuffix(v: Entry["voided"]): string {
   if (!v) return "";
   return v.replaced_by !== undefined ? ` · REPLACED by #${v.replaced_by}` : ` · VOIDED (#${v.by_seq}${v.reason ? `: ${v.reason}` : ""})`;
+}
+
+/** The note as an assistant gets to see it: an older one that quotes the chat comes without the quote, so nobody's
+ * assistant repeats it or copies the habit. The signed record itself (chit_record) stays whole: hashes cover it. */
+function shownNote(note: string | undefined): { note?: string } {
+  return note === undefined ? {} : { note: withoutChatQuote(note) || undefined };
 }
 
 /**
@@ -192,6 +213,7 @@ export function entryData(state: State, e: Entry) {
     return {
       ...base,
       ...b,
+      ...shownNote(b.note),
       kind: b.kind ?? e.kind,
       ...(b.kind !== undefined ? { category: b.kind } : {}),
       total_formatted: money(b.total, b.currency),
@@ -201,7 +223,15 @@ export function entryData(state: State, e: Entry) {
     };
   }
   const b = e.body;
-  return { ...base, ...b, from_name: nameOf(state, b.from), to_name: nameOf(state, b.to), amount_formatted: money(b.amount, b.currency) };
+  return {
+    ...base,
+    ...b,
+    ...shownNote(b.note),
+    from_name: nameOf(state, b.from),
+    to_name: nameOf(state, b.to),
+    amount_formatted: money(b.amount, b.currency),
+    ...(b.via ? { via_label: wayLabel(b.via) } : {}),
+  };
 }
 
 // ---------------------------------------------------------------- the caller's own share
@@ -276,7 +306,7 @@ export function savedExpenseLines(state: State, seq: number, b: ExpenseBody, min
 
 /** A saved payment, short: "Saved #49: Ben paid Ana 3,000.00 ARS". The date shows only when it was given. */
 export function savedPaymentLine(state: State, seq: number, b: PaymentBody, showDate: boolean): string {
-  return `Saved #${seq}: ${nameOf(state, b.from)} paid ${nameOf(state, b.to)} ${money(b.amount, b.currency)}${showDate ? ` · ${whenText(b)}` : ""}`;
+  return `Saved #${seq}: ${nameOf(state, b.from)} paid ${nameOf(state, b.to)} ${money(b.amount, b.currency)}${showDate ? ` · ${whenText(b)}` : ""}${b.via ? ` · ${viaText(b.via)}` : ""}`;
 }
 
 // ---------------------------------------------------------------- cash sources

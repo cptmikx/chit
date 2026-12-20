@@ -15,14 +15,15 @@ import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/
 import { b64, sha256, utf8, webauthnChallenge } from "../src/core/codec.ts";
 import { ed25519PublicKey, ed25519Sign, joinMessage, lowS, pkhOf } from "../src/core/crypto.ts";
 import { balances } from "../src/core/ledger.ts";
-import { formatMinor } from "../src/core/money.ts";
-import type { B64, SignedEvent, SigWebAuthn, State, UnsignedEvent } from "../src/core/types.ts";
+import { computeShares, formatMinor } from "../src/core/money.ts";
+import type { B64, ExpenseBody, Item, MemberId, SignedEvent, SigWebAuthn, State, UnsignedEvent } from "../src/core/types.ts";
 import { startServer, type Running, type StartOptions } from "../src/server/main.ts";
 import { DEVICES_PER_GROUP, DEVICES_PER_MEMBER, SUBSCRIBES_PER_HOUR, pushDbPath, pushService } from "../src/server/push.ts";
-import { happenings, messageFor } from "../src/server/push-text.ts";
+import { happenings, messageFor, partOf, partText } from "../src/server/push-text.ts";
 import { b64u, decryptPush, newVapidPair } from "../src/server/webpush.ts";
 import { makeGroup } from "./helpers.ts";
-import { MODE_TEXT, cardState, claudePrompt, homeScreenPath, isIOS, readStart, type Env as CardEnv } from "../web/notify-logic.ts";
+import { FakeBase, h as txHash } from "./fake-base.ts";
+import { DEFAULT_MODE, MODE_TEXT, autoOn, cardState, claudePrompt, homeScreenPath, isIOS, readStart, type Env as CardEnv } from "../web/notify-logic.ts";
 
 const ORIGIN = "https://chit.example";
 const RP_ID = "chit.example";
@@ -144,7 +145,9 @@ interface Env {
   push: FakePush;
 }
 
-async function boot(o: { vapid?: boolean; db?: string; quietMs?: number; maxWaitMs?: number; retryMs?: number[]; sendTimeoutMs?: number; t?: number; push?: FakePush; testOrigins?: string[] } = {}): Promise<Env> {
+async function boot(
+  o: { vapid?: boolean; db?: string; quietMs?: number; maxWaitMs?: number; retryMs?: number[]; sendTimeoutMs?: number; t?: number; push?: FakePush; testOrigins?: string[]; chain?: StartOptions["chain"]; chainLookup?: boolean; requests?: boolean } = {},
+): Promise<Env> {
   const clock = { t: o.t ?? Date.UTC(2026, 11, 16, 12) };
   const logs: Array<Record<string, unknown>> = [];
   const db = o.db ?? dbPath();
@@ -161,6 +164,10 @@ async function boot(o: { vapid?: boolean; db?: string; quietMs?: number; maxWait
     now: () => clock.t,
     log: (line) => logs.push(line),
     ...(o.vapid === false ? {} : { vapidPrivateKey: VAPID.privateKey }),
+    // CHAIN_LOOKUP (with ways to pay, for a crypto via): on with a fake node unless the test says off
+    ...(o.chain ? { payToWrites: true, chain: o.chain, chainLookup: o.chainLookup ?? true } : {}),
+    // payment requests, with ways to pay so the message can list them
+    ...(o.requests ? { requestWrites: true, payToWrites: true } : {}),
     push: {
       fetch: push.fetch,
       quietMs: o.quietMs ?? 60,
@@ -608,7 +615,7 @@ test("the two choices: 'Only what changes my balance' skips what doesn't touch t
   await add(ana, { desc: "Lunch", total: "30", paid_by: "Ana", split_equally: ["Ana", "Ben"] });
   await settled(env);
   assert.equal(only(env, phones.ben).title, "Ana added Lunch");
-  assert.deepEqual(Object.keys(MODE_TEXT), ["all", "balance"]);
+  assert.deepEqual(Object.keys(MODE_TEXT), ["balance", "all"]);
   assert.equal(MODE_TEXT.all.label, "Everything new");
   assert.equal(MODE_TEXT.balance.label, "Only what changes my balance");
 });
@@ -649,6 +656,148 @@ test("an import of 70 and an amend of 20: one message each", async (t) => {
   // Cy now owes 1 + ... + 20 = 210; Ben owes that too, where he owed half of it before
   assert.equal(am.body, "Old 1, Old 2 and 18 more · You owe 210.00 USD more");
   assert.equal(only(env, phones.ben).body, "Old 1, Old 2 and 18 more · You owe 105.00 USD more");
+});
+
+test("a receipt says what the reader's share is for, sent as the assistant logged it (items and a tip)", async (t) => {
+  const env = await boot();
+  t.after(() => env.running.close());
+  const { g, phones } = await trio(env);
+  const ana = await connect(env, g.anaSeed);
+  t.after(() => ana.close());
+  const items = [
+    { label: "Pasta", amount: "16", for: ["Ana"] },
+    { label: "Steak", amount: "22", for: ["Ben"] },
+    { label: "Wine", amount: "12", for: ["Ben", "Cy"] },
+  ];
+  await add(ana, { desc: "Dinner", items, tip: "5", paid_by: "Ana" });
+  await settled(env);
+  // Ben: 22 + 6 = 28 of the 50 in items, so 2.80 of the 5.00 tip; Cy: 6 + 0.60
+  assert.equal(only(env, phones.ben).body, "55.00 USD · Your share: 30.80 USD for Steak 22.00 + ½ Wine 6.00 + tip/tax 2.80");
+  assert.equal(only(env, phones.cy).body, "55.00 USD · Your share: 6.60 USD for ½ Wine 6.00 + tip/tax 0.60");
+  assert.equal(only(env, phones.ben).title, "Ana added Dinner");
+});
+
+test("a receipt's part: amounts, then names, then '+ N more', whatever fits; the day and the group's name always stay", async () => {
+  const g = await makeGroup();
+  const ben = await g.addMember("Ben");
+  const cy = await g.addMember("Cy");
+  const ana = g.admin;
+  const receipt = (desc: string, rows: Array<[string, number, MemberId[]]>, total: number, more: Partial<ExpenseBody> = {}) => {
+    const items: Item[] = rows.map(([label, amt, f]) => ({ label, amt, for: f }));
+    return g.expense(ana, { desc, date: "2026-12-18", currency: "USD", total, paid: [{ m: "m1", amt: total }], items, owed: computeShares(items, total), ...more });
+  };
+  const say = (reader: MemberId, from: number, opts: { groupName?: boolean; logged?: string } = {}) => messageFor(g.state, g.events.slice(from), reader, "all", opts)!.body;
+
+  // a restaurant: each item with the reader's amount, a shared one with its fraction, the tip in proportion
+  let at = g.events.length;
+  await receipt("Dinner", [["Pasta", 1600, ["m1"]], ["Steak", 2200, ["m2"]], ["Wine", 1200, ["m2", "m3"]]], 5500);
+  assert.equal(say("m2", at), "55.00 USD · Your share: 30.80 USD for Steak 22.00 + ½ Wine 6.00 + tip/tax 2.80");
+  assert.equal(say("m2", at, { groupName: true, logged: "17 Dec" }), "55.00 USD · Your share: 30.80 USD for Steak 22.00 + ½ Wine 6.00 + tip/tax 2.80 · logged 17 Dec · Patagonia");
+
+  // three share one: ⅓; five share one: 1/5 (Dana and Eli join first); largest first, ties in the receipt's order
+  const dana = await g.addMember("Dana");
+  const eli = await g.addMember("Eli");
+  at = g.events.length;
+  await receipt("Lunch", [["Water", 300, ["m1", "m2", "m3"]], ["Bread", 500, ["m1", "m2", "m3", dana.id, eli.id]], ["Soup", 100, ["m2"]], ["Tea", 100, ["m2"]]], 1000);
+  assert.equal(say("m2", at), "10.00 USD · Your share: 4.00 USD for ⅓ Water 1.00 + 1/5 Bread 1.00 + Soup 1.00 + Tea 1.00");
+
+  // a discount: less than the items
+  at = g.events.length;
+  await receipt("Market", [["Cheese", 1000, ["m2"]], ["Ham", 1000, ["m3"]]], 1800);
+  assert.equal(say("m2", at), "18.00 USD · Your share: 9.00 USD for Cheese 10.00 − discount 1.00");
+
+  // groceries too long for amounts: the names alone; longer still: the biggest names and "+ N more"
+  const shop: Array<[string, number, MemberId[]]> = ["Olive oil", "Parmesan", "Coffee beans", "Butter", "Eggs", "Milk", "Bread", "Tomatoes", "Apples", "Rice", "Pasta"].map(
+    (label, i) => [label, 1000 - i * 50, ["m2"]],
+  );
+  at = g.events.length;
+  await receipt("Groceries", shop, shop.reduce((s, r) => s + r[1], 0));
+  assert.equal(say("m2", at, { groupName: true }), "82.50 USD · Your share: 82.50 USD for Olive oil + Parmesan + Coffee beans + Butter + Eggs + Milk + Bread + Tomatoes + Apples + Rice + Pasta · Patagonia");
+  at = g.events.length;
+  const many = [...shop, ...shop.map(([l, a, f]) => [`${l}, organic`, a, f] as [string, number, MemberId[]])];
+  await receipt("Groceries", many, many.reduce((s, r) => s + r[1], 0));
+  const long = say("m2", at, { groupName: true });
+  assert.equal(long, "165.00 USD · Your share: 165.00 USD for Olive oil + Olive oil, organic + Parmesan + Parmesan, organic + Coffee beans + Coffee beans, organic + Butter + Butter, organic + Eggs + 13 more · Patagonia");
+  assert.ok(long.length <= 200, `${long.length}`);
+  assert.doesNotMatch(long, /…/, "nothing cut mid-word: the list was fitted");
+
+  // no part: an item named like the entry; the reader in no item; two receipts in one message
+  at = g.events.length;
+  await receipt("Taxi", [["Taxi", 3000, ["m1", "m2", "m3"]]], 3000);
+  assert.equal(say("m2", at), "30.00 USD · Your share: 10.00 USD");
+  at = g.events.length;
+  await receipt("Gifts", [["Book", 2000, ["m1"]], ["Card", 500, ["m3"]]], 2500);
+  assert.equal(say("m2", at), "25.00 USD · Not split with you");
+  at = g.events.length;
+  await receipt("Bar", [["Beer", 500, ["m2"]]], 500);
+  await receipt("Snack", [["Chips", 300, ["m2"]]], 300);
+  assert.equal(say("m2", at), "Bar and Snack · Your share: 8.00 USD in all");
+
+  // a correction of a receipt: the share's change, then what it is for now
+  at = g.events.length;
+  const dinner = g.state.entries.find((e) => e.kind === "expense" && e.body.desc === "Dinner")!;
+  await receipt("Dinner", [["Pasta", 1600, ["m1"]], ["Steak", 2200, ["m2", "m3"]], ["Wine", 1200, ["m2", "m3"]]], 5500, { replaces: dinner.seq });
+  assert.equal(say("m2", at), "Your share: 18.70 USD (was 30.80 USD) for ½ Steak 11.00 + ½ Wine 6.00 + tip/tax 1.70");
+  void ben;
+  void cy;
+});
+
+test("a receipt's part at the edges: names without amounts keep the fraction; a name alone is never shown; no half emoji", () => {
+  const p = { cur: "USD", lines: [{ label: "Steak", amt: 2200, n: 1 }, { label: "House wine", amt: 600, n: 2 }], extra: 0 };
+  assert.equal(partText(p, 60), "for Steak 22.00 + ½ House wine 6.00");
+  assert.equal(partText(p, "for Steak 22.00 + ½ House wine 6.00".length - 1), "for Steak + ½ House wine");
+  assert.equal(partText(p, "for Steak + 1 more".length), "for Steak + 1 more");
+  assert.equal(partText(p, "for Steak + 1 more".length - 1), null, "'for Steak' alone would read as the whole share");
+  // a label cut at 40 right inside an emoji: the emoji goes whole, never half of it
+  const pizza = { cur: "USD", lines: [{ label: `${"a".repeat(38)}🍕 and more`, amt: 100, n: 1 }], extra: 0 };
+  const text = partText(pizza, 200)!;
+  assert.equal(text, `for ${"a".repeat(38)}… 1.00`);
+  assert.doesNotMatch(text, /[\uD800-\uDBFF](?![\uDC00-\uDFFF])/);
+});
+
+test("a long lead (three people joined with long names) never pushes out the day and the group's name", async () => {
+  const g = await makeGroup();
+  const ben = await g.addMember("Ben");
+  const at = g.events.length;
+  for (const n of ["Alexandrina", "Bartholomew", "Constantina"]) await g.addMember(`${n} ${"x".repeat(60)}`);
+  const items: Item[] = [{ label: "Steak", amt: 2200, for: ["m2"] }, { label: "Pasta", amt: 1600, for: ["m1"] }];
+  await g.expense(g.admin, { desc: "Dinner", date: "2026-12-18", currency: "USD", total: 3800, paid: [{ m: "m1", amt: 3800 }], items, owed: computeShares(items, 3800) });
+  const body = messageFor(g.state, g.events.slice(at), ben.id, "all", { groupName: true, logged: "17 Dec" })!.body;
+  assert.ok(body.length <= 200, `${body.length}`);
+  assert.ok(body.endsWith("… · logged 17 Dec · Patagonia"), body);
+});
+
+test("a receipt's part adds up to the share, exactly, whatever the items, people, tip or discount", () => {
+  let seed = 7;
+  const rnd = (n: number) => ((seed = (seed * 1103515245 + 12345) % 2 ** 31), seed % n);
+  const people: MemberId[] = ["m1", "m2", "m3", "m4", "m5"];
+  for (let round = 0; round < 500; round++) {
+    const items: Item[] = Array.from({ length: 1 + rnd(12) }, (_, i) => {
+      const f = people.filter(() => rnd(2) === 0);
+      return { label: `Item ${i}`, amt: 1 + rnd(5000), for: f.length ? f : [people[rnd(5)]!] };
+    });
+    const sum = items.reduce((s, it) => s + it.amt, 0);
+    const total = Math.max(1, sum + rnd(sum) - Math.floor(sum / 3));
+    let owed: ExpenseBody["owed"];
+    try {
+      owed = computeShares(items, total);
+    } catch {
+      continue; // a discount too big for someone's items: not a valid receipt
+    }
+    const body: ExpenseBody = { desc: "Receipt", date: "2026-12-18", currency: "USD", total, paid: [{ m: "m1", amt: total }], items, owed };
+    for (const reader of people) {
+      const p = partOf(body, reader);
+      const share = owed.find((s) => s.m === reader)?.amt ?? 0;
+      if (!share) {
+        assert.equal(p, null);
+        continue;
+      }
+      assert.ok(p);
+      assert.equal(p.lines.reduce((s, l) => s + l.amt, 0) + p.extra, share);
+      assert.equal(p.lines.length, items.filter((it) => it.for.includes(reader)).length);
+      for (let i = 1; i < p.lines.length; i++) assert.ok(p.lines[i - 1]!.amt >= p.lines[i]!.amt, "largest first");
+    }
+  }
 });
 
 test("the share and the balance change in a message are the fold's own numbers", async (t) => {
@@ -1171,4 +1320,252 @@ test("a tab's notifications name the other person, never a group: joined, an exp
     assert.equal(said("m1", at, mode)?.open, null);
   }
   for (const m of [said("m1", 1), said("m1", at)]) assert.doesNotMatch(`${m?.title} ${m?.body}`, /group|Ana and Dana/i);
+});
+
+test("on by itself only where the phone already allows it, the passkey says who reads, and nothing was chosen", () => {
+  const yes = { permission: "granted", on: false, sure: true, chose: false };
+  assert.equal(DEFAULT_MODE, "balance");
+  assert.equal(autoOn(yes), true);
+  for (const no of [{ permission: "default" }, { permission: "denied" }, { on: true }, { sure: false }, { chose: true }]) assert.equal(autoOn({ ...yes, ...no }), false, JSON.stringify(no));
+});
+
+test("a change of someone's ways to be paid sends nobody anything (the page and the assistant say it where money is paid)", async () => {
+  const g = await makeGroup();
+  const ben = await g.addMember("Ben");
+  const e = await g.append(await g.signPasskey(g.next("m1", "pay_to", { ways: [{ kind: "revolut", handle: "ana" }] }), g.admin.passkey));
+  assert.deepEqual(happenings(g.state, [e], ben.id), []);
+});
+
+test("a payment found on chain (CHAIN_LOOKUP): the payee is told once, opening that payment; not for a transfer to someone else or one not found; nothing with the switch off", async (t) => {
+  const ANA_ADDR = "0x00000000000000000000000000000000000a11ce";
+  const BEN_ADDR = "0x0000000000000000000000000000000000000b0b";
+  const OTHER = "0x00000000000000000000000000000000000000c7";
+  let env!: Env;
+  const node = new FakeBase({
+    get t() {
+      return env.clock.t;
+    },
+  });
+  env = await boot({ chain: { fetch: node.fetch, pace: false, retryDelayMs: 0, timeoutMs: 1000 } });
+  t.after(() => env.running.close());
+  const { g, ben, phones } = await trio(env);
+  assert.equal((await postEvent(env, g, await g.ana.sign(await next(env, g, "m1", { type: "pay_to", body: { ways: [{ kind: "crypto", network: "base", token: "USDC", address: ANA_ADDR }] } } as any)))).status, 200);
+  const link = await connect(env, ben.seed);
+  t.after(() => link.close());
+  const lookups = async () => {
+    await sleep(10);
+    await env.running.chain!.idle();
+    await settled(env);
+  };
+  const read = (p: Phone) => to(env, p).map((s) => p.read(s));
+  const onChain = (p: Phone) => read(p).filter((m) => / is on Base$/.test(m.title));
+  // Ben hasn't listed his wallet: a transfer found by amount and time is only "a matching transfer"
+  env.push.sent = [];
+
+  node.mined(txHash(0xa1), node.at(env.clock.t - 60_000), "12.50", ANA_ADDR, BEN_ADDR);
+  const seq = (await call(link, "chit_record_payment", { to: "Ana", amount: "12.50", currency: "USD", via: "usdc-base", confirmed: true })).data.seq as number;
+  await lookups();
+  assert.deepEqual(onChain(phones.ana), [
+    { v: 1, title: "A matching transfer is on Base", body: "12.50 USDC to your address from 0x0000…0b0b · not final yet · check it's Ben's", tag: `chit-${g.id}`, url: `/g/${g.id}?entry=${seq}`, group: g.id, gname: "Patagonia", n: 1 },
+  ]);
+  assert.equal(read(phones.ana).length, 2, "and the payment itself, as always");
+  assert.deepEqual([...onChain(phones.ben), ...onChain(phones.cy)], [], "only the payee");
+
+  // final a minute later: not told again
+  env.clock.t += 60_000;
+  node.head += 30;
+  node.finalized = node.head;
+  const page = await api(env, `/api/g/${g.id}/onchain`, { headers: { "x-view-key": g.viewKey } });
+  assert.equal(page.body.checks[0].state, "final");
+  await lookups();
+  assert.equal(onChain(phones.ana).length, 1);
+
+  // a transaction that paid someone else, and one not found: nobody is told
+  env.push.sent = [];
+  node.mined(txHash(0xb2), node.at(env.clock.t - 30_000), "5.00", OTHER, BEN_ADDR);
+  await call(link, "chit_record_payment", { to: "Ana", amount: "5", currency: "USD", via: "usdc-base", tx: txHash(0xb2), confirmed: true });
+  await call(link, "chit_record_payment", { to: "Ana", amount: "7", currency: "USD", via: "usdc-base", confirmed: true });
+  await lookups();
+  const states = (await api(env, `/api/g/${g.id}/onchain`, { headers: { "x-view-key": g.viewKey } })).body.checks.map((c: { state: string }) => c.state);
+  assert.deepEqual(states.sort(), ["final", "not_found", "wrong_transfer"]);
+  assert.deepEqual([...onChain(phones.ana), ...onChain(phones.ben), ...onChain(phones.cy)], []);
+  assert.equal(read(phones.ana).length, 1, "the two payments themselves only (one burst)");
+
+  // Ben lists his wallet; a transfer from it is his: "Ben's payment is on Base". One for 0.01 USDC is not the payment.
+  assert.equal((await postEvent(env, g, await ben.passkey.sign(await next(env, g, "m2", { type: "pay_to", body: { ways: [{ kind: "crypto", network: "base", token: "USDC", address: BEN_ADDR }] } } as any)))).status, 200);
+  await settled(env);
+  env.push.sent = [];
+  node.mined(txHash(0xc3), node.at(env.clock.t - 20_000), "9.00", ANA_ADDR, BEN_ADDR);
+  node.mined(txHash(0xc4), node.at(env.clock.t - 20_000), "0.01", ANA_ADDR, BEN_ADDR);
+  const his = (await call(link, "chit_record_payment", { to: "Ana", amount: "9", currency: "USD", via: "usdc-base", confirmed: true })).data.seq as number;
+  await lookups();
+  // (final at once: the fake node finalized everything above)
+  assert.deepEqual(
+    onChain(phones.ana).map((m) => [m.title, m.body, m.url]),
+    [["Ben's payment is on Base", "9.00 USDC to your address · final", `/g/${g.id}?entry=${his}`]],
+  );
+  env.push.sent = [];
+  await call(link, "chit_record_payment", { to: "Ana", amount: "11", currency: "USD", via: "usdc-base", tx: txHash(0xc4), confirmed: true });
+  await lookups();
+  const dust = (await api(env, `/api/g/${g.id}/onchain`, { headers: { "x-view-key": g.viewKey } })).body.checks.find((c: { tx?: string }) => c.tx === txHash(0xc4));
+  assert.equal(dust.state, "wrong_amount");
+  assert.deepEqual(onChain(phones.ana), [], "a wrong amount tells nobody");
+});
+
+test("CHAIN_LOOKUP off: a crypto payment sends the usual message only, and nothing reaches a node", async (t) => {
+  let calls = 0;
+  const throwing = (async () => {
+    calls++;
+    throw new Error("no network call with CHAIN_LOOKUP off");
+  }) as typeof fetch;
+  const env = await boot({ chain: { fetch: throwing }, chainLookup: false });
+  t.after(() => env.running.close());
+  assert.equal(env.running.chain, undefined);
+  const { g, ben, phones } = await trio(env);
+  assert.equal((await postEvent(env, g, await g.ana.sign(await next(env, g, "m1", { type: "pay_to", body: { ways: [{ kind: "crypto", network: "base", token: "USDC", address: "0x00000000000000000000000000000000000a11ce" }] } } as any)))).status, 200);
+  const link = await connect(env, ben.seed);
+  t.after(() => link.close());
+  env.push.sent = [];
+  await call(link, "chit_record_payment", { to: "Ana", amount: "12.50", currency: "USD", via: "usdc-base", confirmed: true });
+  await sleep(30);
+  await settled(env);
+  const msgs = to(env, phones.ana).map((s) => phones.ana.read(s));
+  assert.equal(msgs.length, 1);
+  assert.doesNotMatch(msgs[0].title, /on Base/);
+  assert.equal(calls, 0);
+});
+
+// ---------------------------------------------------------------- payment requests
+
+const WAYS = [
+  { kind: "revolut", handle: "ana" },
+  { kind: "iban", iban: "DE89370400440532013000", name: "Ana Example" },
+  { kind: "crypto", network: "base", token: "USDC", address: `0x4b1e${"0".repeat(32)}a07d` },
+] as const;
+
+test("a payment request: only the asked side is told, whatever they chose, with the figure and the asker's ways; withdrawn too", async () => {
+  const g = await makeGroup();
+  await g.addMember("Ben");
+  const cy = await g.addMember("Cy");
+  const ana = g.admin;
+  await g.expense(ana, { desc: "Dinner", date: "2026-12-19", currency: "USD", total: 6000, paid: [{ m: "m1", amt: 6000 }], owed: [{ m: "m1", amt: 2000 }, { m: "m2", amt: 2000 }, { m: "m3", amt: 2000 }] });
+  const owed = (seq: number, amt: number) => new Map([[seq, { rows: amt ? [{ amt, cur: "USD" }] : [] }]]);
+  const say = (from: number, reader: MemberId, mode: "all" | "balance" = "all", o?: Map<number, { rows: Array<{ amt: number; cur: string }> }>) =>
+    messageFor(g.state, g.events.slice(from), reader, mode, o ? { owed: o } : {});
+
+  // no ways listed yet: the message says so
+  let at = g.events.length;
+  let e = await g.assumption(ana, { text: "Ana asks Ben to settle up", request: { from: "m2" } });
+  assert.deepEqual([say(at, "m2", "all", owed(e.seq, 2000))?.title, say(at, "m2", "all", owed(e.seq, 2000))?.body], ["Ana asks you to pay 20.00 USD", "Tap to see Settle up · Ana has listed no ways to be paid yet"]);
+
+  // with ways: they are named; it reaches Ben in "Only what changes my balance" too; Cy and Ana hear nothing
+  await g.append(await g.signPasskey(g.next("m1", "pay_to", { ways: WAYS.map((w) => ({ ...w })) as never }), ana.passkey));
+  at = g.events.length;
+  e = await g.assumption(ana, { text: "Ana asks Ben to settle up", request: { from: "m2" } });
+  for (const mode of ["all", "balance"] as const) {
+    const m = say(at, "m2", mode, owed(e.seq, 2000))!;
+    assert.deepEqual([m.title, m.body, m.open], ["Ana asks you to pay 20.00 USD", "Revolut, IBAN or USDC on Base · tap for the details", e.seq], mode);
+  }
+  assert.equal(say(at, "m3", "all", owed(e.seq, 2000)), null, "not Cy's business");
+  assert.equal(say(at, "m1", "all", owed(e.seq, 2000)), null, "Ana did it");
+  // no figure worked out: still told; Settle up shows nothing owed by now: nothing to say
+  assert.equal(say(at, "m2")?.title, "Ana asks you to settle up");
+  assert.equal(say(at, "m2", "all", owed(e.seq, 0)), null);
+
+  // with something else in the same burst: the request leads, the rest is counted
+  at = g.events.length;
+  await g.expense(ana, { desc: "Taxi", date: "2026-12-19", currency: "USD", total: 1000, paid: [{ m: "m1", amt: 1000 }], owed: [{ m: "m1", amt: 500 }, { m: "m2", amt: 500 }] });
+  e = await g.assumption(ana, { text: "Ana asks Ben to settle up", request: { from: "m2" } });
+  const both = say(at, "m2", "all", owed(e.seq, 2500))!;
+  assert.deepEqual([both.title, both.body, both.n], ["Ana asks you to pay 25.00 USD", "Revolut, IBAN or USDC on Base · tap for the details · and 1 more update", 2]);
+
+  // withdrawn: told to Ben, so he doesn't pay what is no longer asked
+  at = g.events.length;
+  await g.assumption(ana, { text: "Ana withdrew the request to Ben", request: { from: "m2", cancel: "yes" } });
+  assert.deepEqual([say(at, "m2", "balance")?.title, say(at, "m2")?.body], ["Ana withdrew the payment request", "Ana no longer asks you to pay now. Settle up still shows what is owed."]);
+  assert.equal(say(at, "m3"), null);
+
+  // a party: Cy is told with Ben named ("you and Ben")
+  await g.assumption(ana, { text: "Ben and Cy settle as one", together: [["m2", "m3"]] });
+  at = g.events.length;
+  e = await g.assumption(ana, { text: "Ana asks Ben + Cy", request: { from: "m2" } });
+  assert.equal(say(at, "m3", "all", owed(e.seq, 4500))?.title, "Ana asks you and Ben to pay 45.00 USD");
+  assert.equal(say(at, "m2", "all", owed(e.seq, 4500))?.title, "Ana asks you and Cy to pay 45.00 USD");
+  void cy;
+});
+
+test("a payment request over the wire: Ana asks Ben through Claude; Ben's phone gets the figure Settle up shows, Cy's nothing", async (t) => {
+  const env = await boot({ requests: true });
+  t.after(() => env.running.close());
+  const { g, phones } = await trio(env, { ben: "balance" });
+  const ana = await connect(env, g.anaSeed);
+  t.after(() => ana.close());
+  const ways = await g.ana.sign(await next(env, g, "m1", { type: "pay_to", body: { ways: WAYS.map((w) => ({ ...w })) } } as never));
+  assert.equal((await postEvent(env, g, ways)).status, 200);
+  await add(ana, { desc: "Dinner", total: "60", paid_by: "Ana", split_equally: ["Ana", "Ben", "Cy"] });
+  await settled(env);
+  env.push.sent = [];
+  const r = await call(ana, "chit_request_payment", { from: "Ben", confirmed: true });
+  assert.equal(r.data.status, "recorded", r.text);
+  await settled(env);
+  const ben = only(env, phones.ben);
+  assert.deepEqual([ben.title, ben.body, ben.url], ["Ana asks you to pay 20.00 USD", "Revolut, IBAN or USDC on Base · tap for the details", `/g/${g.id}?entry=${r.data.seq}`]);
+  assert.equal(to(env, phones.cy).length, 0);
+  assert.equal(to(env, phones.ana).length, 0);
+});
+
+test("a payment request is told as things stand when it goes out: answered or replaced by then, it is not; a withdrawal asked again is not", async () => {
+  const g = await makeGroup();
+  const ben = await g.addMember("Ben");
+  const ana = g.admin;
+  await g.expense(ana, { desc: "Dinner", date: "2026-12-19", currency: "USD", total: 6000, paid: [{ m: "m1", amt: 6000 }], owed: [{ m: "m1", amt: 3000 }, { m: "m2", amt: 3000 }] });
+  // asked, then Ben pays 10 within the same burst: the ask is answered, so it is not told (the payment is Ben's own)
+  let at = g.events.length;
+  const e = await g.assumption(ana, { text: "Ana asks Ben", request: { from: "m2" } });
+  await g.payment(ben, { from: "m2", to: "m1", currency: "USD", amount: 1000, date: "2026-12-19" });
+  assert.equal(messageFor(g.state, g.events.slice(at), "m2", "all", { owed: new Map([[e.seq, { rows: [{ amt: 2000, cur: "USD" }] }]]) }), null);
+  // asked twice in one burst: only the newest is told
+  at = g.events.length;
+  await g.assumption(ana, { text: "Ana asks Ben", request: { from: "m2" } });
+  const second = await g.assumption(ana, { text: "Ana asks Ben again", request: { from: "m2" } });
+  const m = messageFor(g.state, g.events.slice(at), "m2", "all")!;
+  assert.deepEqual([m.title, m.open, m.n], ["Ana asks you to settle up", second.seq, 1]);
+  // withdrawn and asked again in one burst: the ask is told, the withdrawal is not
+  at = g.events.length;
+  await g.assumption(ana, { text: "Ana withdrew", request: { from: "m2", cancel: "yes" } });
+  const third = await g.assumption(ana, { text: "Ana asks Ben", request: { from: "m2" } });
+  const m2 = messageFor(g.state, g.events.slice(at), "m2", "all")!;
+  assert.deepEqual([m2.title, m2.open, m2.n], ["Ana asks you to settle up", third.seq, 1]);
+  // withdrawn, then Ben and Cy settle as one before it goes out: Ben is told, Cy (never asked) is not
+  const cy = await g.addMember("Cy");
+  at = g.events.length;
+  await g.assumption(ana, { text: "Ana withdrew", request: { from: "m2", cancel: "yes" } });
+  await g.assumption(ana, { text: "Ben and Cy settle as one", together: [["m2", "m3"]] });
+  assert.equal(messageFor(g.state, g.events.slice(at), "m2", "all")?.title, "Ana withdrew the payment request");
+  assert.equal(messageFor(g.state, g.events.slice(at), "m3", "balance"), null);
+  void cy;
+});
+
+test("a payment request paid while its figure is being worked out (slow rates) is not told: the record is read again", async (t) => {
+  const env = await boot({ requests: true });
+  t.after(() => env.running.close());
+  const { g, ben, phones } = await trio(env);
+  const ana = await connect(env, g.anaSeed);
+  const benLink = await connect(env, ben.seed);
+  t.after(() => ana.close());
+  t.after(() => benLink.close());
+  await add(ana, { desc: "Dinner", total: "60", paid_by: "Ana", split_equally: ["Ana", "Ben", "Cy"] });
+  await settled(env);
+  env.push.sent = [];
+  // the rate source is slow, and Ben pays meanwhile
+  env.running.pusher!.owedOn = async () => {
+    await call(benLink, "chit_record_payment", { from: "me", to: "Ana", amount: "20", currency: "USD", confirmed: true });
+    return { rows: [{ amt: 2000, cur: "USD" }] };
+  };
+  const r = await call(ana, "chit_request_payment", { from: "Ben", confirmed: true });
+  assert.equal(r.data.status, "recorded", r.text);
+  await settled(env);
+  await settled(env);
+  const told = to(env, phones.ben).map((s) => phones.ben.read(s).title);
+  assert.ok(!told.some((x) => /asks you/.test(x)), JSON.stringify(told));
 });

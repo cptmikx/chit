@@ -13,10 +13,18 @@ primary_region = "iad"
   # The address people open. Never change it after the first group exists: passkeys are tied to it.
   PUBLIC_ORIGIN = "https://your-app-name.fly.dev"
   NODE_OPTIONS = "--max-old-space-size=160"
-  # Optional switches, off unless "on" (docs/SELF_HOST.md):
-  # SAID_BY_WRITES = "on"
-  # LINK_REUSE = "on"
-  # MAIN_CURRENCY_WRITES = "on"
+  # The features (docs/SELF_HOST.md says what each does). Off when left out.
+  MAIN_CURRENCY_WRITES = "on"
+  ARCHIVE_WRITES = "on"
+  PAY_TO_WRITES = "on"
+  REQUEST_WRITES = "on"
+  TICK_SYNC = "on"
+  TAB_WRITES = "on"
+  MEMBER_TABS = "on"
+  LINK_REUSE = "on"
+  SAID_BY_WRITES = "on"
+  # Looks up payments made in USDC on public Ethereum, Base and Solana nodes (sends the payee's address out):
+  # CHAIN_LOOKUP = "on"
 
 [http_service]
   internal_port = 8080

@@ -250,7 +250,7 @@ member's passkey or one of their live connector links.
 | `revoke` | any key | `key` | ends a link; by its owner or the admin |
 | `remove_member` | passkey, admin only | `member` | not `m1`; revokes their links, uses up their invites, drops their device boxes, takes them out of parties |
 | `expense` | any key | `desc, date, currency, total, paid, owed`, optional `items, fx, note, kind, place, time, tz, end_date, replaces, imported, said_by` | adds an entry; with `replaces`, the old one becomes "replaced by" this |
-| `payment` | any key | `from, to, currency, amount, date`, optional `time, fx, note, replaces, imported, said_by` | adds a payment; `from` and `to` may be removed members (settling up stays possible) |
+| `payment` | any key | `from, to, currency, amount, date`, optional `time, fx, note, replaces, imported, said_by, via` | adds a payment; `from` and `to` may be removed members (settling up stays possible); `via`: how it was paid (the payee's way, copied when paying; it must be on the payee's list at that payment, or be the replaced payment's own) |
 | `void` | any key | `seq, reason` | marks a live entry or cash source as voided; reason 1..300 characters |
 | `assumption` | any key | `text`, optional `together, said_by, main_currency` | a signed note (1..1000 characters); `together` sets the parties, `[]` clears them; `main_currency` sets the group's main currency |
 | `cash` | any key | `member, currency, amount, cost_currency, cost, source, date`, optional `note, replaces, said_by` | a cash source (an ATM withdrawal with its fee); no effect on balances; a correction keeps its currency |
@@ -258,6 +258,7 @@ member's passkey or one of their live connector links.
 | `box` | passkey | `key, label` | a device's X25519 key, reserved for a store that keeps records encrypted (the server does not use it); at most 16 live per member |
 | `unbox` | any key | `key` | drops a device box; by its owner or the admin (in a tab: by its owner only) |
 | `close` | passkey | `{}` | only in a tab, by either person (or by `m1` before `m2` joined): nothing is accepted after it, every link stops there, the record stays readable |
+| `pay_to` | passkey | `ways` (0..6: Revolut tag, IBAN with holder, or a crypto address) | replaces the actor's own ways to be paid; nobody sets anyone else's (docs/DESIGN.md "Ways to pay") |
 
 Common rules for every event after genesis: the actor exists, has joined and was not removed; `seq`, `prev` and `ts`
 fit the head; the event is at most 16,384 canonical characters and nested at most 16 deep.
@@ -423,8 +424,9 @@ kinds of signature. An entry is "sealed by Ana" when Ana's passkey signed it or 
 "logged by assistant". "Seal with your passkey", an optional extra folded away under Group > My links, signs a
 `confirm` event with the passkey (and ticks History off on that phone). A forged entry made with a link can never
 become sealed unless its supposed author seals it. Nothing asks anyone to seal or confirm: what a person has read is
-theirs. Each phone keeps its own ticks in History (`web/ticks.ts`), never sent anywhere and never part of the record;
-a row someone else voids or replaces after it was ticked off comes back not ticked. Undo takes back only its own tap,
+theirs. Ticks in History (`web/ticks.ts`) are never part of the record. They live on the phone and, with `TICK_SYNC`,
+on the server for that person's own devices only. Ticked is for good: a row someone voids later stays ticked, struck
+through; a correction is a new row, not ticked yet. Undo takes back only its own tap,
 so a tick made in another tab of the same browser in between stays.
 
 **What the phone checks.** The dashboard (`web/groupdata.ts`) folds every event in the browser with `applyEvent`,
@@ -432,6 +434,17 @@ checks the view key against `view_hash`, and compares the new record with the co
 now has a different event where the phone had one, the page says "History was rewritten"; if it has fewer, "History
 was cut". On divergence the phone shows its own copy. The copy lives in IndexedDB (database `chit`, store `chains`)
 and downloads as `chit-<name>-<day>.json`.
+
+**Found on chain** (`CHAIN_LOOKUP`, off unless set to `on`). When a payment says it was made in USDC, the
+server looks for the transfer on a public node of that network (`src/server/onchain.ts`): by the transaction hash if
+one was given, else a transfer to the payee's address of the payment's amount (at that day's market rate) within 72
+hours of it. A transfer counts only at the payment's amount (within 3 %), and it is called the payer's only when they
+gave the transaction or it came from an address they listed; otherwise it is "a matching transfer", which may be
+someone else's. The payment's card then says "on Base · seen" or "on Base ✓", the assistant's history line carries the
+explorer link, and the payee's phone is told once. This is the server's word, not the record's: nothing found is
+signed or folded, and the card says "Found by the Chit server on a public node. View tx to check it yourself." What
+leaves the server is the payee's address, the hash, the amount and the time window; no names, nothing about the
+group (docs/DESIGN.md "Payments found on chain").
 
 **Offline.** The service worker (`web/sw.js`) caches the page shell, never `/api` or `/mcp`. It tries the network
 first and falls back to the cached shell after 2.5 seconds, and the dashboard then reads the stored copy.
@@ -466,6 +479,9 @@ member, "me".
 | `chit_invite` | writes nothing: membership needs the admin's passkey, so it says how to invite on the dashboard |
 | `chit_import` | up to 500 entries from another app, all or nothing |
 | `chit_amend` | up to 100 corrections in one preview, written together |
+| `chit_start_tab` | a link to start a tab with one friend (only with `TAB_WRITES` and `MEMBER_TABS`) |
+| `chit_request_payment` | asks someone to pay you back, or withdraws that (only with `REQUEST_WRITES`) |
+| `chit_check_payment` | looks a USDC payment up on its network now (only with `CHAIN_LOOKUP`) |
 
 **One call, or a preview.** The server sends the assistant instructions with the tools. The core of them: write only
 what the person asked, one entry per thing they said, and never reorganise, merge, void or re-split on your own. A
@@ -590,7 +606,7 @@ HTTP routes:
 | `POST/GET /api/create-codes` | `x-create-key` | make or list single-use codes for friends to start a group |
 | `GET /api/g/<group>/events?after=N` | `x-view-key` | `{events, head, more}`, 500 a page |
 | `POST /api/g/<group>/events` | `x-view-key` | one passkey-signed event (`link_proof` for link reuse); connector-signed events must go through the connector |
-| `GET /api/rates`, `GET /api/rates?day=YYYY-MM-DD`, `GET /api/config` | none | the latest market table, or that day's (or 404); the three switches, `auto_rate` and `market` |
+| `GET /api/rates`, `GET /api/rates?day=YYYY-MM-DD`, `GET /api/config` | none | the latest market table, or that day's (or 404); the feature switches, `auto_rate` and `market` |
 | `POST /api/link-info` | Bearer seed | `{label, expires}` of a link, only with `LINK_REUSE` |
 | `/mcp/<seed>` or `/mcp` + Bearer | the seed | the connector |
 
@@ -656,7 +672,7 @@ signature has one form; invisible and bidi characters are refused in names and n
 its currency; a fix that re-sends receipt items without a total keeps the old total (and its tip), and asks first
 if the new items add up to something else.
 
-**Tests.** 10 test files under `test/`, run with `npm test` (Node's built-in runner, no network: fetch is faked
+**Tests.** The files under `test/` run with `npm test` (Node's built-in runner, no network: fetch is faked
 where needed). `test/helpers.ts` builds groups with software passkeys that produce real WebAuthn signatures.
 `scripts/e2e.ts` (`npm run e2e`) drives the real server and headless Chrome over the DevTools protocol, with a
 virtual authenticator per person (`WebAuthn.addVirtualAuthenticator`) and the MCP SDK client on the connector links

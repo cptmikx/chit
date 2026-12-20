@@ -244,7 +244,54 @@ export interface PaymentBody {
   imported?: string;
   /** see ExpenseBody.said_by */
   said_by?: MemberId;
+  /** how it was paid, when the payer picked one of the payee's ways to pay (PAY_TO_WRITES): the way's kind and its
+   * address as it was at the moment of paying, so a later change of the payee's list never rewrites what was paid
+   * where. Left out: the body and its hash are exactly as before. */
+  via?: PayVia;
 }
+
+/** One way a member takes money (their own `pay_to` list). Strings only: the record's encoding has no true/false.
+ * The rules (src/core/payto.ts): a Revolut tag without "@"; an IBAN compact and upper-case with valid check digits,
+ * the account holder's name, an optional BIC; a crypto address for one of the pairs in PAY_PAIRS. */
+export type PayWay = RevolutWay | IbanWay | CryptoWay;
+
+export interface RevolutWay {
+  kind: "revolut";
+  /** the Revolut tag, without "@" or a revolut.me/ prefix: [A-Za-z0-9._-]{3,32} */
+  handle: string;
+}
+
+export interface IbanWay {
+  kind: "iban";
+  /** compact, upper case: "DE89370400440532013000" */
+  iban: string;
+  /** the account holder, 1..70 characters */
+  name: string;
+  /** 8 or 11 of [A-Z0-9] */
+  bic?: string;
+}
+
+export interface CryptoWay {
+  kind: "crypto";
+  /** "ethereum", "base", "solana": with `token`, one of PAY_PAIRS */
+  network: string;
+  /** "USDC" */
+  token: string;
+  address: string;
+}
+
+/** A member's own list of ways to be paid; it replaces their whole list. Passkey-only, and only ever the actor's own:
+ * a connector link can be shared, and a swapped address takes the money. `[]` clears it. */
+export interface PayToBody {
+  /** 0..6 ways, no two the same */
+  ways: PayWay[];
+}
+
+/** How a payment was made: the payee's way, copied when paying (`to`: the handle, the IBAN or the address). */
+export type PayVia =
+  | { kind: "revolut"; to: string }
+  | { kind: "iban"; to: string }
+  | { kind: "crypto"; network: string; token: string; to: string; tx?: string };
 
 /** A stated assumption of the group, in plain words, e.g. "Ben and Cy settle as one; the split between them is
  * not tracked". Optionally says who counts as one party for balances, and which currency the group wants its totals
@@ -259,6 +306,33 @@ export interface AssumptionBody {
   /** the group's main currency from here on: the one its totals are shown in. A choice somebody made (any member,
    * in the open), never a guess. Left out: the main currency stays as it is. */
   main_currency?: Currency;
+  /** "on": the group is archived (over; it moves under "Archived" on everyone's home). "off": reopened. Any member, in
+   * the open; nothing is removed or locked, and the next expense, payment, cash or void reopens it by itself. Not in a
+   * tab (a tab is closed instead). Left out: as it was. (A string: the record's encoding has no true/false.) */
+  archive?: "on" | "off";
+  /** a payment request (REQUEST_WRITES): the one who said it asks `from`, and the party `from` is in, to pay them
+   * back. Left out: no request. */
+  request?: RequestBody;
+}
+
+/** "Please pay me back": the speaker (`said_by`, else the actor) asks `from` (and their party) to settle what they owe
+ * them. No amount: it is always what Settle up shows between the two of them now. A newer request between the same two
+ * sides replaces it (a reminder); `cancel: "yes"` withdraws it; a payment from their side to the speaker's answers it.
+ * (A string: the record's encoding has no true/false.) */
+export interface RequestBody {
+  from: MemberId;
+  cancel?: "yes";
+}
+
+/** A request nobody has answered yet (State.requests). */
+export interface OpenRequest {
+  /** the note that made it */
+  seq: number;
+  /** who asks: the note's said_by, else its actor */
+  by: MemberId;
+  /** who is asked (with their party) */
+  from: MemberId;
+  ts: IsoTime;
 }
 
 /** "Everything up to here is right." Passkey-only, empty body: the signature commits to `prev`, i.e. the whole
@@ -304,7 +378,8 @@ export type EventBodyOf =
   | { type: "confirm"; body: ConfirmBody }
   | { type: "box"; body: BoxBody }
   | { type: "unbox"; body: UnboxBody }
-  | { type: "close"; body: CloseBody };
+  | { type: "close"; body: CloseBody }
+  | { type: "pay_to"; body: PayToBody };
 
 export type EventType = EventBodyOf["type"];
 /** An event before it is signed. signingBytes() covers exactly this. */
@@ -329,6 +404,20 @@ export interface Member {
   confirmed_seq: number | null;
   /** device boxes (`box` events), in order; absent until the member's first one */
   boxes?: MemberBox[];
+  /** the member's ways to be paid: their newest `pay_to`. Absent (not even the key) until they set one, so an older
+   * record folds to exactly the state it always did. */
+  pay_to?: PayTo;
+}
+
+/** A member's list as their newest `pay_to` left it. */
+export interface PayTo {
+  ways: PayWay[];
+  /** the `pay_to` event that set it, and when */
+  seq: number;
+  ts: IsoTime;
+  /** this event replaced a list the member had already set (a first list is not a change; clearing one is): the
+   * page and the assistant say "changed on 22 Dec, check with Ana before sending" for a while */
+  changed?: true;
 }
 
 export interface MemberBox {
@@ -388,6 +477,10 @@ export interface Assumption {
   said_by?: MemberId;
   /** the body's main_currency, when it has one (absent otherwise) */
   main_currency?: Currency;
+  /** the body's archive, when it has one (absent otherwise) */
+  archive?: "on" | "off";
+  /** the body's request, when it has one (absent otherwise) */
+  request?: RequestBody;
 }
 
 export interface State {
@@ -421,6 +514,15 @@ export interface State {
   tab_from?: TabFrom;
   /** a closed tab: the `close` event. Absent until then. Nothing is accepted after it; no connector link works. */
   closed?: { seq: number; actor: MemberId; ts: IsoTime };
+  /** an archived group: the note that archived it. Absent (not even the key) while open, so an older record folds to
+   * exactly the state it always did. A note with archive "off", or any expense, payment, cash or void, removes it:
+   * everything keeps working while archived, and the first new money reopens the group. */
+  archived?: { seq: number; actor: MemberId; ts: IsoTime };
+  /** payment requests nobody has answered yet, oldest first. Absent (not even the key) until the first request, so an
+   * older record folds to exactly the state it always did. A request leaves it when it is withdrawn, replaced by a
+   * newer one between the same two sides, answered by a payment from the asked side to the asking side, or when
+   * either person is removed. */
+  requests?: OpenRequest[];
 }
 
 // ---------------------------------------------------------------- ledger views

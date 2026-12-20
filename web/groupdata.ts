@@ -129,6 +129,12 @@ export class GroupData {
   onCopy: (() => void) | null = null;
   private pulling: Promise<boolean> | null = null;
 
+  /** a record this device listed when the load began (the start page, a look at the person's other records): noted down
+   * only while it still is, so one taken off the list meanwhile ("Not you?") never comes back */
+  known = false;
+  /** the server answered, and opens nothing with this link: the record isn't there any more (its key never changes) */
+  refused = false;
+
   constructor(group: string, viewKey: string) {
     this.group = group;
     this.viewKey = viewKey;
@@ -160,6 +166,7 @@ export class GroupData {
     if (!server && netErr instanceof ApiError && netErr.status === 404 && local && local.length) server = [];
     if (local) this.copyCount = local.length;
     this.offline = false;
+    this.refused = !server && netErr instanceof ApiError && netErr.status === 401;
     this.serverEvents = null;
 
     if (!server) {
@@ -270,6 +277,7 @@ export class GroupData {
   }
 
   saveHead(): void {
+    if (this.known && !loadGroup(this.group)) return;
     if (!this.state) return;
     saveGroup(this.group, { view_key: this.viewKey, name: this.state.name, head: { seq: this.state.head.seq, hash: this.state.head.hash } });
   }

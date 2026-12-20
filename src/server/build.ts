@@ -3,6 +3,7 @@
  * integers, rates taken as given / derived from a bank charge / derived from the payer's cash sources. Every bad
  * input throws InputError with a sentence that says what to fix. Nothing here writes.
  */
+import { withoutChatQuote } from "../core/note-text.ts";
 import { dayText, rateText } from "../core/show.ts";
 import { findMember } from "../core/chain.ts";
 import { autoFx, autoRateDay, autoTarget, isAutoRate, reservedSource, type DayTables } from "../core/convert.ts";
@@ -25,9 +26,12 @@ import type {
   MemberId,
   Minor,
   PaymentBody,
+  PayVia,
+  PayWay,
   Share,
   State,
 } from "../core/types.ts";
+import { PAY_PAIRS, VIA_IDS, ibanCompact, revolutHandle, shortRef, txFromInput, viaIsWay, viaOf, wayId, wayLabel } from "../core/payto.ts";
 import { money, nameOf } from "./format.ts";
 import { DUPLICATE_WINDOW_MS } from "./limits.ts";
 
@@ -391,9 +395,10 @@ export function whenOf(
   return out;
 }
 
-/** The note: the person's words, plus anything given that could not be read; cleaned, at most 1000 characters. */
+/** The note: facts for the group (a leading quote of the chat is dropped, note-text.ts), plus anything given that could
+ * not be read; cleaned, at most 1000 characters. */
 function noteOf(note: string | undefined, leftovers: string[]): string | undefined {
-  const parts = [note === undefined ? "" : cleanText(note, 1000), ...leftovers.map((l) => cleanText(l, 200))].filter((p) => p);
+  const parts = [note === undefined ? "" : withoutChatQuote(cleanText(note, 1000)), ...leftovers.map((l) => cleanText(l, 200))].filter((p) => p);
   return parts.length ? cleanText(parts.join(" · "), 1000) : undefined;
 }
 
@@ -1396,6 +1401,12 @@ export interface PaymentArgs {
   said_by?: string;
   /** chit_amend only, on the person's word: record the automatic rate of the corrected payment's day */
   pin_rate?: boolean;
+  /** how it was paid (PAY_TO_WRITES): one of VIA_IDS; the address comes from the payee's own list. "" removes it */
+  via?: string;
+  /** which of the payee's ways of that kind, when they list more than one: the handle, IBAN or address, or its end */
+  via_to?: string;
+  /** with a crypto via: the transaction, its hash or a link to it on an explorer */
+  tx?: string;
   allow_duplicate?: boolean;
   confirmed?: boolean;
   confirm_token?: string;
@@ -1406,7 +1417,7 @@ export interface PaymentArgs {
  * currency, amount (same currency), date, time, note, its looked-up rate (one from what was charged or from cash
  * only when the amount is unchanged).
  */
-export function buildPayment(state: State, actor: MemberId, args: PaymentArgs, nowMs: number, auto?: AutoRates): Built<PaymentBody> {
+export function buildPayment(state: State, actor: MemberId, args: PaymentArgs, nowMs: number, auto?: AutoRates, viaOn = false): Built<PaymentBody> {
   const notes = newNotes();
   const n = args.replaces;
   const oldEntry = n !== undefined ? liveEntry(state, n, "payment") : undefined;
@@ -1449,8 +1460,98 @@ export function buildPayment(state: State, actor: MemberId, args: PaymentArgs, n
   const imported = importedOf(args.imported);
   if (imported) body.imported = imported;
   if (voice.said_by) body.said_by = voice.said_by;
+  const via = viaFor(state, to, args, old, viaOn, notes);
+  if (via) body.via = via;
   const done = auto && autoApplies(args, old, cur, when.date) ? applyAuto(state, body, amount, when.today, auto, notes, args.pin_rate ? `#${n}` : undefined) : undefined;
   return { body, notes, timeIsNow: when.timeIsNow, dateIsToday: when.dateIsToday, ...autoFields(done) };
+}
+
+/**
+ * How a payment was made (PAY_TO_WRITES): `via` names the kind ("revolut", "iban", "usdc-base", ...) and the address is
+ * copied from the payee's own list as it is now, never typed by the assistant (a typed address could be anyone's). A
+ * correction keeps the old one unless it names another, removes it (""), or goes to someone else.
+ */
+function viaFor(state: State, to: MemberId, args: PaymentArgs, old: PaymentBody | undefined, on: boolean, notes: Notes): PayVia | undefined {
+  if (!on) {
+    if (args.via !== undefined || args.tx !== undefined || args.via_to !== undefined) throw new InputError("how a payment was made (via) is not switched on on this server.");
+    if (old?.via) notes.other.push("How it was paid is not kept: that is not switched on on this server.");
+    return undefined;
+  }
+  const payee = nameOf(state, to);
+  const listed = findMember(state, to)?.pay_to?.ways ?? [];
+  const pickTo = args.via_to?.trim() ? args.via_to.trim() : undefined;
+  const sameOld = old?.via && old.to === to ? old.via : undefined;
+  if (pickTo && !args.via) throw new InputError('via_to goes with via: say which kind too, e.g. via "iban".');
+  // on a correction, no via (or the same kind again, none picked) keeps the one it had: exactly as signed, which the
+  // fold takes even after the payee changed their list
+  if (args.via === undefined || (sameOld && args.via === wayId(sameOld) && !pickTo)) {
+    if (old?.via && !sameOld && args.via === undefined) notes.other.push(`How it was paid is not kept: it was a way of ${nameOf(state, old.to)}'s.`);
+    if (sameOld && !listed.some((w) => viaIsWay(sameOld, w))) notes.other.push(`How it was paid is kept as signed (${wayLabel(sameOld)} ${viaShort(sameOld)}), though ${payee} no longer lists it.`);
+    if (args.tx === undefined) return sameOld;
+    if (sameOld?.kind !== "crypto") throw new InputError('tx goes with a crypto via: say which, e.g. via "usdc-base".');
+    const next = withTx(sameOld, args.tx);
+    if (canonical(next) === canonical(sameOld) || listed.some((w) => viaIsWay(next, w))) return next;
+    throw new InputError(
+      `${payee} doesn't list ${shortRef(sameOld.to)} for ${wayLabel(sameOld)} any more: a correction can keep how it was paid as it was, not change its tx. Leave tx out, or pick one of ${payee}'s ways now with via.`,
+    );
+  }
+  if (args.via === "") {
+    if (args.tx) throw new InputError("tx goes with a crypto via: give via too, or leave tx out.");
+    return undefined;
+  }
+  if (!VIA_IDS.includes(args.via)) throw new InputError(`via: one of ${VIA_IDS.map((v) => `"${v}"`).join(", ")}.`);
+  const label = args.via === "revolut" ? "Revolut" : args.via === "iban" ? "IBAN" : PAY_PAIRS.find((p) => p.id === args.via)!.label;
+  const ways = listed.filter((w) => wayId(w) === args.via);
+  if (!ways.length) {
+    throw new InputError(
+      listed.length
+        ? `${payee} takes no ${label}: ${payee} takes ${listed.map((w) => wayLabel(w)).join(", ")}. Ask which way it went, or leave via out.`
+        : `${payee} has no ways to be paid listed: leave via out (${payee} adds them on the dashboard's Group tab, with their passkey).`,
+    );
+  }
+  // never a guess between two accounts: the money went to one of them
+  const fits = pickTo ? ways.filter((w) => wayFits(w, pickTo)) : ways;
+  if (fits.length !== 1) {
+    const many = `${payee} lists ${COUNT[ways.length] ?? ways.length} ${plural(label)}: ${ways.map(wayChoice).join(", ")}.`;
+    if (!pickTo) throw new InputError(`${many} Which one? Pass via_to.`);
+    throw new InputError(fits.length ? `via_to "${pickTo}" fits ${fits.map(wayChoice).join(" and ")}: give more of it.` : `via_to: ${payee} lists no ${label} like "${pickTo}". ${ways.length > 1 ? many : `${payee}'s ${label}: ${wayChoice(ways[0]!)}.`}`);
+  }
+  const via = viaOf(fits[0]!);
+  if (args.tx === undefined || args.tx === "") return via;
+  if (via.kind !== "crypto") throw new InputError("tx goes only with a crypto via (a transaction on chain).");
+  return withTx(via, args.tx);
+}
+
+function viaShort(v: PayVia): string {
+  return v.kind === "revolut" ? `@${v.to}` : v.kind === "iban" ? `…${v.to.slice(-4)}` : shortRef(v.to);
+}
+
+const COUNT: Record<number, string> = { 2: "two", 3: "three", 4: "four", 5: "five", 6: "six" };
+
+function plural(label: string): string {
+  return label === "IBAN" ? "IBANs" : label === "Revolut" ? "Revolut tags" : `${label} addresses`;
+}
+
+/** One way among several of its kind, short enough to tell apart: "…3000 (Ana Example)", "@ana", "0x4b1e…a07d". */
+function wayChoice(w: PayWay): string {
+  return w.kind === "iban" ? `…${w.iban.slice(-4)} (${w.name})` : w.kind === "revolut" ? `@${w.handle}` : shortRef(w.address);
+}
+
+/** Whether what was said picks this way: the whole handle, IBAN or address, or its last 4 or more characters, in any
+ * letter case and spacing. */
+function wayFits(w: PayWay, said: string): boolean {
+  const value = (w.kind === "revolut" ? w.handle : w.kind === "iban" ? w.iban : w.address).toLowerCase();
+  const raw = said.replace(/^(…|\.\.\.)/, "");
+  const typed = (w.kind === "revolut" ? revolutHandle(raw) : w.kind === "iban" ? ibanCompact(raw) : raw.trim()).toLowerCase();
+  return typed === value || (typed.length >= 4 && value.endsWith(typed));
+}
+
+function withTx(via: Extract<PayVia, { kind: "crypto" }>, raw: string): PayVia {
+  const pair = PAY_PAIRS.find((p) => p.network === via.network && p.token === via.token)!;
+  const tx = txFromInput(raw, pair);
+  if (tx === null) throw new InputError(`tx: that is not a transaction on ${wayLabel(via).replace(/^\S+ on /, "")} (give its hash, or the link to it on an explorer).`);
+  const { tx: _old, ...rest } = via;
+  return tx ? { ...rest, tx } : rest;
 }
 
 export interface CashArgs {

@@ -43,6 +43,14 @@ export function split4(choice: Split4, me: MemberId, other: MemberId, total: num
   return { paid: [{ m: payer, amt: total }], owed: pair.map((m, i) => ({ m, amt: parts[i]! })).filter((s) => s.amt > 0) };
 }
 
+/** The choice that says what the ordinary form said (who paid, who is in), when a group comes down to two people. */
+export function choiceOf(payer: MemberId, picks: readonly MemberId[], me: MemberId, other: MemberId): Split4 {
+  const mine = payer !== other;
+  const ower = mine ? other : me;
+  const all = picks.length === 1 && picks[0] === ower;
+  return mine ? (all ? "me-all" : "me-even") : all ? "them-all" : "them-even";
+}
+
 /** What `me`'s side of a choice comes to: their share of it (never "you owe": a row states what is theirs). */
 export function myShare(choice: Split4, me: MemberId, other: MemberId, total: number): number {
   return split4(choice, me, other, total).owed.find((s) => s.m === me)?.amt ?? 0;
@@ -144,6 +152,12 @@ export function homeSummary(st: State, me: MemberId, other: string, day: (d: str
 /** What this phone keeps about a tab (GroupStore.tab): the other person's name, closed, the closed tab it continues. */
 export function tabMemo(st: State, other: string): { with: string; closed?: boolean; from?: string } {
   return { with: other, ...(st.closed ? { closed: true } : {}), ...(st.tab_from ? { from: st.tab_from.group } : {}) };
+}
+
+/** Nothing here knows of an entry past a record's start: every seq known (the loaded one, this device's copy, what it
+ * noted down) is 1 at most. */
+export function emptyHere(seqs: ReadonlyArray<number | null | undefined>): boolean {
+  return seqs.every((n) => (n ?? 0) <= 1);
 }
 
 /** A tab's quiet status for the home list and the line under the title, while the other person has not joined. */

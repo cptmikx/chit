@@ -1,5 +1,5 @@
 // Passkeys (WebAuthn, P-256) and fresh ed25519 keys, in the browser.
-import type { B64, MemberId, PasskeyRef, SignedEvent, State, UnsignedEvent } from "../src/core/types.ts";
+import type { B64, MemberId, PasskeyRef, SignedEvent, SigWebAuthn, State, UnsignedEvent } from "../src/core/types.ts";
 import { saveLink } from "./store.ts";
 import { b64, unb64, webauthnChallenge } from "../src/core/codec.ts";
 import { ed25519PublicKey, ed25519Sign, isP256Spki, linkReuseMessage, lowS } from "../src/core/crypto.ts";
@@ -123,6 +123,31 @@ export async function signWithPasskey(event: UnsignedEvent, cred: B64): Promise<
 }
 
 /** Ask the phone for any Chit passkey it has for this site; returns its credential id. */
+/**
+ * The person's passkey signs a challenge the server made (tick sync, src/server/ticks.ts): with `cred`, only that
+ * passkey is offered; without, the person picks one (a device that doesn't know them yet). One Face ID.
+ */
+export async function provePasskey(challenge: B64, cred?: B64): Promise<SigWebAuthn> {
+  const a = (await navigator.credentials.get({
+    publicKey: {
+      challenge: bs(unb64(challenge)),
+      ...(cred ? { allowCredentials: [{ id: bs(unb64(cred)), type: "public-key" as const }] } : {}),
+      rpId: location.hostname,
+      userVerification: "preferred",
+      timeout: 120_000,
+    },
+  })) as PublicKeyCredential | null;
+  if (!a) throw new Error("No passkey was picked.");
+  const r = a.response as AuthenticatorAssertionResponse;
+  return {
+    alg: "webauthn",
+    cred: b64(new Uint8Array(a.rawId)),
+    auth_data: b64(new Uint8Array(r.authenticatorData)),
+    client_data: b64(new Uint8Array(r.clientDataJSON)),
+    sig: b64(lowS(new Uint8Array(r.signature))),
+  };
+}
+
 export async function pickPasskey(): Promise<B64> {
   const a = (await navigator.credentials.get({
     publicKey: {

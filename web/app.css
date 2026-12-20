@@ -52,7 +52,7 @@
   --tick-ring: #7d8199;        /* 3.7:1 on the card's paper */
   --ink-faded: #5b5f7a;        /* a ticked row's words and amount (5.4:1 on the ground) */
   --ink-faded-2: #62667f;      /* its quiet line (4.9:1) */
-  --settle-ms: 170ms;
+  --settle-ms: 260ms;
   --radius: 14px;
   --card-radius: 18px;
   --gutter: 16px;
@@ -624,7 +624,7 @@ p.muted.center { margin-top: 20px; font-size: 14px; }
 }
 .badge-pill::-webkit-details-marker { display: none; }
 .badge-pill:hover { background: rgba(255, 255, 255, 0.18); }
-.badge-pill .stamp.calm { grid-row: span 2; align-self: center; padding: 5px 9px; font-size: 10px; border-color: #fbfaf4; background: #fbfaf4; color: #1b34d8; border-radius: 999px; }
+.badge-pill .stamp.calm { grid-row: span 2; align-self: center; padding: 5px 9px; font-size: 11px; border-color: #fbfaf4; background: #fbfaf4; color: #1b34d8; border-radius: 999px; }
 .dash-top .badge-main { font-size: 13px; font-weight: 600; }
 .badge-more { display: inline-flex; align-items: center; gap: 4px; font-size: 12px; color: #ffffff; }
 .badge-more .chev { color: var(--hl); }
@@ -688,11 +688,11 @@ dl.codes .code { font-size: 14px; letter-spacing: 0.04em; white-space: nowrap; }
 .av3 { background: var(--av3); }
 .av4 { background: var(--av4); }
 .av.sm { width: 32px; height: 32px; font-size: 13px; }
-.av.xs { width: 22px; height: 22px; font-size: 10px; }
+.av.xs { width: 22px; height: 22px; font-size: 11px; }
 .av-stack { display: inline-flex; flex: none; }
 .av-stack .av { width: 32px; height: 32px; font-size: 13px; box-shadow: 0 0 0 2px var(--surface); }
 .av-stack .av + .av { margin-left: -10px; }
-.av-stack.xs .av, .av-stack.sm .av { width: 22px; height: 22px; font-size: 10px; }
+.av-stack.xs .av, .av-stack.sm .av { width: 22px; height: 22px; font-size: 11px; }
 
 /* ---------------------------------------------------------------- settle up: who pays whom, as pills */
 
@@ -714,16 +714,19 @@ ul.transfers { display: grid; gap: 8px; }
 .t-text b.me { color: var(--hl); }
 .t-arrow { width: 18px; height: 18px; color: var(--hl); stroke-width: 2.2; }
 .transfer .amt { font-size: 15px; font-weight: 600; margin-left: auto; }
-.transfer .cur, .ent-amt .cur, .net-val .cur { font-size: 0.78em; font-weight: 500; opacity: 0.75; }
+/* the code beside an amount: smaller and lighter, the amount's own colour (an opacity made it too faint in light) */
+.transfer .cur, .ent-amt .cur, .net-val .cur { font-size: 0.78em; font-weight: 500; }
 .settle-none { display: flex; align-items: center; gap: 8px; margin: 0; padding: 14px 18px; border-radius: 26px; background: var(--tile-pos); color: var(--tile-pos-ink); font-weight: 700; }
 
 /* Mark paid: a small pill inside the row's pill, at its end; tapped, the row opens into its own confirm */
-.transfer.markable { padding: 6px 6px 6px 18px; column-gap: 10px; }
+.transfer.markable, .transfer.askable { padding: 6px 6px 6px 18px; column-gap: 10px; }
 /* the amount takes the spare room (its figures stay at the right end); a row too narrow for names, amount and
    Mark paid ("Ben + Cy → you 110,344.26 ARS") puts Mark paid on a line of its own, at the right */
-.transfer.markable > .amt { flex: 1 0 auto; margin-left: 0; text-align: right; }
-.transfer.markable > .t-mark { margin-left: auto; }
-.t-mark {
+.transfer.markable > .amt, .transfer.askable > .amt { flex: 1 0 auto; margin-left: 0; text-align: right; }
+.transfer.markable > .t-mark, .transfer.askable > .t-ask { margin-left: auto; }
+/* REQUEST_WRITES: "Ask to pay" on a row someone owes me, the same small pill, before Pay / Mark paid */
+.transfer > .t-ask + .t-mark { margin-left: 0; }
+.t-mark, .t-ask {
   flex: none;
   min-height: 40px;
   padding: 0 14px;
@@ -739,10 +742,10 @@ ul.transfers { display: grid; gap: 8px; }
   -webkit-tap-highlight-color: transparent;
   transition: background-color 0.15s ease;
 }
-.t-mark:hover { background: rgba(255, 255, 255, 0.18); }
-.t-mark:focus-visible { outline: 2px solid var(--hl); outline-offset: 2px; }
+.t-mark:hover, .t-ask:hover { background: rgba(255, 255, 255, 0.18); }
+.t-mark:focus-visible, .t-ask:focus-visible { outline: 2px solid var(--hl); outline-offset: 2px; }
 .transfer.paying { padding: 10px 10px 12px 18px; border-radius: 22px; }
-.transfer.paying > .t-mark { display: none; }
+.transfer.paying > .t-mark, .transfer.paying > .t-ask { display: none; }
 .transfer.paying > .amt { margin-right: 8px; }
 .t-confirm { flex-basis: 100%; display: grid; gap: 10px; margin-top: 4px; padding-top: 12px; border-top: 1.5px dashed rgba(255, 255, 255, 0.22); }
 .t-q { margin: 0; font-size: 16px; font-weight: 600; line-height: 1.35; }
@@ -831,7 +834,7 @@ ul.transfers { display: grid; gap: 8px; }
   background: var(--surface);
   color: var(--ink);
 }
-.tile-cur { font: 600 12px/1.3 var(--mono); letter-spacing: 0.06em; opacity: 0.8; }
+.tile-cur { font: 600 12px/1.3 var(--mono); letter-spacing: 0.06em; }
 .tile-amt { font-size: clamp(17px, 15.5cqi, 30px); font-weight: 800; line-height: 1.15; letter-spacing: -0.035em; font-variant-numeric: tabular-nums; white-space: nowrap; }
 .tile-amt.long { font-size: clamp(15px, 12.5cqi, 26px); }
 .tile-amt .frac { font-size: 0.62em; letter-spacing: -0.01em; }
@@ -908,10 +911,11 @@ ul.lots { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100
 
 .slips { display: grid; gap: 22px; }
 /* the day each row happened: a small quiet label (the pencil line under the new rows is the one rule in the list) */
-.day, .day-rows { display: grid; gap: 8px; }
+.day { display: grid; gap: 8px; }
+.day-rows { display: grid; gap: 10px; }
 .dash h3.day-head { flex-wrap: nowrap; align-items: center; gap: 12px; margin: 2px 0 0; padding: 0 2px 0 4px; font-size: 13px; font-weight: 650; letter-spacing: 0; color: var(--ink-3); }
 .day-head > span { flex: none; }
-.entry { background: var(--surface); border: 1px solid var(--rule); border-radius: var(--card-radius); scroll-margin: 90px; }
+.entry { background: var(--surface); border: 1px solid var(--rule); border-radius: var(--card-radius); scroll-margin: calc(90px + env(safe-area-inset-top)) 0 90px; }
 .ent-face {
   display: grid;
   grid-template-columns: 44px minmax(0, 1fr) auto;
@@ -940,11 +944,16 @@ ul.lots { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100
 .k-cash { background: #dcf5e5; color: #0f5c38; }
 .k-note { background: #fff1a8; }
 .k-imported { background: #e3e1d6; color: #5b5f7a; }
-.ent-main { display: grid; gap: 2px; min-width: 0; }
-.desc { font-size: 16px; font-weight: 700; line-height: 1.25; letter-spacing: -0.01em; }
+.ent-main { display: grid; grid-template-columns: minmax(0, 1fr); gap: 3px; min-width: 0; }
+.desc { font-size: 16px; font-weight: 700; line-height: 1.3; letter-spacing: -0.01em; }
+/* closed, a card is calm: two lines of title at most, one short line under it; opened, all of it shows */
+.entry > .ent:not([open]) > .ent-face .desc { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; line-clamp: 2; overflow: hidden; }
+.entry > .ent:not([open]) > .ent-face .meta { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.meta-by { font-size: 13px; line-height: 1.4; color: var(--ink-3); }
+.ent-when { margin: 0; font-size: 13px; color: var(--ink-2); }
 .note-slip .desc { font-weight: 600; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; line-clamp: 2; overflow: hidden; }
-.meta { font-size: 13px; line-height: 1.35; color: var(--ink-3); }
-.meta .stamp { margin-right: 2px; font-size: 10px; }
+.meta { font-size: 13px; line-height: 1.4; color: var(--ink-3); }
+.meta .stamp { margin-right: 2px; font-size: 11px; }
 /* imported: a quiet small-caps label, the old app's name sits in the opened card */
 .imp-tag {
   display: inline-block;
@@ -982,7 +991,7 @@ ul.lots { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100
 
 .shares .share { display: flex; justify-content: space-between; gap: 12px; padding: 2px 0; color: var(--ink-2); }
 .share .who { font-weight: 500; }
-.share .pill { font-size: 10px; }
+.share .pill { font-size: 11px; }
 .share.mine { color: var(--ink); }
 .share.mine .who { font-weight: 700; }
 .entry.voided .shares .nm, .entry.voided .shares .amt { text-decoration: line-through; color: var(--ink-3); }
@@ -1066,33 +1075,37 @@ details.slip-group > .ent-face::after { content: none; }
 
 /* ticked: the card recedes. Only once the person has ticked something on this phone (.untouched goes then): whoever never
    ticks keeps a normal, full-colour History */
-:where(.history-sec:not(.untouched)) .trow.ticked > .entry, :where(.history-sec:not(.untouched)) .trow.ticked > .slip-group { background: transparent; border-color: var(--rule); }
+:where(.history-sec:not(.untouched):not(.recap)) .trow.ticked > .entry, :where(.history-sec:not(.untouched):not(.recap)) .trow.ticked > .slip-group { background: transparent; border-color: var(--rule); }
 /* the kind tile goes flat: no colour, a pencil outline */
-:where(.history-sec:not(.untouched)) .trow.ticked > :is(.entry, .slip-group) > :is(details, summary) .ent-face .ic, :where(.history-sec:not(.untouched)) .trow.ticked > .slip-group > summary.ent-face .ic { background: transparent; color: var(--ink-faded-2); box-shadow: inset 0 0 0 1.5px var(--rule-strong); filter: none; }
-:where(.history-sec:not(.untouched)) .trow.ticked > :is(.entry:not(.voided), .slip-group) .ent-face .desc { color: var(--ink-faded); font-weight: 600; }
-:where(.history-sec:not(.untouched)) .trow.ticked > :is(.entry:not(.voided), .slip-group) .ent-face .meta { color: var(--ink-faded-2); }
-:where(.history-sec:not(.untouched)) .trow.ticked > :is(.entry:not(.voided), .slip-group) .ent-face .ent-amt :is(.amt, .cur) { color: var(--ink-faded); font-weight: 500; opacity: 1; }
+:where(.history-sec:not(.untouched):not(.recap)) .trow.ticked > :is(.entry, .slip-group) > :is(details, summary) .ent-face .ic, :where(.history-sec:not(.untouched):not(.recap)) .trow.ticked > .slip-group > summary.ent-face .ic { background: transparent; color: var(--ink-faded-2); box-shadow: inset 0 0 0 1.5px var(--rule-strong); filter: none; }
+:where(.history-sec:not(.untouched):not(.recap)) .trow.ticked > :is(.entry:not(.voided), .slip-group) .ent-face .desc { color: var(--ink-faded); font-weight: 600; }
+:where(.history-sec:not(.untouched):not(.recap)) .trow.ticked .owe-tag { color: inherit; font-weight: 500; }
+:where(.history-sec:not(.untouched):not(.recap)) .trow.ticked > :is(.entry:not(.voided), .slip-group) .ent-face :is(.meta, .meta-by) { color: var(--ink-faded-2); }
+:where(.history-sec:not(.untouched):not(.recap)) .trow.ticked > :is(.entry:not(.voided), .slip-group) .ent-face .ent-amt :is(.amt, .cur) { color: var(--ink-faded); font-weight: 500; opacity: 1; }
 
 /* "You've seen up to here": a pencil tick, the words, then a pencil line drawn by hand to the edge (a day is only a
    small label: the line is the one rule in the list) */
-.seen-line { display: flex; align-items: center; min-height: 30px; margin: 0; color: var(--pencil); font-size: 13px; font-weight: 700; letter-spacing: 0; }
-.seen-tick { flex: none; width: 20px; height: 20px; margin-left: 2px; overflow: visible; }
+.seen-line { position: relative; z-index: 2; top: -5px; display: flex; align-items: center; height: 0; margin: 0; pointer-events: none; color: var(--pencil); font-size: 13px; font-weight: 700; letter-spacing: 0; }
+.seen-tab { flex: none; display: inline-flex; align-items: center; height: 20px; margin-left: 16px; padding: 0 8px 0 6px; border-radius: 999px; background: var(--bg); }
+.seen-tick { flex: none; width: 16px; height: 16px; overflow: visible; }
 .seen-tick path { stroke-width: 2.6; }
-.seen-l { flex: none; padding: 0 10px 0 6px; }
+.seen-l { padding-left: 5px; line-height: 1; }
 .seen-stroke { flex: 1; min-width: 24px; height: 8px; overflow: visible; }
 .seen-stroke path { fill: none; stroke: var(--pencil); stroke-width: 1.6; stroke-linecap: round; }
 .seen-stroke path.grain { stroke-width: 1; opacity: 0.4; }
-.seen-line.draw .seen-stroke { animation: pencil-line 0.34s ease-out 0.08s both; }
-.seen-line.draw .seen-tick path { animation: pencil 0.24s ease-out both; }
-@keyframes pencil-line { from { clip-path: inset(0 100% 0 0); } }
+.seen-line.draw { animation: seen-in var(--settle-ms) ease-out both; }
+@keyframes seen-in { from { opacity: 0; } }
 @keyframes pencil { from { stroke-dashoffset: 1; } }
-.slips > .seen-line { margin: -10px 0 -8px; }
+/* the list's gap after the line is taken back by what follows it: with the line or without, no row moves */
+.seen-line + .trow { margin-top: -10px; }
+.slips > .seen-line { top: -11px; }
+.slips > .seen-line + .day { margin-top: -22px; }
+.slips > .seen-line .seen-tab { margin-left: 0; padding-left: 4px; }
 
 /* History's line: the title, and while rows wait, "Tick off all N" at its end (on a phone it takes the reading hint's
    place); under it, how many of them sit further down */
-.hist-head { display: flex; align-items: center; justify-content: space-between; gap: 6px 12px; margin: 0 0 10px; }
+.hist-head { display: flex; align-items: center; justify-content: space-between; gap: 6px 12px; min-height: 40px; margin: 0 0 10px; }
 .hist-head h2 { margin: 0; }
-.hist-head.has-ticks { margin-bottom: 8px; }
 @media (max-width: 560px) {
   .hist-head.has-ticks .h2-sub { display: none; }
 }
@@ -1101,16 +1114,18 @@ details.slip-group > .ent-face::after { content: none; }
 .tick-further { margin: -4px 0 8px; }
 /* first use on this phone only, while rows wait: what the circles are for */
 .tick-hint { margin: -2px 0 12px; font-size: 13px; line-height: 1.4; color: var(--ink-3); }
+.tick-sync { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; margin: 0 0 12px; font-size: 13px; line-height: 1.4; color: var(--ink-2); }
+.tick-sync p { margin: 0; }
+.tick-sync .status:empty { display: none; }
 .further { display: inline-flex; align-items: center; gap: 3px; min-height: 40px; font-size: 14px; font-weight: 600; text-underline-offset: 3px; }
 
-/* the rows just ticked settle, top to bottom (dashboard.ts staggers --settle-at; none under reduced motion) */
-.trow { --settle-at: 0ms; }
-.trow.settle > :is(.entry, .slip-group) { animation: settle-card var(--settle-ms) ease-out var(--settle-at) both; }
-.trow.settle > :is(.entry, .slip-group) .ent-face .ic { animation: settle-ic var(--settle-ms) ease-out var(--settle-at) both; }
-.trow.settle > :is(.entry, .slip-group) .ent-face .meta { animation: settle-meta var(--settle-ms) ease-out var(--settle-at) both; }
-.trow.settle > :is(.entry, .slip-group) .ent-face :is(.desc, .ent-amt .amt) { animation: settle-ink var(--settle-ms) ease-out var(--settle-at) both; }
+/* the rows just ticked fade to grey together, in place (none under reduced motion) */
+.trow.settle > :is(.entry, .slip-group) { animation: settle-card var(--settle-ms) ease-out both; }
+.trow.settle > :is(.entry, .slip-group) .ent-face .ic { animation: settle-ic var(--settle-ms) ease-out both; }
+.trow.settle > :is(.entry, .slip-group) .ent-face :is(.meta, .meta-by) { animation: settle-meta var(--settle-ms) ease-out both; }
+.trow.settle > :is(.entry, .slip-group) .ent-face :is(.desc, .ent-amt .amt) { animation: settle-ink var(--settle-ms) ease-out both; }
 @keyframes settle-card { from { background-color: var(--surface); } }
-@keyframes settle-ic { from { opacity: 0.25; transform: scale(0.92); } }
+@keyframes settle-ic { from { opacity: 0.3; } }
 @keyframes settle-ink { from { color: var(--ink); } }
 @keyframes settle-meta { from { color: var(--ink-3); } }
 
@@ -1168,7 +1183,7 @@ ul.notes { display: grid; gap: 14px; }
 }
 .note-item .meta { margin: 4px 0 0 6px; }
 .note-item .foot { margin: 4px 0 0 6px; }
-.note-item .foot .pill { margin: 0 2px 0 5px; font-size: 10px; }
+.note-item .foot .pill { margin: 0 2px 0 5px; font-size: 11px; }
 .notes-host + .note-form-host:not(:empty) { margin-top: 14px; }
 .say {
   display: block;
@@ -1227,6 +1242,15 @@ fieldset.fs > .check { margin-top: 8px; }
 .member { display: grid; grid-template-columns: 40px minmax(0, 1fr); align-items: start; column-gap: 12px; }
 .member:first-child, .link:first-child { border-top: 0; padding-top: 0; }
 .member .av.invited { background: transparent; color: var(--ink-3); box-shadow: inset 0 0 0 1.5px var(--rule-strong); }
+/* the last row of Members: a dashed circle where the next face goes; opens to a name and one button */
+.invite-slot:not(:empty) { border-top: 1px solid var(--rule); margin-bottom: -6px; }
+.invite-row > summary { display: grid; grid-template-columns: 40px minmax(0, 1fr); align-items: center; column-gap: 12px; min-height: 56px; font-weight: 650; color: var(--accent); cursor: pointer; list-style: none; }
+.invite-row > summary::-webkit-details-marker { display: none; }
+.inv-plus { display: grid; place-items: center; width: 40px; height: 40px; border: 1.5px dashed var(--rule-strong); border-radius: 50%; }
+.inv-body { padding: 2px 0 12px; }
+.inv-line { display: flex; gap: 8px; }
+.inv-line .input { flex: 1; min-width: 0; }
+.inv-line .btn { flex: none; }
 .m-main, .l-main { flex: 1; min-width: 0; }
 .m-name { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin: 0; font-weight: 650; }
 .m-status, .l-status { margin: 2px 0 0; font-size: 13px; color: var(--ink-3); }
@@ -1259,7 +1283,8 @@ details.m-more p { margin: 2px 0 0; }
 .reuse-card.done .c-main .icon { flex: none; color: var(--pos); }
 .reuse-card.done .muted.small { margin-top: 4px; }
 .l-label { margin: 0; font-weight: 650; }
-.link.dead { opacity: 0.65; }
+/* a revoked link recedes by its title, never by fading (its quiet lines must still read, 4.5:1) */
+.link.dead .l-label { color: var(--ink-2); font-weight: 500; }
 .mine-actions .form { margin-top: 14px; padding-top: 14px; border-top: 1px solid var(--rule); }
 .mine-list:empty + .mine-actions .form { margin-top: 0; padding-top: 0; border-top: 0; }
 .panels:empty { display: none; }
@@ -1363,27 +1388,42 @@ details.m-more p { margin: 2px 0 0; }
   .bal-sec { grid-area: bal; }
   .cash-sec { grid-area: cash; }
   .notes-sec { grid-area: notes; }
-  .history-sec { grid-area: history; }
-  .dash-grid > .settle-sec, .dash-grid > .history-sec { margin-top: 18px; }
+  .history-col { grid-area: history; min-width: 0; }
+  .dash-grid > .settle-sec, .history-col { margin-top: 18px; }
+  .history-col > .history-sec { margin-top: 0; }
   .group-grid { columns: 2; column-gap: 40px; }
   .group-grid > .sec.sub { break-inside: avoid; margin-top: 0; padding-top: 18px; }
 }
 
 /* add an expense by hand: a paper slip that opens into four fields; the rest waits under "More options" */
-.add-sec { margin: 0 0 18px; scroll-margin-top: 76px; }
+.add-sec { margin: 0 0 18px; scroll-margin-top: calc(84px + env(safe-area-inset-top)); }
 .add-sec:empty { display: none; }
-[data-tab="group"] .add-sec { display: none; }
+/* a device that doesn't know the person yet: "This is me" where the add form goes */
+.me-card { display: grid; gap: 6px; justify-items: start; }
+.me-card p { margin: 0; }
+.me-card .me-t { font-weight: 700; color: var(--ink); }
+.me-card .btn { margin-top: 6px; }
+
+/* History's "Recap": everything in full colour, no ticks (pressed), on the title line beside "Tick off all" */
+.hh-actions { display: flex; align-items: center; gap: 8px; flex: none; }
+.dash .btn.recap-btn { flex: none; min-height: 40px; padding: 4px 14px; border-radius: 999px; font-size: 14.5px; font-weight: 600; color: var(--ink-3); }
+.dash .btn.recap-btn[aria-pressed="true"] { color: var(--ink); background: var(--surface); box-shadow: inset 0 0 0 1.5px var(--ink); }
+
+/* Settle up: someone owes me and I list no ways to be paid */
+.settle-ways { margin: 10px 0 0; font-size: 14px; line-height: 1.5; color: var(--ink-3); }
+
+/* the Group tab: the person's ticks on all their devices */
+.ticks-card { display: grid; gap: 6px; justify-items: start; }
+.ticks-card p { margin: 0; }
+.ticks-card .tc-t { font-weight: 700; color: var(--ink); }
+.ticks-card .btn { margin-top: 4px; }
 /* phones: History starts right under the tabs (as Balances does) */
 @media (max-width: 999px) {
-  [data-tab="history"] .dash-grid > .history-sec { margin-top: 4px; }
+  [data-tab="history"] .history-sec { margin-top: 4px; }
 }
-/* phones on History: the round + is the way to add; the form shows here (above the list) once it is open */
-@media (max-width: 999px) {
-  [data-tab="history"] .add-sec:not(:has(.add-card[open])) { display: none; }
-}
-/* nothing logged yet: the empty Balances card leads; its button (or the +) opens the form here */
+/* nothing logged yet: the "No expenses yet" card leads; its button (or the +) opens the form here */
 .no-entries .add-card:not([open]) { display: none; }
-.add-card { max-width: 560px; padding: 0; }
+.add-card { padding: 0; } /* as wide as the list it heads */
 .add-card > summary {
   display: flex;
   align-items: center;
@@ -1493,6 +1533,36 @@ details.add-more[open] .more-sum { visibility: hidden; }
 .add-each .amt-txt { font-weight: 700; color: var(--ink); font-variant-numeric: tabular-nums; }
 .add-auto { margin: 8px 0 0; font-size: 14px; line-height: 1.4; color: var(--ink-2); font-variant-numeric: tabular-nums; }
 .t-auto { margin: 4px 0 0; font-size: 14px; color: var(--ink-2); font-variant-numeric: tabular-nums; }
+/* Split: Evenly / Shares / Amounts; the last two give each person a row: face, name (what it comes to), their figure */
+.split-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px 10px; margin-bottom: 10px; }
+.split-head > .field-l { margin: 0; }
+.split-mode .seg-btn { padding: 4px 12px; }
+.sp-rows { display: grid; }
+.sp-row { display: flex; align-items: center; gap: 10px; min-height: 58px; padding: 6px 0; }
+.sp-row + .sp-row { border-top: 1px solid var(--rule); }
+.sp-row > .av { flex: none; width: 32px; height: 32px; font-size: 13px; transition: opacity 0.15s ease, filter 0.15s ease; }
+.sp-who { flex: 1; min-width: 0; display: grid; gap: 1px; }
+.sp-n { overflow: hidden; font-size: 15px; font-weight: 650; text-overflow: ellipsis; white-space: nowrap; }
+.sp-amt { font-size: 13.5px; color: var(--ink-2); font-variant-numeric: tabular-nums; }
+.sp-amt:empty { display: none; }
+.sp-row.out > .av { opacity: 0.4; filter: grayscale(1); }
+.sp-row.out .sp-n, .sp-row.out .sp-amt { color: var(--ink-3); }
+.sp-box { flex: none; display: flex; align-items: center; background: var(--surface); border: 1px solid var(--rule); border-radius: 12px; }
+.sp-box:focus-within { outline: 2px solid var(--accent); outline-offset: 1px; border-color: var(--accent); }
+.sp-in { width: 46px; height: 44px; padding: 0; border: 0; background: transparent; color: var(--ink); font: 700 16px/1 var(--font); font-variant-numeric: tabular-nums; text-align: center; }
+.sp-in:focus { outline: none; }
+.sp-in::placeholder { color: var(--ink-3); opacity: 0.55; }
+.sp-step { display: grid; place-items: center; width: 42px; height: 44px; padding: 0; border: 0; border-radius: 11px; background: transparent; color: var(--accent); cursor: pointer; -webkit-tap-highlight-color: transparent; }
+.sp-step:active { background: var(--accent-2); }
+.sp-step .icon { stroke-width: 2.4; }
+.sp-money { gap: 8px; padding-right: 12px; }
+.sp-money .sp-in { width: 104px; padding-left: 10px; text-align: right; }
+.sp-cur { font: 700 13px/1 var(--mono); letter-spacing: 0.04em; color: var(--ink-2); }
+.sp-box:has(.sp-in[aria-invalid="true"]) { border-color: var(--danger); box-shadow: 0 0 0 1px var(--danger); }
+.sp-box:has(.sp-in[aria-invalid="true"]):focus-within { outline-color: var(--danger); }
+.add-each .over { color: var(--danger); }
+.add-each .ok-tick { margin-right: 5px; color: var(--accent); vertical-align: -2px; stroke-width: 2.6; }
+.add-each .sp-rest { margin: 0 0 0 4px; color: var(--accent); font-size: 14px; }
 .add-hint { margin: 2px 0 0; font-size: 13px; line-height: 1.4; color: var(--ink-3); }
 
 /* the button, and what happened right beside it (phones: the button across the form, what happened under it) */
@@ -1512,7 +1582,7 @@ details.add-more[open] .more-sum { visibility: hidden; }
 .card.empty .empty-title { margin: 4px 0 2px; font-size: 19px; font-weight: 800; letter-spacing: -0.02em; }
 .card.empty .empty-or { margin: 0; font-size: 14px; color: var(--ink-3); }
 
-/* phones and tablets: a round + over Balances and History; gone while the form is open, and out of the way while
+/* phones and tablets: a round + over History (Balances and Group have none); gone while the form is open, and out of the way while
    the page scrolls down (it comes back on the way up, or after a moment's rest) */
 .fab {
   position: fixed;
@@ -1539,7 +1609,7 @@ details.add-more[open] .more-sum { visibility: hidden; }
 .fab-away .fab { opacity: 0; transform: translateY(calc(100% + 28px)); pointer-events: none; transition: transform 0.22s ease-in, opacity 0.18s ease-in; }
 /* the inline "Add an expense" card is on screen: the + would only repeat it (and rest on the first screen's chips) */
 .adding .fab, .add-in-view .fab { opacity: 0; transform: scale(0.6); visibility: hidden; pointer-events: none; transition: transform 0.18s ease, opacity 0.18s ease, visibility 0s linear 0.18s; }
-.fab[hidden], .dash[data-tab="group"] .fab { display: none; }
+.fab[hidden], .dash:not([data-tab="history"]) .fab { display: none; }
 @media (max-width: 999px) {
   .wrap.dash:has(> .fab:not([hidden])) { padding-bottom: calc(108px + env(safe-area-inset-bottom)); }
 }
@@ -1553,7 +1623,13 @@ details.add-more[open] .more-sum { visibility: hidden; }
 @keyframes unfold { from { opacity: 0; transform: translateY(-4px); } }
 
 /* tabs: one thing at a time on a phone; wide screens keep Balances and History side by side */
-.tabs { position: sticky; top: 0; z-index: 5; display: flex; gap: 4px; margin: 14px 0 18px; padding: 4px; border-radius: 16px; background: var(--surface-2); border: 1px solid var(--rule); }
+/* an app on the Home Screen draws under the phone's clock: a solid strip there, so nothing scrolls behind the time */
+body::before { content: ""; position: fixed; z-index: 6; top: 0; left: 0; right: 0; height: env(safe-area-inset-top); background: var(--cobalt); }
+/* stuck to the top, the tabs stand on the page's own ground: rows go behind it, never through the gaps around it */
+.tabs::before, .tabs::after { content: ""; position: absolute; z-index: -1; }
+.tabs::before { inset: -9px calc(-1 * max(var(--gutter), env(safe-area-inset-right))) -7px calc(-1 * max(var(--gutter), env(safe-area-inset-left))); background: var(--bg); }
+.tabs::after { inset: -1px; border: 1px solid var(--rule); border-radius: 16px; background: var(--surface-2); }
+.tabs { position: sticky; top: calc(8px + env(safe-area-inset-top)); z-index: 5; display: flex; gap: 4px; margin: 14px 0 18px; padding: 4px; border: 1px solid transparent; }
 .tab { flex: 1; min-height: 44px; white-space: nowrap; border: 0; border-radius: 12px; background: transparent; font: inherit; font-size: 15px; font-weight: 600; color: var(--ink-3); cursor: pointer; }
 .tab[aria-selected="true"] { background: var(--ink); color: var(--surface); }
 /* on a tab: how many rows are new in History, a dot on Group when a link runs out soon */
@@ -1564,7 +1640,7 @@ details.add-more[open] .more-sum { visibility: hidden; }
 .tab[aria-selected="true"] .tab-dot { background: var(--hl); }
 @media (prefers-color-scheme: dark) {
   /* a sunk tray, the picked tab a slate chip lifted out of it (never the light inversion: a white slab at night) */
-  .tabs, .seg { background: var(--bg); border-color: var(--rule); }
+  .tabs::after, .seg { background: var(--bg); border-color: var(--rule); }
   .tab { color: var(--ink-3); }
   .tab[aria-selected="true"], .seg-btn[aria-pressed="true"] { background: var(--surface); color: var(--ink); box-shadow: inset 0 0 0 1px var(--rule-strong), 0 1px 3px rgba(0, 0, 0, 0.5); }
   .tab[aria-selected="true"] { font-weight: 700; }
@@ -1595,11 +1671,11 @@ details.add-more[open] .more-sum { visibility: hidden; }
 
 @media (prefers-reduced-motion: reduce) {
   .spinner, .btn.spinning .icon { animation-duration: 2.4s; }
-  .entry.flash { animation: flash 1.6s steps(1, end); }
+  .entry.flash, .rq-card.flash { animation: flash 1.6s steps(1, end); }
   .chev, details[open] > summary .chev { transition: none; }
   .btn:active { transform: none; }
   .add-card[open] > .add-body, details.add-more[open] > .more-body, .entry > details.opening[open] > .ent-body { animation: none; }
-  .plus-dot, .pchip, .pchip .av, .pchip-tick, .fab, .adding .fab, .add-in-view .fab, .fab-away .fab, .t-mark, .t-who { transition: none; }
+  .plus-dot, .pchip, .pchip .av, .pchip-tick, .fab, .adding .fab, .add-in-view .fab, .fab-away .fab, .t-mark, .t-ask, .t-who { transition: none; }
   .trow.settle > *, .trow.settle .ent-face *, .trow.settle path, .seen-line.draw *, .tick-toast.in { animation: none; }
   .tick-ring, .tick-ghost { transition: none; }
   .fab-away .fab, .add-in-view .fab { transform: none; }
@@ -1696,8 +1772,9 @@ h1.invite-name { margin: 4px 0 0; color: #ffffff; font-size: clamp(34px, 10.5vw,
 .s4[aria-checked="true"] .s4-how { color: var(--ink-2); }
 .s4:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .split4-field .add-each { margin: 8px 2px 0; }
-/* a field the form hides (the four choices in a group of three or more; Paid by and the people chips beside them) */
-.add-body .field[hidden] { display: none; }
+/* what the form hides (the four choices in a group of three or more; Paid by, the people chips or the rows) */
+.add-body [hidden] { display: none; }
+.split4-field .linkish { color: var(--accent); font-size: 14px; }
 
 /* the line under a tab's title while the other person hasn't joined: quiet, on the band */
 .tab-wait { margin: 6px 0 0; font-size: 14px; color: var(--on-cobalt-2); }
@@ -1721,7 +1798,16 @@ h1.invite-name { margin: 4px 0 0; color: #ffffff; font-size: clamp(34px, 10.5vw,
 .tab-step-copy .linkbox { margin: 4px 0 8px; }
 .tab-step-done { margin: 10px 0 0; color: var(--pos); font-size: 14px; }
 
+.tab-claude-in { display: flex; align-items: center; gap: 8px; margin: 0 0 12px; color: var(--pos); font-weight: 650; }
+.tab-claude-in .icon { flex: none; }
+
 /* the start page */
+.check.tab-claude-opt { display: flex; align-items: flex-start; gap: 10px; margin: 4px 0 14px; padding: 12px 14px; }
+.check.tab-claude-opt[hidden] { display: none; }
+.tab-claude-opt input { flex: none; margin-top: 2px; }
+.tab-claude-opt small { display: block; margin-top: 2px; font-size: 14px; color: var(--ink-2); }
+.message.tab-have .icon.big { color: var(--accent); }
+.tab-have .btn { width: 100%; margin-top: 10px; }
 .tab-start .carry { margin: 4px 0 14px; padding: 12px 14px; background: var(--surface-2); border-radius: 12px; }
 .tab-start .carry-l { margin: 0 0 4px; font-size: 13px; font-weight: 700; color: var(--ink-3); text-transform: uppercase; letter-spacing: 0.04em; }
 .tab-start .carry ul { margin: 0; padding: 0; list-style: none; font-weight: 700; }
@@ -1735,7 +1821,6 @@ h1.invite-name { margin: 4px 0 0; color: #ffffff; font-size: clamp(34px, 10.5vw,
 .tab-confirm-list li + li { margin-top: 4px; }
 .banner.tab-closed .tab-fresh { margin-top: 10px; }
 .card .tab-fresh { margin-top: 10px; }
-.is-tab .admin-sec:empty { display: none; }
 
 /* home: People, then Groups; where you stand under each name */
 .home-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
@@ -1745,9 +1830,123 @@ h1.invite-name { margin: 4px 0 0; color: #ffffff; font-size: clamp(34px, 10.5vw,
 .gl-main { display: grid; gap: 2px; min-width: 0; }
 .gl-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .gl-sum { font-size: 14px; font-weight: 500; color: var(--ink-2); }
+.find-tabs { margin-top: 12px; }
+.find-tabs p { margin: 0 0 8px; }
 .quiet-fold { margin-top: 12px; }
 .quiet-fold > summary { display: inline-flex; align-items: center; min-height: 44px; color: var(--ink-3); font-size: 14px; cursor: pointer; }
 .home-people + .home-groups { margin-top: 24px; }
+.home-hint { margin: 14px 2px 0; }
+
+/* home, the person's numbers across every group and tab (web/home-stats.ts): where they stand, on the band; what they
+   spent, in a card under the lists. One hue for every bar (they say how much); kinds keep their icon's own colour. */
+:root { --bar: #1b34d8; --bar-ctx: #ccd2f3; }
+@media (prefers-color-scheme: dark) { :root { --bar: #7f8fff; --bar-ctx: #343c6e; } }
+.home .home-people { margin-top: 24px; }
+.home-stand { margin: 18px 0 8px; transition: opacity 160ms; }
+.home-stand .st-amt { margin-top: 6px; }
+.home-stand .hs-about { font-size: 0.5em; font-weight: 700; letter-spacing: 0; color: var(--on-cobalt-2); vertical-align: 0.22em; }
+.home-wait { color: var(--on-cobalt-2); }
+.home-stand.is-wait, .home-spend.is-wait { opacity: 0.55; }
+.stand-bar { display: flex; gap: 2px; height: 8px; margin: 18px 0 0; }
+.stand-bar i { flex: 1 1 0; min-width: 6px; border-radius: 4px; }
+.sb-get { background: #ffe14a; }
+.sb-owe { background: #ff9fc0; }
+.stand-two { display: flex; justify-content: space-between; gap: 16px; margin: 8px 0 0; font-size: 14px; }
+.stand-two p { display: flex; flex-wrap: wrap; align-items: center; gap: 2px 7px; margin: 0; color: var(--on-cobalt-2); }
+.stand-two b { color: #ffffff; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.stand-two .sw { flex: none; width: 10px; height: 10px; border-radius: 3px; }
+.home-cur { position: relative; display: inline-flex; align-items: center; color: #ffffff; }
+.home-cur[hidden] { display: none; }
+.home-cur .icon { position: absolute; right: 10px; pointer-events: none; }
+.cur-pick {
+  min-height: 44px;
+  padding: 4px 32px 4px 14px;
+  font: 600 14px/1 var(--mono);
+  letter-spacing: 0.04em;
+  color: #ffffff;
+  background: rgba(255, 255, 255, 0.12);
+  border: 1px solid rgba(255, 255, 255, 0.35);
+  border-radius: 14px;
+  appearance: none;
+  -webkit-appearance: none;
+  cursor: pointer;
+}
+.cur-pick option { color: #12142a; background: #ffffff; }
+.cur-pick:focus-visible { outline: 2px solid #ffffff; outline-offset: 2px; }
+
+.home-spend { transition: opacity 160ms; }
+.home-spend .home-head { flex-wrap: wrap; min-height: 48px; margin-bottom: 10px; }
+.hs-range .seg-btn { padding: 4px 12px; font-size: 13px; }
+.hs-card { padding: 16px 16px 6px; border-radius: var(--card-radius); }
+.hs-read { min-height: 92px; }
+.hs-k { margin: 0; font-size: 14px; font-weight: 600; color: var(--ink-2); }
+.hs-total { margin: 2px 0 0; font-size: 34px; font-weight: 800; line-height: 1.15; letter-spacing: -0.035em; white-space: nowrap; overflow-wrap: normal; }
+.hs-total .frac { font-size: 0.6em; letter-spacing: -0.01em; }
+.hs-total .cur { margin-left: 0.15em; font-size: 0.42em; font-weight: 700; letter-spacing: 0.02em; color: var(--ink-3); }
+.hs-sub { margin: 4px 0 0; font-size: 13.5px; color: var(--ink-3); }
+.hs-cols-box { margin: 14px 0 0; }
+.hs-cols-top { margin: 0; padding: 0 0 3px; font-size: 12px; text-align: right; color: var(--ink-3); border-bottom: 1px solid var(--rule); }
+.hs-cols { display: flex; height: 112px; border-bottom: 1px solid var(--rule-strong); touch-action: pan-y; cursor: crosshair; border-radius: 2px; }
+.hs-cols:focus-visible { outline: 2px solid var(--accent); outline-offset: 4px; }
+.hs-cols:focus:not(:focus-visible) { outline: none; }
+.hs-col { position: relative; flex: 1 1 0; min-width: 0; height: 100%; }
+/* the gap is the column's own edge, so the whole width answers to the finger */
+.hs-col-bar { position: absolute; bottom: 0; left: 50%; width: min(24px, calc(100% - 4px)); transform: translateX(-50%); border-radius: 4px 4px 0 0; background: var(--bar); transition: opacity 120ms; }
+.hs-cols.many .hs-col-bar { width: calc(100% - 2px); border-radius: 3px 3px 0 0; }
+.hs-col-bar.ctx { background: var(--bar-ctx); }
+.hs-cols.reading .hs-col:not(.hit) .hs-col-bar { opacity: 0.4; }
+.hs-cols-x { display: flex; justify-content: space-between; margin: 5px 0 0; font-size: 12px; color: var(--ink-3); }
+.hs-h { margin: 20px 0 4px; font-size: 14px; font-weight: 700; color: var(--ink); }
+.hs-rows { list-style: none; margin: 0 -8px; padding: 0; }
+.hs-row {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  grid-template-areas: "ic name val" "ic track track";
+  column-gap: 12px;
+  row-gap: 5px;
+  align-items: center;
+  width: 100%;
+  min-height: 50px;
+  padding: 7px 8px;
+  font: inherit;
+  text-align: left;
+  color: var(--ink);
+  background: none;
+  border: 0;
+  border-radius: 12px;
+  cursor: pointer;
+}
+.hs-where .hs-row { grid-template-columns: minmax(0, 1fr) auto; grid-template-areas: "name val" "track track"; }
+.hs-row[aria-pressed="true"] { background: var(--accent-2); }
+.hs-row.dim .hs-bar { background: var(--bar-ctx); }
+.hs-row:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+@media (hover: hover) { .hs-row:not([aria-pressed="true"]):hover { background: var(--surface-2); } }
+.hs-ic { grid-area: ic; width: 34px; height: 34px; border-radius: 11px; }
+.hs-ic .icon { width: 18px; height: 18px; }
+.hs-name { grid-area: name; font-size: 15px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.hs-val { grid-area: val; font: 600 14px/1.3 var(--mono); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.hs-track { grid-area: track; display: block; height: 6px; }
+.hs-bar { display: block; height: 6px; border-radius: 0 4px 4px 0; background: var(--bar); }
+.linkish.sp-more { display: inline-flex; align-items: center; min-height: 44px; font-size: 14px; }
+.hs-table { margin: 12px 0 0; border-top: 1px solid var(--rule); }
+.hs-table > summary { display: flex; align-items: center; min-height: 44px; font-size: 13px; font-weight: 600; color: var(--ink-3); cursor: pointer; }
+.hs-table table { width: 100%; margin: 0 0 10px; border-collapse: collapse; font-size: 14px; }
+.hs-table th { padding: 4px 0; text-align: left; font-size: 12px; font-weight: 600; color: var(--ink-3); }
+.hs-table td { padding: 6px 0; border-top: 1px solid var(--rule); }
+.hs-table .hs-num { text-align: right; font-variant-numeric: tabular-nums; }
+.hs-foot { margin: 8px 2px 0; }
+@media (max-width: 359px) { .hs-total { font-size: 28px; } }
+/* a wide screen: the lists on the left, the spending beside them */
+@media (min-width: 1000px) {
+  .wrap.home:has(.home-spend:not([hidden])) { max-width: 1080px; padding-left: 40px; padding-right: 40px; }
+  .home-grid:has(> .home-spend:not([hidden])) { display: grid; grid-template-columns: minmax(0, 5fr) minmax(0, 6fr); column-gap: 36px; align-items: start; }
+  .home-grid > .home-spend { margin-top: 24px; }
+  .home-stand { max-width: 620px; }
+  .home-stand .st-amt { font-size: 72px; }
+  .home-stand .st-amt.long { font-size: 60px; }
+  .hs-cols { height: 150px; }
+}
+@media (prefers-reduced-motion: reduce) { .home-stand, .home-spend, .hs-col-bar { transition: none; } }
 
 @media (prefers-color-scheme: dark) {
   .s4[aria-checked="true"] { box-shadow: none; }
@@ -1755,3 +1954,158 @@ h1.invite-name { margin: 4px 0 0; color: #ffffff; font-size: clamp(34px, 10.5vw,
 @media (prefers-reduced-motion: reduce) {
   .s4 { transition: none; }
 }
+
+/* archiving: the suggestion when everyone is square ("All settled up · Archive / Not yet"), the line that says a group
+   is archived (History and Balances), and the Group tab's Archive card. Same family as the notification offer. */
+.arch-card { margin: 0 0 18px; padding: 14px 16px; }
+.arch-t { display: flex; align-items: center; gap: 8px; margin: 0; font-weight: 700; }
+.arch-t .icon { flex: none; color: var(--accent); }
+.arch-sub { margin: 4px 0 0; color: var(--ink-2); font-size: 14px; line-height: 1.4; }
+.arch-row { display: flex; align-items: center; gap: 16px; margin-top: 10px; }
+.arch-row .linkish.small { margin-top: 0; }
+.arch-card .status:empty { display: none; }
+.arch-card.is-archived .arch-t .icon { color: var(--ink-2); }
+#app[data-tab="group"] .arch-slot { display: none; }
+.arch-box { padding: 16px; }
+.arch-box .arch-sub { margin-bottom: 12px; }
+.arch-box .arch-t + .arch-sub { margin-top: 4px; }
+.arch-warn { display: flex; align-items: center; gap: 6px; margin: 0 0 12px; font-size: 14px; color: var(--ink-2); }
+.arch-warn .icon { flex: none; color: var(--warn, var(--ink-2)); }
+.arch-btns { display: flex; flex-wrap: wrap; gap: 10px; }
+.arch-fold { margin-top: 14px; }
+
+/* ---------------------------------------------------------------- ways to pay (PAY_TO_WRITES) */
+
+/* Settle up's Pay: a paper pill before Mark paid; it opens the sheet inside the row, like Mark paid's confirm */
+.transfer.markable > .t-mark + .t-mark { margin-left: 0; }
+.t-mark.t-pay { background: var(--pill-ink); border-color: var(--pill-ink); color: var(--pill); }
+.t-mark.t-pay:hover { background: var(--pill-ink); }
+.t-way-chips { display: flex; flex-wrap: wrap; gap: 8px; }
+.t-way {
+  min-height: 44px;
+  padding: 6px 16px;
+  font: inherit;
+  font-size: 15px;
+  font-weight: 700;
+  color: var(--pill-ink);
+  background: rgba(255, 255, 255, 0.06);
+  border: 1.5px solid rgba(255, 255, 255, 0.3);
+  border-radius: 999px;
+  cursor: pointer;
+  -webkit-tap-highlight-color: transparent;
+}
+.t-way:hover { background: rgba(255, 255, 255, 0.12); }
+.t-way[aria-pressed="true"] { background: var(--pill-ink); border-color: var(--pill-ink); color: var(--pill); }
+.t-way:focus-visible { outline: 2px solid var(--hl); outline-offset: 2px; }
+.t-hint { margin: 0; font-size: 14px; line-height: 1.4; }
+/* the picked way: what to copy, whole, on a slightly lighter panel of the pill */
+.t-detail { display: grid; gap: 8px; padding: 12px 14px; border-radius: 16px; background: rgba(255, 255, 255, 0.08); }
+.t-val { margin: 0; font-size: 17px; font-weight: 600; line-height: 1.35; overflow-wrap: anywhere; }
+.t-val.t-holder { font-size: 15px; font-weight: 500; }
+.t-val.t-bic { font-size: 14px; font-weight: 500; }
+.t-val.t-addr { font-size: 14px; word-break: break-all; }
+.t-net { margin: 0; font-size: 14px; font-weight: 700; }
+.t-copies { display: flex; flex-wrap: wrap; gap: 8px; }
+.btn.t-copy { min-height: 44px; padding: 6px 14px; font-size: 14px; border-radius: 999px; background: transparent; border-color: rgba(255, 255, 255, 0.45); color: var(--pill-ink); }
+.btn.t-copy .icon { width: 16px; height: 16px; }
+.btn.t-copy.done { background: var(--pos); border-color: var(--pos); color: var(--on-accent); }
+.t-detail .t-auto { margin: 0; color: var(--pill-ink); }
+.t-signed, .t-changed { display: flex; align-items: flex-start; gap: 6px; margin: 0; font-size: 13px; line-height: 1.4; }
+.t-signed .icon, .t-changed .icon { flex: none; width: 15px; height: 15px; margin-top: 2px; }
+.t-changed { font-weight: 700; color: var(--hl); }
+/* Mark paid from the sheet: the way it went, the note, the transaction */
+.t-fields { display: grid; gap: 10px; }
+.t-via { margin: 0; font-size: 14px; overflow-wrap: anywhere; }
+.field.t-field { margin: 0; }
+.field.t-field > span { color: var(--pill-ink); font-size: 13px; }
+.input.t-in { min-height: 44px; background: rgba(255, 255, 255, 0.08); border-color: rgba(255, 255, 255, 0.4); color: var(--pill-ink); }
+.input.t-in::placeholder { color: var(--pill-ink); opacity: 0.75; }
+.input.t-in:focus { outline-color: var(--hl); border-color: var(--hl); }
+
+/* the Group tab's "Ways to pay me" */
+.pt-sub { margin: 0 0 10px; font-size: 14px; line-height: 1.4; color: var(--ink-2); }
+.pt-list { list-style: none; margin: 0 0 12px; padding: 0; }
+.pt-way { display: flex; align-items: center; gap: 10px; padding: 10px 0; border-top: 1px solid var(--rule); }
+.pt-way:first-child { padding-top: 2px; border-top: 0; }
+.pt-main { flex: 1; min-width: 0; }
+.pt-what { margin: 0; font-size: 13px; font-weight: 700; color: var(--ink-2); }
+.pt-val { margin: 2px 0 0; font-size: 15px; overflow-wrap: anywhere; }
+.pt-holder { margin: 2px 0 0; font-size: 13px; color: var(--ink-2); }
+.linkish.small.pt-remove { flex: none; margin-top: 0; }
+.pt-none { margin: 0 0 12px; font-size: 14px; color: var(--ink-2); }
+.pt-add-box { padding-top: 12px; border-top: 1px solid var(--rule); }
+.pt-kinds { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 14px; }
+.pt-kind {
+  min-height: 44px;
+  padding: 6px 13px;
+  font: inherit;
+  font-size: 14px;
+  font-weight: 700;
+  color: var(--ink-2);
+  background: var(--surface-2);
+  border: 1px solid var(--rule);
+  border-radius: 999px;
+  cursor: pointer;
+  -webkit-tap-highlight-color: transparent;
+}
+.pt-kind[aria-pressed="true"] { background: var(--accent); border-color: var(--accent); color: var(--on-accent); }
+.pt-kind:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.field.pt-field > span.hint { margin: 6px 0 0; font-size: 13px; font-weight: 400; color: var(--ink-3); }
+.input.pt-in[aria-invalid="true"] { border-color: var(--danger); }
+.pt-add-btns, .pt-btns { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px; }
+.pt-btns { margin-top: 14px; }
+.pt-btns .linkish.small { margin-top: 0; }
+/* History and Balances: one calm line after someone changed how to pay them */
+.pt-strip { display: flex; align-items: center; gap: 10px; margin: 0 0 12px; padding: 10px 12px 10px 14px; }
+.pt-strip > .icon { flex: none; align-self: flex-start; margin-top: 2px; color: var(--accent); }
+.pt-strip-t { flex: 1; min-width: 0; margin: 0; font-size: 14px; line-height: 1.45; }
+.pt-strip .linkish.small { flex: none; margin-top: 0; padding: 0 4px; color: var(--accent); font-weight: 700; }
+#app[data-tab="group"] .pt-slot { display: none; }
+/* REQUEST_WRITES: "Ana asks you to pay 20.00 USD", for the side asked: the figure, the ways in a line, Pay */
+.rq-card { display: flex; align-items: flex-start; gap: 12px; margin: 0 0 12px; padding: 14px 14px 14px 16px; border-color: var(--accent); }
+.rq-card > .icon { flex: none; margin-top: 3px; color: var(--accent); }
+.rq-main { flex: 1; min-width: 0; display: grid; gap: 4px; }
+.rq-t { margin: 0; font-size: 16px; font-weight: 700; line-height: 1.35; }
+.rq-t .amt-txt { white-space: nowrap; }
+.rq-sub, .rq-ways { margin: 0; font-size: 13px; line-height: 1.45; color: var(--ink-2); overflow-wrap: anywhere; }
+.rq-ways { color: var(--ink); }
+.rq-card > .rq-pay { flex: none; align-self: center; }
+.rq-card.flash { animation: flash 1.6s ease-out; }
+/* Pay on a card whose figure is no single Settle up row: the ways on the card, in the pay sheet's own pill */
+.rq-card.rq-open { flex-wrap: wrap; }
+.rq-card > .rq-sheet { flex-basis: 100%; margin-top: 2px; }
+.rq-sheet > .t-confirm { margin-top: 0; padding-top: 0; border-top: 0; }
+
+@media (max-width: 520px) {
+  .rq-card { flex-wrap: wrap; }
+  .rq-card > .rq-pay { flex-basis: 100%; }
+}
+#app[data-tab="group"] .rq-slot { display: none; }
+/* the asker's side on Settle up: "Ask to pay", or "Asked · 19 Dec" while it is open (quieter) */
+.t-ask.t-asked { background: transparent; border-style: dashed; }
+.rq-line { margin: 0; font-size: 14px; line-height: 1.45; color: var(--pill-ink); }
+.rq-noways { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 8px; }
+.rq-noways .linkish.small { margin: 0; padding: 0; color: var(--hl); font-weight: 700; }
+/* a payment's card: how it was paid, quietly */
+.ent-body .via { margin: 6px 0 0; font-size: 13px; line-height: 1.45; color: var(--ink-2); overflow-wrap: anywhere; }
+.m-ways { overflow-wrap: anywhere; }
+/* CHAIN_LOOKUP: what the Chit server found on chain for a crypto payment; a chip on the row, lines in the card */
+.chain-chip {
+  display: inline-block;
+  padding: 0 6px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.5;
+  white-space: nowrap;
+  color: var(--ink-2);
+  background: var(--surface-2);
+  box-shadow: inset 0 0 0 1px var(--rule-strong);
+}
+.chain-chip.final { color: var(--pos); background: var(--pos-tint); box-shadow: none; }
+.chain-chip.seen { color: var(--accent); background: var(--accent-2); box-shadow: none; }
+.ent-body .chain-found { margin: 6px 0 0; font-size: 13px; line-height: 1.45; color: var(--ink); overflow-wrap: anywhere; }
+.ent-body .chain-found.wrong_transfer, .ent-body .chain-found.wrong_amount, .ent-body .chain-found.taken, .ent-body .chain-found.failed { color: var(--danger); }
+.ent-body .chain-found.looking, .ent-body .chain-found.not_found { color: var(--ink-2); }
+.chain-tx { color: var(--accent); font-weight: 650; white-space: nowrap; }
+.ent-body .chain-quiet { margin: 2px 0 0; font-size: 12px; line-height: 1.4; color: var(--ink-3); }

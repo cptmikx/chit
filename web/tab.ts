@@ -5,13 +5,14 @@
 import type { B64, EventBodyOf, ExpenseBody, MemberId, PasskeyRef, SignedEvent, State, UnsignedEvent } from "../src/core/types.ts";
 import { applyEvent, ledgerFingerprint } from "../src/core/chain.ts";
 import { b64, eventHash, nameKey, sha256, utf8 } from "../src/core/codec.ts";
-import { ApiError, StaleError, createTab, getConfig, getContinued, getEvents, postEvent } from "./api.ts";
+import { ApiError, HaveTabError, StaleError, createTab, getConfig, getContinued, getEvents, postEvent, type LinkedDevice } from "./api.ts";
 import { brandBar, button, copyButton, h, icon, nameText, replaceKids, runBusy, setLabel, setStatus, shareButton, statusLine } from "./dom.ts";
 import { GroupData, describeError } from "./groupdata.ts";
 import { dashboardUrl, fmtDay, joinUrl, laterIso, tabUrl } from "./links.ts";
 import { loadCopy, within } from "./localcopy.ts";
+import { dropIfGone, keepTabs, syncMyTabs } from "./mytabs.ts";
 import { ED25519_MISSING, ed25519Supported, newEd25519Key, passkeyErrorMessage, passkeyProblem, randomB64, rememberLink, signWithPasskey } from "./passkey.ts";
-import { listAll, loadGroup, loadLinks, saveGroup, type LinkRecord } from "./store.ts";
+import { listAll, loadGroup, saveGroup } from "./store.ts";
 import { avatar, money } from "./render.ts";
 import { mountDashboard } from "./dashboard.ts";
 import { carryOver, missingCarry, otherOf, standingText, tabMemo, tabName, waitingFor } from "./tab-view.ts";
@@ -74,12 +75,47 @@ export async function myPasskeys(): Promise<MyPasskey[]> {
   return out.filter((p, i) => out.findIndex((q) => q.passkey.cred === p.passkey.cred) === i);
 }
 
-/** A live connector link of this passkey this phone knows (made or added elsewhere): the one that runs longest. */
-export function linkOfPasskey(cred: B64, notIn: string): LinkRecord | null {
-  const now = new Date().toISOString();
-  const mine = loadLinks().filter((r) => r.group !== notIn && r.expires > now && loadGroup(r.group)?.me?.cred === cred);
-  return mine.sort((a, b) => (a.expires < b.expires ? 1 : -1))[0] ?? null;
+/** A live connector link of the person's, as the records say it (nothing secret: its public key, name and end). */
+export interface MyLink {
+  key: B64;
+  label: string;
+  expires: string;
 }
+
+/**
+ * The live connector links this passkey granted, the one that runs longest first: read from the records this device
+ * holds (each checked), never from what this browser happened to make. So a tab started in any browser finds the link
+ * the person's assistant really uses. `notIn`: the record to leave out (the tab being offered them).
+ */
+export async function linksOfPasskey(cred: B64, notIn = ""): Promise<MyLink[]> {
+  const now = new Date().toISOString();
+  const best = new Map<B64, MyLink>();
+  await Promise.all(
+    listAll()
+      .filter((g) => g.group !== notIn && g.store.me?.cred === cred)
+      .map(async (g) => {
+        const data = new GroupData(g.group, g.viewKey);
+        data.known = true;
+        try {
+          await data.loadAll();
+        } catch {
+          return; // can't be read now: its links aren't offered
+        }
+        const st = data.state;
+        if (!st || !data.ok || st.closed) return;
+        const me = st.members.find((m) => m.id === g.store.me!.member && m.passkey?.cred === cred && m.removed_seq === null);
+        for (const s of me ? st.sessions : []) {
+          if (s.member !== me!.id || s.revoked_seq !== null || s.expires <= now) continue;
+          const had = best.get(s.key);
+          if (!had || s.expires > had.expires) best.set(s.key, { key: s.key, label: s.label, expires: s.expires });
+        }
+      }),
+  );
+  return [...best.values()].sort((a, b) => (a.expires < b.expires ? 1 : a.expires > b.expires ? -1 : 0));
+}
+
+/** How long the start page waits for the links before it is drawn without the Claude line. */
+const LINKS_MS = 6_000;
 
 // ---------------------------------------------------------------- a fresh tab's invite link, while this page is open
 
@@ -108,9 +144,10 @@ export interface TabHost {
 
 const RESIGN_MS = 8 * 60_000;
 
-export async function renderStartTab(root: HTMLElement, r: { with: string; from?: string }): Promise<void> {
+export async function renderStartTab(root: HTMLElement, r: { with: string; from?: string; link?: string; anew?: boolean }): Promise<void> {
   replaceKids(root, h("p", "loading", h("span", "spinner", ""), "Getting ready…"));
-  const [cfg, ed] = await Promise.all([getConfig(), ed25519Supported()]);
+  // the tabs from the person's other devices first: one with this friend may be there already
+  const [cfg, ed] = await Promise.all([getConfig(), ed25519Supported(), r.from ? null : within(syncMyTabs().catch(() => false), 4_000, false)]);
   if (!cfg.tabs || !cfg.member_tabs) {
     startMessage(root, "Not on this server yet", "Keeping things with one friend isn't switched on here yet.");
     return;
@@ -167,17 +204,46 @@ export async function renderStartTab(root: HTMLElement, r: { with: string; from?
     return;
   }
 
+  // a tab with this friend already: that one, never a second by accident (an assistant only knows the ones it is in)
+  const once = !fresh && !r.anew;
+
   const problem = passkeyProblem();
   const theirIn = h("input", { class: "input", attrs: { id: "tab-with", type: "text", maxlength: "80", placeholder: "Dana", autocomplete: "off", autocapitalize: "words" } });
   theirIn.value = fresh ? fresh.other : r.with;
   if (fresh) theirIn.disabled = true;
   // several people on this phone (rare): pick who you are
   const names = [...new Map(usable.map((p) => [p.passkey.cred, p])).values()];
+  // the Claude links each of them has; the link that asked says which of them this is about
+  const links = new Map<B64, MyLink[]>();
+  await Promise.all(names.map(async (p) => links.set(p.passkey.cred, await within(linksOfPasskey(p.passkey.cred), LINKS_MS, []))));
+  const asking = r.link ? names.findIndex((p) => links.get(p.passkey.cred)!.some((l) => l.key === r.link)) : -1;
+  const sure = names.length === 1 ? names[0]! : asking >= 0 ? names[asking]! : null;
+  // only that person's own (on a shared phone, never the other's); not clear who: asked again once they picked
+  if (once && r.with && sure && (await showExisting(root, r, sure.passkey.cred))) return;
   const who = names.length > 1 ? h("select", { class: "select", attrs: { id: "tab-me" } }, ...names.map((p, i) => h("option", { attrs: { value: String(i) } }, `${p.name} (as in ${p.groupName})`))) : null;
+  if (who && asking >= 0) who.value = String(asking);
   const pick = () => names[who ? Number(who.value) || 0 : 0]!;
   const status = statusLine();
   const btn = button("Start with my passkey", "btn primary big", "key");
   if (problem) btn.disabled = true;
+
+  // Claude in it from the start, with the same passkey check: the link that asked (chit_start_tab) and no other, or,
+  // started by hand, the person's longest-running one. Ticked, and said in plain words before the tap
+  const box = h("input", { attrs: { type: "checkbox", id: "tab-claude" } });
+  box.checked = true;
+  const claudeRow = h("label", { class: "check tab-claude-opt", attrs: { for: "tab-claude" } }, box, h("span", null, h("b", null, "Claude can log here too"), h("small", null, CLAUDE_START)));
+  const linkFor = (p: MyPasskey): MyLink | null => {
+    const mine = links.get(p.passkey.cred) ?? [];
+    return (r.link ? mine.find((l) => l.key === r.link) : mine[0]) ?? null;
+  };
+  // the link that asked isn't in any record of theirs here: said, never replaced by another one quietly
+  const noClaude = h("p", "muted small tab-claude-none", "The Claude link that sent you here couldn't be found on this device, so Claude won't see this yet. You can let it in later, in Settings.");
+  const showClaude = () => {
+    claudeRow.hidden = !linkFor(pick());
+    noClaude.hidden = !r.link || !claudeRow.hidden;
+  };
+  who?.addEventListener("change", showClaude);
+  showClaude();
 
   // what comes over, as the fresh tab will hold it (the closed one's person on this phone is its m1)
   const carried = fresh
@@ -192,7 +258,7 @@ export async function renderStartTab(root: HTMLElement, r: { with: string; from?
   // kept across retries: never a second tab for one tap, never a balance brought over twice
   const ids = { group: randomB64(16), viewKey: randomB64(24) };
   let invite: { seed: Uint8Array; pub: string } | null = null;
-  let signed: { event: SignedEvent; state: State; at: number; by: MyPasskey } | null = null;
+  let signed: { event: SignedEvent; state: State; at: number; by: MyPasskey; link: MyLink | null } | null = null;
   let made = false;
   let data: GroupData | null = null;
 
@@ -205,9 +271,12 @@ export async function renderStartTab(root: HTMLElement, r: { with: string; from?
         const other = nameText(theirIn.value, "Their name");
         if (nameKey(other) === nameKey(p.name)) throw new Error("That's your own name. Type your friend's name.");
         theirIn.value = other;
+        if (once && !signed && (await showExisting(root, { ...r, with: other }, p.passkey.cred))) return;
         if (!signed || (!made && Date.now() - signed.at > RESIGN_MS)) {
           invite ??= await newEd25519Key();
           const ts = new Date().toISOString();
+          const offered = linkFor(p);
+          const link = offered && box.checked && offered.expires > ts ? offered : null;
           const ev = {
             v: 1,
             group: ids.group,
@@ -223,7 +292,9 @@ export async function renderStartTab(root: HTMLElement, r: { with: string; from?
               admin_name: p.name,
               passkey: p.passkey,
               view_hash: b64(await sha256(utf8(ids.viewKey))),
-              // no connector link here: letting Claude log in it is its own step, after
+              // the Claude link the person already uses, when they left it ticked (the server checks this same passkey
+              // granted it, and that it runs no longer here); never a new one
+              ...(link ? { session: { key: link.key, label: link.label, expires: link.expires } } : {}),
               tab: { name: other, invite_key: invite.pub, ...(fresh ? { from: { group: fresh.data.group, head: fresh.st.head.hash } } : {}) },
             },
           } as UnsignedEvent;
@@ -240,15 +311,18 @@ export async function renderStartTab(root: HTMLElement, r: { with: string; from?
           } catch (err) {
             throw new Error(`This can't be started: ${describeError(err)}`);
           }
-          signed = { event: ev2, state, at: Date.now(), by: p };
+          signed = { event: ev2, state, at: Date.now(), by: p, link };
           theirIn.disabled = true;
+          box.disabled = true;
           if (who) who.disabled = true;
           setLabel(btn, "Try again");
         }
         if (!made) {
           step("Starting it…");
+          let device: LinkedDevice | null = null;
           try {
-            await createTab(signed.event, ids.viewKey);
+            device = await createTab(signed.event, ids.viewKey, once, true);
+            if (device) linkedNow.add(ids.group);
           } catch (err) {
             // a retry after a lost answer: the first try went through
             const lost = err instanceof ApiError && err.status === 409 && err.code === "duplicate" && (await alreadyThere(ids.group, ids.viewKey, signed.state.head.hash));
@@ -259,6 +333,20 @@ export async function renderStartTab(root: HTMLElement, r: { with: string; from?
                 const said = continuedText(fresh.st, fresh.me, "", fresh.data.group, err.message);
                 startMessage(root, said.title, said.text, said.link);
                 return;
+              }
+              // started already in another browser: that one, now kept here too; nothing was made
+              if (err instanceof HaveTabError) {
+                keepTabs(p.passkey.cred, err.tabs);
+                if (await showExisting(root, { ...r, with: other }, p.passkey.cred)) return;
+                throw new Error(`You already have one with ${other}, but it can't be opened just now. Try again in a moment.`);
+              }
+              // the Claude link was revoked or ran out since this page read it: nothing was made; start without it
+              if (signed.link && err instanceof ApiError && err.status === 400 && ["not_authorised", "bad_time", "duplicate"].includes(err.code ?? "")) {
+                links.set(p.passkey.cred, (links.get(p.passkey.cred) ?? []).filter((l) => l.key !== signed!.link!.key));
+                signed = null;
+                box.disabled = false;
+                showClaude();
+                throw new Error(`That Claude link no longer works, so nothing was started. Tap again to start ${linkFor(p) ? "with your other one" : "without Claude"}.`);
               }
               if (err instanceof ApiError && err.code === "not_eligible") {
                 throw new Error(
@@ -273,7 +361,15 @@ export async function renderStartTab(root: HTMLElement, r: { with: string; from?
           made = true;
           data = new GroupData(ids.group, ids.viewKey);
           data.adoptAll([signed.event], signed.state, [signed.state.head.hash]);
-          saveGroup(ids.group, { view_key: ids.viewKey, name: signed.state.name, me: { member: "m1", cred: p.passkey.cred }, tab: tabMemo(signed.state, other) });
+          saveGroup(ids.group, {
+            view_key: ids.viewKey,
+            name: signed.state.name,
+            me: { member: "m1", cred: p.passkey.cred },
+            tab: tabMemo(signed.state, other),
+            ...(device ? { tick_link: { token: device.token, member: "m1", cred: p.passkey.cred } } : {}),
+            ...(!signed.link && linkFor(p) ? { claude_no: true } : {}),
+          });
+          if (signed.link) rememberLink(signed.link.key, signed.state, ids.group, "m1");
           pending.set(ids.group, invite!.seed);
         }
         // a fresh start: the balance comes over, one entry (one passkey check) per currency, worked out from the record
@@ -284,7 +380,7 @@ export async function renderStartTab(root: HTMLElement, r: { with: string; from?
         }
         const url = dashboardUrl(location.origin, ids.group, ids.viewKey);
         history.replaceState(null, "", url.slice(location.origin.length));
-        await mountDashboard(root, { data: data!, tabWelcome: (host) => tabSteps(host, { other, by: p }), preloaded: true });
+        await mountDashboard(root, { data: data!, tabWelcome: (host) => tabSteps(host, { other, ...(signed!.link ? { claude: signed!.link.key === r.link ? "asked" : "in" } : {}) }), preloaded: true });
         window.scrollTo(0, 0);
       },
       (err) => describeError(err),
@@ -325,6 +421,8 @@ export async function renderStartTab(root: HTMLElement, r: { with: string; from?
           : fresh
             ? h("p", "muted", "Nothing to bring over: you were square.")
             : null,
+        claudeRow,
+        noClaude,
         btn,
         h(
           "p",
@@ -338,6 +436,76 @@ export async function renderStartTab(root: HTMLElement, r: { with: string; from?
     ),
   );
   if (!theirIn.value) theirIn.focus();
+}
+
+/** The words under "Claude can log here too", before the tap that puts the link in. */
+export const CLAUDE_START = "Your Claude link reads and logs in this tab. Anyone who uses that Claude account sees it too.";
+
+/**
+ * "You already have one with Dana": open it, or let the Claude link that asked into it with one passkey check. A
+ * different friend of the same name is one tap away. `cred`: whose tabs (a shared phone holds other people's too).
+ * false: none of theirs on this device that works (gone, closed).
+ */
+async function showExisting(root: HTMLElement, r: { with: string; link?: string }, cred: B64): Promise<boolean> {
+  for (const g of listAll()) {
+    if (!g.store.tab || g.store.tab.closed || g.store.me?.cred !== cred || nameKey(g.store.tab.with) !== nameKey(r.with)) continue;
+    if (await showTab(root, g, r)) return true;
+  }
+  return false;
+}
+
+async function showTab(root: HTMLElement, g: ReturnType<typeof listAll>[number], r: { with: string; link?: string }): Promise<boolean> {
+  const me = g.store.me!;
+  const data = new GroupData(g.group, g.viewKey);
+  data.known = true;
+  const [links] = await Promise.all([within(linksOfPasskey(me.cred, g.group), LINKS_MS, []), data.loadAll().catch(() => undefined)]);
+  if (dropIfGone(g, data)) return false;
+  const st = data.state;
+  const mine = st?.members.find((m) => m.id === me.member && m.passkey?.cred === me.cred && m.removed_seq === null);
+  if (!st || !data.ok || data.offline || st.closed || !mine) return false;
+  const other = otherOf(st, me.member)?.name ?? g.name;
+  const now = new Date().toISOString();
+  const inside = new Set(st.sessions.filter((s) => s.member === me.member && s.revoked_seq === null && s.expires > now).map((s) => s.key));
+  // a link that was in this tab once can't come back in (a key is granted once per record)
+  const was = new Set(st.sessions.map((s) => s.key));
+  const out = links.filter((l) => !was.has(l.key));
+  // the link that asked; opened by hand, any of theirs, while none is in it
+  const link = r.link ? (out.find((l) => l.key === r.link) ?? null) : inside.size ? null : (out[0] ?? null);
+  const open = h("a", { class: link ? "btn" : "btn primary", attrs: { href: dashboardUrl(location.origin, g.group, g.viewKey) } }, `Open you and ${other}`);
+  const status = statusLine();
+  const yes = button("Let Claude log here", "btn primary", "key");
+  const lede = h(
+    "p",
+    "lede",
+    link
+      ? `Claude isn't in it yet. ${CLAUDE_TOO}`
+      : r.link && was.has(r.link) && !inside.has(r.link)
+        ? "The Claude link that sent you here was taken out of this tab, and can't go back in. Open it and make a new link in Settings, under My links."
+      : r.link && !inside.has(r.link)
+        ? "The Claude link that sent you here couldn't be found on this device, so Claude still can't see it."
+        : inside.size
+          ? "Claude can log here already."
+          : "It's on this device.",
+  );
+  yes.addEventListener("click", () => {
+    void runBusy(
+      yes,
+      status,
+      async (step) => {
+        step("Confirm with your passkey…");
+        await appendOwn(data, me.cred, me.member, () => ({ type: "delegate", body: { key: link!.key, label: link!.label, expires: link!.expires } }));
+        rememberLink(link!.key, data.state!, g.group, me.member);
+        yes.remove();
+        open.classList.add("primary");
+        setStatus(status, "ok", r.link ? "Done: Claude can log here now. Go back to it and say “done”." : "Done: Claude can log here now.");
+      },
+      (err) => describeError(err),
+    );
+  });
+  const anew = h("button", { class: "linkish small", attrs: { type: "button" } }, `A different ${other}? Start a new one`);
+  anew.addEventListener("click", () => void renderStartTab(root, { ...r, anew: true }));
+  replaceKids(root, brandBar(), h("div", "message tab-have", icon("info", "icon big"), h("h1", null, `You already have one with ${other}`), lede, link ? yes : null, open, status, anew));
+  return true;
 }
 
 function startMessage(root: HTMLElement, title: string, text: string, link?: { href: string; label: string }): void {
@@ -399,6 +567,9 @@ async function alreadyThere(group: string, viewKey: string, genesisHash: string)
   }
 }
 
+/** records this page got a fresh device token for: a link kept from before may have ended, so it doesn't count */
+const linkedNow = new Set<string>();
+
 /** One event by this phone's passkey, on top of `data` (no dashboard yet): build from the latest state (null: nothing
  * to do any more), sign, check, post, keep. */
 async function appendOwn(data: GroupData, cred: B64, actor: MemberId, make: (st: State) => EventBodyOf | null): Promise<boolean> {
@@ -415,7 +586,10 @@ async function appendOwn(data: GroupData, cred: B64, actor: MemberId, make: (st:
     }
     const next = await applyEvent(st, signed);
     try {
-      await postEvent(data.group, data.viewKey, signed);
+      // this passkey check proves the device too, unless one here just did (TICK_SYNC): the ticks go with the person
+      const { device } = await postEvent(data.group, data.viewKey, signed, { link: !linkedNow.has(data.group) });
+      if (device) linkedNow.add(data.group);
+      if (device) saveGroup(data.group, { view_key: data.viewKey, tick_link: { token: device.token, member: device.member, cred } });
     } catch (err) {
       if (err instanceof StaleError && tries === 0) {
         await data.pull();
@@ -431,24 +605,35 @@ async function appendOwn(data: GroupData, cred: B64, actor: MemberId, make: (st:
 
 // ---------------------------------------------------------------- the steps right after starting (or joining)
 
+/** Tabs whose "Let Claude log here too" step is on this page: the line under the title needn't say it twice. */
+const offered = new Set<string>();
+
 /**
- * Right after starting: "Send Dana the link" (Share, or Later: the tab works before Dana joins), then, when this
- * phone knows a live Claude link of the same passkey, "Let Claude log here too" (Not now is as plain). After joining:
- * only the second. Each step can be done later from Settings.
+ * Right after starting: "Send Dana the link" (Share, or Later: the tab works before Dana joins), and that Claude can
+ * log here already (`claude`: "asked" when the assistant's own link brought the person here). After joining: "Let
+ * Claude log here too", once the records said which live link this passkey granted (Not now is as plain). Each step can
+ * be done later from Settings.
  */
-export function tabSteps(host: TabHost, o: { other: string; by?: MyPasskey; joined?: boolean }): HTMLElement {
+export function tabSteps(host: TabHost, o: { other: string; joined?: boolean; claude?: "asked" | "in" }): HTMLElement {
   const wrap = h("section", { class: "welcome tab-steps", attrs: { "aria-labelledby": "tab-steps-title" } });
   const seed = pending.get(host.data.group);
   const steps: HTMLElement[] = [];
   if (seed && !o.joined) steps.push(sendStep(host, o.other, seed));
-  const me = host.me();
-  const link = me ? linkOfPasskey(me.cred, host.data.group) : null;
-  if (link) steps.push(claudeStep(host, link, o.other));
-  if (!steps.length) {
-    wrap.append(h("h2", { class: "welcome-title", attrs: { id: "tab-steps-title" } }, o.joined ? `You're in: you and ${o.other}` : `Started: you and ${o.other}`));
-    return wrap;
+  wrap.append(h("h2", { class: "welcome-title", attrs: { id: "tab-steps-title" } }, o.joined ? `You're in: you and ${o.other}` : `Started: you and ${o.other}`));
+  if (o.claude) {
+    wrap.append(h("p", "tab-claude-in", icon("check", "icon sm"), h("span", null, o.claude === "asked" ? "Claude can log here now. Go back to it and say “done”." : `Claude can log here now: “lunch with ${o.other}, I paid 24, split evenly”.`)));
   }
-  wrap.append(h("h2", { class: "welcome-title", attrs: { id: "tab-steps-title" } }, o.joined ? `You're in: you and ${o.other}` : `Started: you and ${o.other}`), h("ol", "tab-step-list", ...steps));
+  const list = h("ol", "tab-step-list", ...steps);
+  if (steps.length) wrap.append(list);
+  const me = host.me();
+  if (o.joined && me) {
+    offered.add(host.data.group);
+    void linksOfPasskey(me.cred, host.data.group).then((links) => {
+      if (!links[0]) return;
+      list.append(claudeStep(host, links[0], o.other));
+      wrap.append(list);
+    });
+  }
   return wrap;
 }
 
@@ -489,7 +674,7 @@ function sendStep(host: TabHost, other: string, seed: Uint8Array): HTMLElement {
 }
 
 /** "Let Claude log here too": one passkey check puts the Claude link this person already uses into this record. */
-function claudeStep(host: TabHost, link: LinkRecord, other: string): HTMLElement {
+function claudeStep(host: TabHost, link: MyLink, other: string): HTMLElement {
   const yes = button("Let Claude log here", "btn primary", "key");
   const no = button("Not now", "btn");
   const status = statusLine();
@@ -497,6 +682,7 @@ function claudeStep(host: TabHost, link: LinkRecord, other: string): HTMLElement
   const li = stepItem("claude", "Let Claude log here too", CLAUDE_TOO, acts, status);
   no.addEventListener("click", () => {
     li.classList.add("skipped");
+    saveGroup(host.data.group, { view_key: host.data.viewKey, claude_no: true });
     replaceKids(acts, h("p", "tab-step-later", "Not now. You can do it later in Settings."));
   });
   yes.addEventListener("click", () => {
@@ -517,7 +703,7 @@ function claudeStep(host: TabHost, link: LinkRecord, other: string): HTMLElement
 export const CLAUDE_TOO = "The same Claude link can then read and log in this tab. Anyone who uses that Claude account sees it too.";
 
 /** The delegate that brings `link` in: the same key, its name, its end (the server lets it run no longer than there). */
-async function coverLink(host: TabHost, link: LinkRecord, step: (t: string) => void): Promise<void> {
+async function coverLink(host: TabHost, link: MyLink, step: (t: string) => void): Promise<void> {
   let signed: SignedEvent;
   try {
     signed = await host.sign(() => ({ type: "delegate", body: { key: link.key, label: link.label, expires: link.expires } }), step);
@@ -567,6 +753,8 @@ export class TabPanel {
   private shown: HTMLElement | null = null;
   private confirming = false;
   private claudeDone = false;
+  /** the person's live Claude links, from their other records (asked once per page and passkey) */
+  private links: { cred: string; list: MyLink[] } | null = null;
   /** a closed tab: whether it was started fresh, and by whom (asked once per page; undefined: not known yet) */
   private continued: string | null | undefined = undefined;
   private continuedAsked = false;
@@ -584,17 +772,45 @@ export class TabPanel {
     return otherOf(st, this.host.me()?.member ?? null)?.name ?? st.name;
   }
 
-  /** One quiet line under the title while the other person has not joined: never a nag, one tap to send the link. */
+  /** One quiet line under the title while the other person has not joined, and one while the person's Claude can't see
+   * this tab: never a nag, one tap to each. Claude's goes once it is in, or once they said no here. */
   underTitle(st: State): HTMLElement | null {
-    if (st.closed) return null;
-    const w = waitingFor(st, this.host.me()?.member ?? null);
-    if (!w || !this.host.me()) return null;
-    return h(
-      "p",
-      "tab-wait",
-      `${w.name} hasn't joined yet · `,
-      h("button", { class: "linkish", attrs: { type: "button" }, onclick: () => this.host.openSettings("tab-send") }, `Send ${w.name} the link`),
-    );
+    const me = this.host.me();
+    if (st.closed || !me) return null;
+    const line = (cls: string, text: string, act: string, focus: string) =>
+      h("p", cls, `${text} · `, h("button", { class: "linkish", attrs: { type: "button" }, onclick: () => this.host.openSettings(focus) }, act));
+    const w = waitingFor(st, me.member);
+    const group = this.host.data.group;
+    const claude = this.host.data.ok && !offered.has(group) && !loadGroup(group)?.claude_no && this.linksOut(st, me).length > 0 && !this.linksIn(st, me).size;
+    const lines = [
+      ...(w ? [line("tab-wait", `${w.name} hasn't joined yet`, `Send ${w.name} the link`, "tab-send")] : []),
+      ...(claude ? [line("tab-wait tab-noclaude", "Claude can't see this yet", "Let Claude log here", "tab-claude-yes")] : []),
+    ];
+    return lines.length > 1 ? h("div", null, ...lines) : (lines[0] ?? null);
+  }
+
+  /** The person's Claude links that work in this tab now. */
+  private linksIn(st: State, me: { member: MemberId }): Set<B64> {
+    const now = new Date().toISOString();
+    return new Set(st.sessions.filter((s) => s.member === me.member && s.revoked_seq === null && s.expires > now).map((s) => s.key));
+  }
+
+  /** The person's live Claude links that are not in this tab, the longest-running first; [] until the records said
+   * (asked once; the page is drawn again when there is one to offer). */
+  private linksOut(st: State, me: { member: MemberId; cred: string }): MyLink[] {
+    if (this.links?.cred !== me.cred) {
+      const asked = (this.links = { cred: me.cred, list: [] as MyLink[] });
+      void linksOfPasskey(me.cred, this.host.data.group).then((list) => {
+        if (this.links !== asked) return;
+        asked.list = list;
+        // drawn again only when there is something to offer: nothing moves under a finger for no reason
+        const now = this.host.data.state;
+        if (now && !now.closed && list.some((l) => !now.sessions.some((s) => s.key === l.key))) this.host.redraw();
+      });
+    }
+    // never one that was in this tab once (taken out, run out): a key is granted once per record
+    const was = new Set(st.sessions.map((s) => s.key));
+    return this.links!.list.filter((l) => !was.has(l.key));
   }
 
   /** The members card: "You and Dana". */
@@ -716,12 +932,10 @@ export class TabPanel {
   }
 
   private claude(st: State, me: { member: MemberId; cred: string }): HTMLElement | null {
-    const link = linkOfPasskey(me.cred, this.host.data.group);
-    if (!link && !this.claudeDone) return null;
-    const now = new Date().toISOString();
-    const here = link ? st.sessions.find((s) => s.key === link.key && s.member === me.member && s.revoked_seq === null && s.expires > now) : undefined;
-    if (here && !this.claudeDone) return null; // already logging here: My links shows it
+    const link = this.linksOut(st, me)[0];
+    if (!link && !this.claudeDone) return null; // none, or already logging here: My links shows it
     const btn = button("Let Claude log here", "btn", "key");
+    btn.id = "tab-claude-yes";
     btn.addEventListener("click", () => {
       void runBusy(
         btn,
@@ -928,6 +1142,7 @@ export class TabPanel {
     const kept = loadGroup(group);
     if (!kept) return;
     const data = new GroupData(group, kept.view_key);
+    data.known = true;
     try {
       await data.loadAll();
     } catch {

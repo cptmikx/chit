@@ -5,7 +5,7 @@ import type { PasskeyRef, SignedEvent, State, UnsignedEvent } from "../src/core/
 import { applyEvent } from "../src/core/chain.ts";
 import { b64, eventHash, sha256, utf8 } from "../src/core/codec.ts";
 import { exponentOf } from "../src/core/money.ts";
-import { ApiError, createGroup, getConfig, getEvents, type CreateAuth } from "./api.ts";
+import { ApiError, createGroup, getConfig, getEvents, type CreateAuth, type LinkedDevice } from "./api.ts";
 import { brandBar, button, h, icon, nameText, PASSKEY_LINE, replaceKids, runBusy, setLabel, statusLine } from "./dom.ts";
 import { GroupData, describeError } from "./groupdata.ts";
 import { addDays, dashboardUrl } from "./links.ts";
@@ -223,8 +223,9 @@ export async function renderCreate(root: HTMLElement, fragment: string): Promise
         }
 
         step("Creating the group…");
+        let device: LinkedDevice | null = null;
         try {
-          await createGroup(auth, signed.event, ids.viewKey);
+          device = await createGroup(auth, signed.event, ids.viewKey);
         } catch (err) {
           // a retry after an answer that got lost: the first try went through (409 duplicate; with a code, 401: the
           // code was used up by that very try). The group is there with this exact first entry: carry on.
@@ -246,7 +247,7 @@ export async function renderCreate(root: HTMLElement, fragment: string): Promise
         if (codeUsed) rememberUsed(codeUsed, ids.group);
         // the person's own currency, for their next new group on this device
         if (signed.state.mainCurrency) rememberMyCurrency(signed.state.mainCurrency);
-        saveGroup(ids.group, { view_key: ids.viewKey, name: groupName, me: { member: "m1", cred: pk.cred } });
+        saveGroup(ids.group, { view_key: ids.viewKey, name: groupName, me: { member: "m1", cred: pk.cred }, ...(device ? { tick_link: { token: device.token, member: "m1", cred: pk.cred } } : {}) });
         // which link this phone made here (nothing secret), for the revoke question in other groups
         rememberLink(session!.pub, signed.state, ids.group, "m1");
         data.adoptAll([signed.event], signed.state, [signed.state.head.hash]);

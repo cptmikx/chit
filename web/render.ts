@@ -1,10 +1,14 @@
 // Pieces of the dashboard built from a verified State. Pure rendering: no network, no signing.
+import { withoutChatQuote } from "../src/core/note-text.ts";
 import { dayText, rateText } from "../src/core/show.ts";
 import { autoRateDay, isAutoRate } from "../src/core/convert.ts";
-import type { Assumption, CashLot, CashLotView, Currency, Entry, Fx, Member, MemberId, Net, State, Transfer } from "../src/core/types.ts";
+import type { Assumption, CashLot, CashLotView, Currency, Entry, Fx, Member, MemberId, Net, PayVia, RequestBody, State, Transfer } from "../src/core/types.ts";
+import { shortRef, viaValue, wayLabel } from "../src/core/payto.ts";
+import { sideAt } from "../src/core/requests.ts";
 import { convertMinor, exponentOf, formatMinor, rateFrom } from "../src/core/money.ts";
 import { bareAmount, fmtDay, fmtTime, plural, short, whenText } from "./links.ts";
 import { h, icon, stamp, type Kid } from "./dom.ts";
+import type { OnchainCheck } from "./api.ts";
 
 // ------------------------------------------------------------------ names, parties, amounts
 
@@ -238,6 +242,11 @@ export interface RowCtx {
   showIn?: Currency;
   /** on a row the person has not ticked off yet, added by someone else, that has a part for them: "your share 4,500.00" */
   owe?: (seq: number) => string | null;
+  /** CHAIN_LOOKUP: what the server found on chain for a crypto payment (GET /api/g/:g/onchain): a chip on its row and
+   * what it found inside the card; absent (switch off, not asked yet): nothing shown */
+  chain?: (seq: number) => OnchainCheck | null | undefined;
+  /** the page's clock ("looked 2 min ago") */
+  now?: () => number;
 }
 
 /** "your share 4,500.00" at the head of a row's quiet line, or nothing. */
@@ -440,7 +449,9 @@ export function addedBy(ctx: RowCtx, actor: MemberId, paid: MemberId[], imported
 
 /** What was said with it, as a bubble (the number it replaces sits in the foot). */
 function tail(b: { note?: string }): Kid[] {
-  return [b.note ? h("p", "note", `“${b.note}”`) : null];
+  // facts only: an older entry that opens with a quote of the chat shows what comes after it (note-text.ts)
+  const facts = b.note ? withoutChatQuote(b.note) : "";
+  return [facts ? h("p", "note", facts) : null];
 }
 
 /** A history card: the face (icon, title, one quiet line, amount) opens on tap to the rest; open state survives
@@ -465,15 +476,27 @@ export function importedTag(): HTMLElement {
   return h("span", "imp-tag", "imported");
 }
 
-function face(k: Kind, kindLabel: string, title: Kid[], meta: Kid[], amount: Kid, conv: string | null, voided: string | null): HTMLElement {
+/** The closed card says only what a person scans for: title, one short line (cut with … on a narrow screen), amount.
+ * `by` ("added by Ben for Cy") has its own line and is never cut: it must not be possible to hide who signed. */
+function face(k: Kind, kindLabel: string, title: Kid[], meta: Kid[], by: string | null, amount: Kid, conv: string | null, voided: string | null): HTMLElement {
   return h(
     "summary",
     "ent-face",
     iconTile(k, kindLabel),
-    h("span", "ent-main", h("span", "desc", ...title), h("span", "meta", ...meta)),
+    h("span", "ent-main", h("span", "desc", ...title), h("span", "meta", ...meta), by ? h("span", "meta-by", by) : null),
     // a voided entry: the struck amount, and under it one quiet word (never a stamp across the number)
     h("span", "ent-amt", amount, conv ? h("span", "conv", conv) : null, voided ? h("span", "vlabel", voided) : null),
   );
+}
+
+/** "5 Dec → 7 Dec" for something that covers several days, else nothing. */
+function spanText(b: { date: string; end_date?: string }): string | null {
+  return b.end_date && b.end_date !== b.date ? whenText({ date: b.date, end_date: b.end_date }) : null;
+}
+
+/** The opened card's first line: when (with the time), where, and what the closed card leaves out. */
+function whenLine(...parts: Array<string | null | undefined>): HTMLElement {
+  return h("p", "ent-when", parts.filter(Boolean).join(" · "));
 }
 
 function totalEl(a: number, c: Currency): HTMLElement {
@@ -504,9 +527,10 @@ export function entryRow(e: Entry, ctx: RowCtx): HTMLElement {
         : `${b.paid.map((p) => `${sayName(state, p.m, meId)} ${bare(p.amt, b.currency)}`).join(", ")} paid`;
     // a kind no icon shows ("museum", "laundry") is said in words; "other" says nothing
     const kindWord = k === "receipt" && b.kind && b.kind.toLowerCase() !== "other" ? b.kind : null;
-    const how = [b.fx?.some((f) => f.lots?.length) ? "from cash" : null, b.items?.length ? "by item" : null];
-    // "5 Dec → 7 Dec · you paid · Hotel Salta"
-    const meta = [whenText(b), kindWord, payers, ...how, b.place, addedBy(ctx, e.actor, b.paid.map((p) => p.m), imp, b.said_by)].filter((x): x is string => !!x).join(" · ");
+    const how = b.fx?.some((f) => f.lots?.length) ? "from cash" : null;
+    // the day is the heading over the row; only a stay of several days says its own: "you paid · 5 Dec → 7 Dec · Hotel Salta"
+    const meta = [payers, spanText(b), b.place].filter((x): x is string => !!x).join(" · ");
+    const by = addedBy(ctx, e.actor, b.paid.map((p) => p.m), imp, b.said_by);
 
     const shares = h("ul", "shares");
     // each share: face, name, a bar for its part of the bill, the amount
@@ -519,7 +543,7 @@ export function entryRow(e: Entry, ctx: RowCtx): HTMLElement {
       shares.appendChild(h("li", hasMe(s.m, meId) ? "share mine" : "share", avatar(state, s.m, "xs"), who(state, s.m, meId), bar, h("span", "amt", bare(s.amt, b.currency))));
     }
     const even = b.owed.length > 1 && b.owed.every((s) => Math.abs(s.amt - b.owed[0]!.amt) <= 1);
-    const body: Kid[] = [block(even ? "Split evenly" : "Who owes what", shares)];
+    const body: Kid[] = [whenLine(whenText(b), b.place, kindWord, how), block(even ? "Split evenly" : "Who owes what", shares)];
     if (b.items && b.items.length) {
       const itemSum = b.items.reduce((s, it) => s + it.amt, 0);
       const extra = b.total - itemSum;
@@ -547,16 +571,127 @@ export function entryRow(e: Entry, ctx: RowCtx): HTMLElement {
       body.push(block(plural(b.items.length, "item", "items"), ul));
     }
     body.push(...fxLines(b.currency, b.fx, ctx), ...tail(b), footLine(e.seq, e.actor, e.ts, ctx, { imported: imp, replaces: b.replaces, saidBy: b.said_by }));
-    const f = face(k, b.kind || (k === "receipt" ? "expense" : k), [b.desc], [...impMeta, meta], totalEl(b.total, b.currency), convText(b.currency, b.total, b.fx, ctx.showIn), voided);
+    const f = face(k, b.kind || (k === "receipt" ? "expense" : k), [b.desc], [...impMeta, meta], by, totalEl(b.total, b.currency), convText(b.currency, b.total, b.fx, ctx.showIn), voided);
     return card(e.seq, cls, ctx, f, body, [voidLine(e.voided, ctx)]);
   }
 
   const b = e.body;
   const title = `${capital(sayName(state, b.from, meId))} paid ${sayName(state, b.to, meId)}`;
-  const body: Kid[] = [...fxLines(b.currency, b.fx, ctx), ...tail(b), footLine(e.seq, e.actor, e.ts, ctx, { imported: imp, replaces: b.replaces, saidBy: b.said_by })];
-  const payMeta = [`${whenText(b)} · payment`, addedBy(ctx, e.actor, [b.from], imp, b.said_by)].filter(Boolean).join(" · ");
-  const f = face("payment", "payment", [title], [...impMeta, payMeta], totalEl(b.amount, b.currency), convText(b.currency, b.amount, b.fx, ctx.showIn), voided);
+  // what the Chit server found on chain for it (CHAIN_LOOKUP), for a live crypto payment only
+  const check = b.via?.kind === "crypto" && !e.voided ? ctx.chain?.(e.seq) : null;
+  const chip = check ? chainChip(check) : null;
+  const parties = { payer: sayName(state, b.from, meId), payee: sayName(state, b.to, meId), paid: `${bare(b.amount, b.currency)} ${b.currency}` };
+  const body: Kid[] = [whenLine(whenText(b)), viaLine(b.via), ...(check ? chainLines(check, parties, ctx) : []), ...fxLines(b.currency, b.fx, ctx), ...tail(b), footLine(e.seq, e.actor, e.ts, ctx, { imported: imp, replaces: b.replaces, saidBy: b.said_by })];
+  const f = face("payment", "payment", [title], [...impMeta, ...(chip ? [chip, " "] : []), b.via ? `payment · via ${wayLabel(b.via)}` : "payment"], addedBy(ctx, e.actor, [b.from], imp, b.said_by), totalEl(b.amount, b.currency), convText(b.currency, b.amount, b.fx, ctx.showIn), voided);
   return card(e.seq, cls, ctx, f, body, [voidLine(e.voided, ctx)]);
+}
+
+/** How a payment was made, quietly: "via USDC on Base · to 0x4b1e…a07d · tx 0xabab…abab". The address is the one the
+ * payee had listed when it was paid. */
+function viaLine(via: PayVia | undefined): HTMLElement | null {
+  if (!via) return null;
+  const to = via.kind === "crypto" ? shortRef(via.to) : viaValue(via);
+  return h(
+    "p",
+    "via",
+    `via ${wayLabel(via)} · to `,
+    h("span", "mono", to),
+    via.kind === "crypto" && via.tx ? " · tx " : null,
+    via.kind === "crypto" && via.tx ? h("span", "mono", shortRef(via.tx)) : null,
+  );
+}
+
+/** "Base" from "base": the networks a payment can name (src/server/chainscan NETWORKS' labels). */
+const NETWORK_LABEL: Record<string, string> = { ethereum: "Ethereum", base: "Base", solana: "Solana" };
+export function networkName(n: string): string {
+  return NETWORK_LABEL[n] ?? n;
+}
+
+/** The row's chip once the transfer is found at its amount: "on Base ✓" (final), "on Base · seen", "pending". Else
+ * none (a wrong amount, a transaction already taken, an amount not checked yet: only inside the card). */
+export function chainChip(c: OnchainCheck): HTMLElement | null {
+  if (c.match === "unchecked") return null;
+  const net = networkName(c.network);
+  if (c.state === "final") return h("span", { class: "chain-chip final", attrs: { title: `Final on ${net}` } }, `on ${net} ✓`);
+  if (c.state === "seen") return h("span", "chain-chip seen", `on ${net} · seen`);
+  if (c.state === "pending") return h("span", "chain-chip pending", "pending");
+  return null;
+}
+
+/** "2 min ago": when the server last looked. */
+function agoText(iso: string | undefined, now: number): string | null {
+  if (!iso) return null;
+  const s = Math.max(0, Math.round((now - Date.parse(iso)) / 1000));
+  if (!Number.isFinite(s)) return null;
+  if (s < 60) return "just now";
+  if (s < 3600) return `${Math.round(s / 60)} min ago`;
+  if (s < 48 * 3600) return `${Math.round(s / 3600)} h ago`;
+  return `${Math.round(s / 86400)} days ago`;
+}
+
+/** "you" -> "your", "Ana" -> "Ana's" */
+function whose(name: string): string {
+  return name === "you" ? "your" : `${name}'s`;
+}
+
+/**
+ * Inside the card: what the server found ("Found on Base · 128.82 USDC from 0x9f3a…1c12 · 2 confirmations, not final
+ * yet · View tx ↗"; found only by amount and time: "A matching transfer on Base · …"), then one quiet line saying
+ * where it comes from. Never part of the record: nothing is signed.
+ */
+export function chainLines(c: OnchainCheck, who: { payer: string; payee: string; paid: string }, ctx: Pick<RowCtx, "now">): HTMLElement[] {
+  const net = networkName(c.network);
+  const link = c.url ? h("a", { class: "chain-tx", attrs: { href: c.url, target: "_blank", rel: "noopener noreferrer" } }, "View tx ↗") : null;
+  const amount = c.amount ? `${c.amount} ${c.token}${c.match === "close" && c.expected ? ` (≈ ${c.expected} ${c.token} expected)` : ""}` : "";
+  const what = c.amount ? ` · ${amount}${c.from ? ` from ` : ""}` : "";
+  const from = c.amount && c.from ? h("span", "mono", shortRef(c.from)) : null;
+  const conf = c.confirmations !== undefined ? `${c.confirmations} confirmation${c.confirmations === 1 ? "" : "s"}, not final yet` : "not final yet";
+  // the payer's own (their transaction, or from an address they listed), or only a transfer that fits amount and time
+  const lead = c.proven ? `Found on ${net}` : `A matching transfer on ${net}`;
+  const unchecked = c.match === "unchecked" ? ` · ${c.note ?? "the amount isn't checked"}` : "";
+  let line: Kid[];
+  switch (c.state) {
+    case "final":
+      line = [lead, what, from, " · final", unchecked];
+      break;
+    case "seen":
+      line = [lead, what, from, ` · ${conf}`, unchecked];
+      break;
+    case "pending":
+      line = [`Pending on ${net}: not in a block yet`, unchecked];
+      break;
+    case "looking":
+      line = [`Looking on ${net}…`];
+      break;
+    case "not_found": {
+      const ago = agoText(c.checked_at, ctx.now?.() ?? Date.now());
+      line = [`Not found on ${net}${c.done ? "" : " yet"}${ago ? ` (looked ${ago})` : ""}${c.note ? `: ${c.note}` : ""}`];
+      break;
+    }
+    case "wrong_transfer":
+      line = [`That transaction moved no ${c.token} to ${whose(who.payee)} address${c.note ? `: ${c.note}` : ""}`];
+      break;
+    case "wrong_amount":
+      line = [`That transaction moved ${c.amount ?? "another amount of"} ${c.token} to ${whose(who.payee)} address; the payment is ${who.paid}${c.expected ? ` (≈ ${c.expected} ${c.token})` : ""}`];
+      break;
+    case "taken":
+      line = [`That transaction is ${c.note ?? "already matched to another payment"}`];
+      break;
+    case "failed":
+      line = [`Failed on ${net}${c.note ? `: ${c.note}` : ""}`];
+      break;
+  }
+  const found = c.state === "seen" || c.state === "final" || c.state === "pending";
+  const out = [h("p", `chain-found ${c.state}`, ...line, link ? " · " : null, link)];
+  if (link) {
+    const said = !found
+      ? "Looked up by the Chit server on a public node."
+      : c.proven
+        ? "Found by the Chit server on a public node."
+        : `Found by the Chit server on a public node by amount and time: it may be someone else's, so check it's ${who.payer === "you" ? "yours" : whose(who.payer)}.`;
+    out.push(h("p", "chain-quiet", `${said} View tx to check it yourself.`));
+  }
+  return out;
 }
 
 function cashRate(b: CashLot["body"]): string | null {
@@ -573,13 +708,13 @@ export function cashRow(c: CashLot, ctx: RowCtx): HTMLElement {
   const rate = cashRate(b);
   const voided = c.voided ? (c.voided.replaced_by !== undefined ? "replaced" : "voided") : null;
   const body: Kid[] = [
+    whenLine(fmtDay(b.date), b.source),
     h("p", "fx", `${capital(sayName(ctx.state, b.member, ctx.meId))} got `, h("span", "mono", money(b.amount, b.currency)), " for ", h("span", "mono", money(b.cost, b.cost_currency))),
     rate ? h("p", "fx", h("span", "mono", rateText(b.currency, rate, b.cost_currency)), " · fees included") : null,
     ...tail(b),
     footLine(c.seq, c.actor, c.ts, ctx, { replaces: b.replaces, saidBy: b.said_by }),
   ];
-  const cashMeta = [`${fmtDay(b.date)} · ${b.source}`, addedBy(ctx, c.actor, [b.member], undefined, b.said_by)].filter(Boolean).join(" · ");
-  const f = face("cash", "cash", [`${capital(sayName(ctx.state, b.member, ctx.meId))} got cash`], [...oweTag(c.seq, ctx), cashMeta], totalEl(b.amount, b.currency), `for ${money(b.cost, b.cost_currency)}`, voided);
+  const f = face("cash", "cash", [`${capital(sayName(ctx.state, b.member, ctx.meId))} got cash`], [...oweTag(c.seq, ctx), b.source], addedBy(ctx, c.actor, [b.member], undefined, b.said_by), totalEl(b.amount, b.currency), `for ${money(b.cost, b.cost_currency)}`, voided);
   return card(c.seq, `cash${c.voided ? " voided" : ""}`, ctx, f, body, [voidLine(c.voided, ctx)]);
 }
 
@@ -594,8 +729,28 @@ function mainCurLine(a: Assumption): HTMLElement | null {
   return h("p", "meta", `Main currency from here on: ${a.main_currency}. Totals show in it.`);
 }
 
+export { sideAt };
+
+/** A payment request in the history: who asked whom (or withdrew it); what it stands for on tap. No amount: a request
+ * is for what Settle up shows between the two sides, and a payment from the asked side answers it. */
+function requestRow(a: Assumption, r: RequestBody, ctx: RowCtx): HTMLElement {
+  const st = ctx.state;
+  const by = a.said_by ?? a.actor;
+  const asker = capital(sayName(st, by, ctx.meId));
+  const them = sayName(st, sideAt(st, r.from, a.seq), ctx.meId);
+  const title = r.cancel ? `${asker} withdrew the payment request to ${them}` : `${asker} asked ${them} to pay`;
+  const meta = a.said_by !== undefined ? `payment request · added by ${sayName(st, a.actor, ctx.meId)}` : "payment request";
+  const f = face("payment", "payment request", [title], [...oweTag(a.seq, ctx), meta], null, null, null, null);
+  const body: Kid[] = [
+    h("p", "meta", r.cancel ? "No longer asked. Settle up still shows what is owed." : "For what Settle up shows between them, not a fixed amount. A payment from them answers it."),
+    footLine(a.seq, a.actor, a.ts, ctx, { verb: "Asked by", saidBy: a.said_by }),
+  ];
+  return card(a.seq, "note-slip rq-slip", ctx, f, body, []);
+}
+
 /** A note in the history: the text as the title (two lines at most), who wrote it; the rest on tap. */
 export function noteRow(a: Assumption, ctx: RowCtx): HTMLElement {
+  if (a.request) return requestRow(a, a.request, ctx);
   const st = ctx.state;
   const parties = a.together === undefined ? null : a.together.length ? `${partiesText(st, a.together)} counted as one` : "parties cleared";
   const main = a.main_currency === undefined ? null : `main currency ${a.main_currency}`;
@@ -603,7 +758,7 @@ export function noteRow(a: Assumption, ctx: RowCtx): HTMLElement {
     a.said_by !== undefined
       ? `note by ${sayName(st, a.said_by, ctx.meId)}, added by ${sayName(st, a.actor, ctx.meId)}`
       : `note by ${sayName(st, a.actor, ctx.meId)}`;
-  const f = face("note", "note", [`“${a.text}”`], [...oweTag(a.seq, ctx), [by, parties, main].filter(Boolean).join(" · ")], null, null, null);
+  const f = face("note", "note", [`“${a.text}”`], [...oweTag(a.seq, ctx), [by, parties, main].filter(Boolean).join(" · ")], null, null, null, null);
   const body: Kid[] = [
     a.text.length > 90 ? h("p", "n-text", a.text) : null,
     partiesLine(st, a),
@@ -649,7 +804,7 @@ export function notesList(notes: Assumption[], ctx: RowCtx): HTMLElement {
 /** Right under the title: one quiet line that leads to the notes ("2 notes · Ben + Cy counted as one"). The notes
  * themselves live in the Notes section: they are not shown up here all the time. null when there is nothing. */
 export function notesStrip(st: State, _jump: (seq: number) => void, toNotes: () => void): HTMLElement | null {
-  const list = st.assumptions ?? [];
+  const list = (st.assumptions ?? []).filter((a) => !a.request);
   const together = st.together ?? [];
   if (!list.length && !together.length) return null;
   const parts: string[] = [];
@@ -711,6 +866,8 @@ export function memberDetails(m: Member): HTMLElement {
     h("summary", null, "Details"),
     h("p", null, m.pkh ? "passkey " : "no passkey yet", m.pkh ? h("span", "mono", short(m.pkh)) : null),
     h("p", null, `${m.id} · ${when.join(" · ")}`),
+    // their ways to be paid, by name only (the details are on Settle up's Pay, where money is paid)
+    m.pay_to?.ways.length ? h("p", "m-ways", `takes ${m.pay_to.ways.map(wayLabel).join(", ")} · set ${fmtDay(m.pay_to.ts.slice(0, 10))}`) : null,
   );
 }
 

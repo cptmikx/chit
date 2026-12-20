@@ -22,10 +22,19 @@
  *   POST /api/g/:g/events             x-view-key; {event, link_proof?} (passkey-signed by the dashboard; never a session-key
  *                                     event; link_proof only with a delegate that reuses the person's link from another group)
  *                                     -> {head} | 409 stale | 400 {error, code} | 429 (REST_WRITES_PER_HOUR per group + actor)
+ *   GET  /api/g/:g/onchain            x-view-key -> {checks: [...]} (CHAIN_LOOKUP only, else 404): what the server found on
+ *                                     chain for the group's crypto payments; the due lookups run first (at most ~3 s)
  *   POST /api/g/:g/push               x-view-key; {member, endpoint, keys, mode} -> 201 {on, mode, member} (phone
  *                                     notifications, src/server/push.ts; 404 without a VAPID key)
  *   DELETE /api/g/:g/push             x-view-key; {endpoint} -> {on: false} (this device, this group)
  *   POST /api/g/:g/push/check         x-view-key; {endpoint} -> {on, mode?, member?}
+ *   POST /api/g/:g/ticks/challenge    x-view-key -> {challenge} (TICK_SYNC only, else 404; src/server/ticks.ts)
+ *   POST /api/g/:g/ticks/link         x-view-key; {challenge, sig}: the member's passkey signed it -> 201 {member, token,
+ *                                     ticks, rev}
+ *   GET  /api/g/:g/ticks              x-view-key, x-tick-token -> {member, ticks, rev}
+ *   PUT  /api/g/:g/ticks              x-view-key, x-tick-token; {ticks, rev} -> {rev} | 409 {error, ticks, rev}
+ *   GET  /api/g/:g/my-tabs            x-view-key, x-tick-token -> {member, tabs} (TICK_SYNC and MEMBER_TABS, else 404):
+ *                                     every tab of the person the device was proved for, with its link
  *   POST /mcp/:seed, /mcp + Bearer     MCP streamable HTTP, stateless, as the session's member, in every group the link works in
  *   GET  /, /new, /tab, /g/:g, /join/:g   web/index.html;  /app.js -> web/dist/app.js;  /app.css -> web/app.css;  /sw.js -> web/sw.js
  *                                     /notify.css -> web/notify.css (the Notify me card)
@@ -33,7 +42,7 @@
  *
  * Logs: one line per request with method, a route NAME, status and ms. Never a path, header, key or body.
  */
-import { readFile } from "node:fs/promises";
+import { readFile, stat } from "node:fs/promises";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
@@ -59,8 +68,10 @@ import {
 import { parseSeed, secretEquals, seedFromAuthorization } from "./links.ts";
 import { createMcpServer, type LinkGroup, type UnverifiedGroup } from "./mcp.ts";
 import { PushError, type Pusher } from "./push.ts";
+import { TickError, type TickSync } from "./ticks.ts";
+import type { ChainLookups } from "./onchain.ts";
 import type { Handler } from "./node.ts";
-import { BrokenError, CreateCodeError, NotFoundError, StaleError, TabStartError, type Store, type TabCaps } from "./store.ts";
+import { BrokenError, CreateCodeError, HaveTabError, NotFoundError, StaleError, TabStartError, type Store, type TabCaps } from "./store.ts";
 
 import { isDay, type Market } from "./rates.ts";
 export type LogLine = Record<string, string | number | boolean>;
@@ -98,8 +109,19 @@ export interface AppOptions {
   linkReuse?: boolean;
   /** MAIN_CURRENCY_WRITES: a note may set the group's main currency (default off; reading it is always on) */
   mainCurrencyWrites?: boolean;
+  /** ARCHIVE_WRITES: a note may archive or reopen the group (default off; reading it is always on) */
+  archiveWrites?: boolean;
+  /** REQUEST_WRITES: a note may ask someone to pay (default off; reading requests is always on) */
+  requestWrites?: boolean;
+  /** PAY_TO_WRITES: a member's ways to be paid (`pay_to`, passkey-only) and a payment's `via` (default off; reading
+   * them is always on) */
+  payToWrites?: boolean;
   /** phone notifications (VAPID_PRIVATE_KEY set); unset = off everywhere: the routes are 404, push_key is null */
   pusher?: Pusher;
+  /** CHAIN_LOOKUP: the chain lookups; unset = off: no route, no lookup, nothing reaches a node */
+  chain?: ChainLookups;
+  /** TICK_SYNC: a member's History ticks kept for their linked devices; unset = off: no route */
+  ticks?: TickSync;
   /** TAB_WRITES: a tab (two people, no group) may be started and closed, and may take its person's own connector link
    * by passkey (default off; reading tabs is always on) */
   tabWrites?: boolean;
@@ -229,6 +251,9 @@ export function createApp(options: AppOptions): Handler {
   const saidByWrites = options.saidByWrites === true;
   const linkReuse = options.linkReuse === true;
   const mainCurrencyWrites = options.mainCurrencyWrites === true;
+  const archiveWrites = options.archiveWrites === true;
+  const requestWrites = options.requestWrites === true;
+  const payToWrites = options.payToWrites === true;
   const tabWrites = options.tabWrites === true;
   const memberTabs = tabWrites && options.memberTabs === true;
   const autoRate = options.autoRate === true && options.market !== undefined;
@@ -324,10 +349,12 @@ export function createApp(options: AppOptions): Handler {
           viewKey,
           new Date(now()).toISOString(),
           codeHash === undefined ? undefined : { hash: codeHash, at: now() },
-          own ? { at: now(), caps: options.tabCaps ?? TAB_CAPS } : undefined,
+          own ? { at: now(), caps: options.tabCaps ?? TAB_CAPS, ...(body.once === true ? { once: true } : {}) } : undefined,
         ),
     );
-    return json({ group: state.group, head: state.head }, 201);
+    // the passkey that just signed this very genesis is its device's (TICK_SYNC), as for any entry (postEvent)
+    const device = body.link === true && options.ticks ? options.ticks.grant(state.group, state, event as unknown as SignedEvent) : null;
+    return json({ group: state.group, head: state.head, ...(device ? { device } : {}) }, 201);
   }
 
   /** The group from the path, authorised by x-view-key. Unknown group and wrong key look the same. */
@@ -380,6 +407,19 @@ export function createApp(options: AppOptions): Handler {
     if (!mainCurrencyWrites && isObject(event.body) && "main_currency" in event.body) {
       throw new HttpError(400, "main_currency is not switched on on this server", "bad_shape");
     }
+    // ARCHIVE_WRITES: and for a note that archives or reopens the group
+    if (!archiveWrites && isObject(event.body) && "archive" in event.body) {
+      throw new HttpError(400, "archiving is not switched on on this server", "bad_shape");
+    }
+    // REQUEST_WRITES: and for a note that asks someone to pay (or withdraws that)
+    if (!requestWrites && isObject(event.body) && "request" in event.body) {
+      throw new HttpError(400, "payment requests are not switched on on this server", "bad_shape");
+    }
+    // PAY_TO_WRITES: and for ways to be paid, and a payment that says how it was paid
+    if (!payToWrites && event.type === "pay_to") throw new HttpError(400, "ways to pay are not switched on on this server", "bad_shape");
+    if (!payToWrites && isObject(event.body) && "via" in event.body) {
+      throw new HttpError(400, "how a payment was made (via) is not switched on on this server", "bad_shape");
+    }
     // TAB_WRITES: and for closing a tab (a tab already stored keeps working otherwise)
     if (!tabWrites && event.type === "close") throw new HttpError(400, "closing a tab is not switched on on this server", "bad_shape");
     if (!isObject(event.sig) || event.sig.alg !== "webauthn") {
@@ -401,11 +441,19 @@ export function createApp(options: AppOptions): Handler {
             { ...(linkProof !== undefined ? { linkProof } : {}), ...(tabWrites ? { tabCoverage: true } : {}) },
           ),
       );
-      return json({ head: state.head });
+      // TICK_SYNC: the passkey that signed this new entry proves the device it came from, if that device asks
+      const device = body.link === true && options.ticks ? options.ticks.grant(group, state, { actor: event.actor, sig: event.sig }) : null;
+      return json({ head: state.head, ...(device ? { device } : {}) });
     } catch (error) {
       if (error instanceof StaleError) return json({ error: "stale", head: error.head }, 409);
       throw error;
     }
+  }
+
+  /** What the server found on chain for the group's crypto payments (CHAIN_LOOKUP), behind the view key. */
+  async function onchainRoute(request: Request, group: string): Promise<Response> {
+    viewAuth(request, group);
+    return json({ checks: await options.chain!.view(group) });
   }
 
   /** The phone-notification routes (push.ts): the view key opens them, as it opens the group's reads. */
@@ -418,6 +466,36 @@ export function createApp(options: AppOptions): Handler {
       return json(action === "unsubscribe" ? pusher.unsubscribe(group, body) : pusher.check(group, body));
     } catch (error) {
       if (error instanceof PushError) return json({ error: error.message }, error.status);
+      throw error;
+    }
+  }
+
+  async function ticksRoute(request: Request, group: string, action: "challenge" | "link" | "get" | "put"): Promise<Response> {
+    const ticks = options.ticks!;
+    viewAuth(request, group);
+    try {
+      if (action === "challenge") return json(ticks.challenge(group));
+      if (action === "link") return json(await ticks.link(group, await readJson(request)), 201);
+      const token = request.headers.get("x-tick-token");
+      if (action === "get") return json(await ticks.get(group, token));
+      return json(await ticks.put(group, token, await readJson(request)));
+    } catch (error) {
+      if (error instanceof TickError) return json({ error: error.message, ...(error.body ?? {}) }, error.status);
+      throw error;
+    }
+  }
+
+  /**
+   * GET /api/g/:g/my-tabs, x-view-key and x-tick-token (TICK_SYNC and MEMBER_TABS): every tab of the person this device
+   * was linked for with their passkey, with its link: a tab started in one browser is on the start page of the others.
+   */
+  async function myTabs(request: Request, group: string): Promise<Response> {
+    viewAuth(request, group);
+    try {
+      const { member, pkh } = await options.ticks!.person(group, request.headers.get("x-tick-token"));
+      return json({ member, tabs: await store.tabsOf(pkh) }, 200, { "cache-control": "no-store" });
+    } catch (error) {
+      if (error instanceof TickError) return json({ error: error.message }, error.status);
       throw error;
     }
   }
@@ -477,6 +555,10 @@ export function createApp(options: AppOptions): Handler {
         unverified,
         saidByWrites,
         mainCurrencyWrites,
+        archiveWrites,
+        requestWrites,
+        payToWrites,
+        ...(options.chain ? { chain: options.chain } : {}),
         notify: options.pusher !== undefined,
         ...(options.market ? { market: options.market } : {}),
         autoRate,
@@ -536,13 +618,44 @@ export function createApp(options: AppOptions): Handler {
 
   // ------------------------------------------------------------ static
 
-  async function serveFile(file: string, type: string, cache: string): Promise<Response> {
+  async function serveFile(file: string, type: string, cache: string, extra: Record<string, string> = {}): Promise<Response> {
     try {
       const body = await readFile(join(webRoot, file));
-      return new Response(body, { status: 200, headers: { "content-type": type, "cache-control": cache } });
+      return new Response(body, { status: 200, headers: { "content-type": type, "cache-control": cache, ...extra } });
     } catch {
       return json({ error: "not found" }, 404);
     }
+  }
+
+  /**
+   * The page's own script and styles go out as one set: the page names them with a fingerprint of this build
+   * (`/app.css?v=<build>`), and the phone's service worker keeps each by that full name. A page kept on the phone then
+   * loads its own build's files, and a fresh page fetches the fresh ones: never a new script with old styles (on a
+   * slow network the worker used to take whichever copy came first, file by file). Recomputed when a file changes.
+   */
+  const BUILT = ["dist/app.js", "app.css", "notify.css"] as const;
+  let built: { key: string; v: string } | null = null;
+  async function buildVersion(): Promise<string> {
+    const times = await Promise.all(BUILT.map((f) => stat(join(webRoot, f)).then((s) => `${s.size}:${s.mtimeMs}`, () => "-")));
+    const key = times.join("|");
+    if (built?.key === key) return built.v;
+    const parts = await Promise.all(BUILT.map((f) => readFile(join(webRoot, f)).catch(() => new Uint8Array())));
+    const all = new Uint8Array(parts.reduce((n, p) => n + p.length + 1, 0));
+    let at = 0;
+    for (const p of parts) {
+      all.set(p, at);
+      at += p.length + 1;
+    }
+    built = { key, v: b64(await sha256(all)).slice(0, 12) };
+    return built.v;
+  }
+
+  /** app.js, app.css, notify.css: kept for good by the phone when asked under this build's name, checked each time
+   * otherwise (an older page, or a page from before the build name). The answer says which build it is. */
+  async function serveBuilt(request: Request, file: (typeof BUILT)[number], type: string): Promise<Response> {
+    const v = await buildVersion();
+    const asked = new URL(request.url).searchParams.get("v");
+    return serveFile(file, type, asked === v ? "public, max-age=31536000, immutable" : "no-cache", { "x-chit-build": v });
   }
 
   /**
@@ -551,7 +664,12 @@ export function createApp(options: AppOptions): Handler {
    */
   async function serveShell(): Promise<Response> {
     try {
-      const html = (await readFile(join(webRoot, "index.html"), "utf8")).replaceAll('content="/icon-512.png"', `content="${publicOrigin}/icon-512.png"`);
+      const v = await buildVersion();
+      const html = (await readFile(join(webRoot, "index.html"), "utf8"))
+        .replaceAll('content="/icon-512.png"', `content="${publicOrigin}/icon-512.png"`)
+        .replace('href="/app.css"', `href="/app.css?v=${v}"`)
+        .replace('href="/notify.css"', `href="/notify.css?v=${v}"`)
+        .replace('src="/app.js"', `src="/app.js?v=${v}"`);
       return new Response(html, { status: 200, headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" } });
     } catch {
       return json({ error: "not found" }, 404);
@@ -616,6 +734,12 @@ export function createApp(options: AppOptions): Handler {
               said_by: saidByWrites,
               link_reuse: linkReuse,
               main_currency: mainCurrencyWrites,
+              // only while on: with the switch off the answer is exactly what it always was
+              ...(archiveWrites ? { archive: true } : {}),
+              ...(requestWrites ? { request: true } : {}),
+              ...(payToWrites ? { pay_to: true } : {}),
+              ...(options.chain ? { chain_lookup: true } : {}),
+              ...(options.ticks ? { tick_sync: true } : {}),
               auto_rate: autoRate,
               market: options.market !== undefined,
               // phone notifications: the VAPID public key; absent = off (as from an older server)
@@ -648,6 +772,28 @@ export function createApp(options: AppOptions): Handler {
       if (method === "DELETE") return { name: "api.push.delete", run: () => pushRoute(request, group, "unsubscribe") };
       return notAllowed("api.push", "POST, DELETE");
     }
+    const tick = /^\/api\/g\/([^/]+)\/ticks(?:\/(challenge|link))?$/.exec(path);
+    if (tick) {
+      if (!options.ticks) return { name: "notfound", run: () => json({ error: "not found" }, 404) };
+      const group = tick[1]!;
+      const sub = tick[2] as "challenge" | "link" | undefined;
+      if (sub) return method === "POST" ? { name: `api.ticks.${sub}`, run: () => ticksRoute(request, group, sub) } : notAllowed(`api.ticks.${sub}`, "POST");
+      if (read) return { name: "api.ticks.get", run: () => ticksRoute(request, group, "get") };
+      if (method === "PUT") return { name: "api.ticks.put", run: () => ticksRoute(request, group, "put") };
+      return notAllowed("api.ticks", "GET, PUT");
+    }
+    const mine = /^\/api\/g\/([^/]+)\/my-tabs$/.exec(path);
+    if (mine) {
+      if (!options.ticks || !memberTabs) return { name: "notfound", run: () => json({ error: "not found" }, 404) };
+      const group = mine[1]!;
+      return read ? { name: "api.mytabs.get", run: () => myTabs(request, group) } : notAllowed("api.mytabs", "GET");
+    }
+    const onchain = /^\/api\/g\/([^/]+)\/onchain$/.exec(path);
+    if (onchain) {
+      if (!options.chain) return { name: "notfound", run: () => json({ error: "not found" }, 404) };
+      const group = onchain[1]!;
+      return read ? { name: "api.onchain.get", run: () => onchainRoute(request, group) } : notAllowed("api.onchain", "GET");
+    }
     const continued = /^\/api\/g\/([^/]+)\/continued$/.exec(path);
     if (continued) {
       const group = continued[1]!;
@@ -664,7 +810,7 @@ export function createApp(options: AppOptions): Handler {
       return read ? { name: "static.html", run: () => serveShell() } : notAllowed("static", "GET, HEAD");
     }
     if (path === "/app.js") {
-      return read ? { name: "static.js", run: () => serveFile("dist/app.js", "text/javascript; charset=utf-8", "no-cache") } : notAllowed("static", "GET, HEAD");
+      return read ? { name: "static.js", run: () => serveBuilt(request, "dist/app.js", "text/javascript; charset=utf-8") } : notAllowed("static", "GET, HEAD");
     }
     const asset = ASSETS[path];
     if (asset) {
@@ -680,10 +826,10 @@ export function createApp(options: AppOptions): Handler {
       return read ? { name: "static.sw", run: () => serveFile("sw.js", "text/javascript; charset=utf-8", "no-cache") } : notAllowed("static", "GET, HEAD");
     }
     if (path === "/app.css") {
-      return read ? { name: "static.css", run: () => serveFile("app.css", "text/css; charset=utf-8", "no-cache") } : notAllowed("static", "GET, HEAD");
+      return read ? { name: "static.css", run: () => serveBuilt(request, "app.css", "text/css; charset=utf-8") } : notAllowed("static", "GET, HEAD");
     }
     if (path === "/notify.css") {
-      return read ? { name: "static.css", run: () => serveFile("notify.css", "text/css; charset=utf-8", "no-cache") } : notAllowed("static", "GET, HEAD");
+      return read ? { name: "static.css", run: () => serveBuilt(request, "notify.css", "text/css; charset=utf-8") } : notAllowed("static", "GET, HEAD");
     }
     return { name: "notfound", run: () => json({ error: "not found" }, 404) };
   }
@@ -707,6 +853,8 @@ export function createApp(options: AppOptions): Handler {
         response = json({ error: "not found" }, 404);
       } else if (error instanceof CreateCodeError) {
         response = json({ error: "unauthorized" }, 401);
+      } else if (error instanceof HaveTabError) {
+        response = json({ error: error.message, code: "have_tab", tabs: error.tabs }, 409, { "cache-control": "no-store" });
       } else if (error instanceof TabStartError) {
         const code = error.kind === "limit" ? "rate_limited" : error.kind === "used" ? "already_continued" : "not_eligible";
         response = json({ error: error.message, code }, error.kind === "limit" ? 429 : error.kind === "used" ? 409 : 403);

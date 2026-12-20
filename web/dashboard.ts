@@ -1,15 +1,33 @@
 // /g/<group>#<view key>: the verified dashboard.
 import { rateText } from "../src/core/show.ts";
-import type { Currency, EventBodyOf, MemberId, Net, SignedEvent, State, Transfer, UnsignedEvent, Voided } from "../src/core/types.ts";
+import type { CryptoWay, Currency, EventBodyOf, Member, MemberId, Net, OpenRequest, PayVia, PayWay, Share, SignedEvent, State, Transfer, UnsignedEvent } from "../src/core/types.ts";
 import { applyEvent, groupFingerprint, ledgerFingerprint, membershipLog } from "../src/core/chain.ts";
-import { b64, nameKey, unb64 } from "../src/core/codec.ts";
+import { b64, canonical, nameKey, unb64 } from "../src/core/codec.ts";
 import { ed25519PublicKey } from "../src/core/crypto.ts";
-import { allConverted, autoFx, autoTarget, marketDays, notConverted, nothingConverts, viewIn, type DayTables, type MarketTable, type ViewIn } from "../src/core/convert.ts";
+import { allConverted, autoFx, autoTarget, marketDays, marketRate, notConverted, nothingConverts, viewIn, type DayTables, type MarketTable, type ViewIn } from "../src/core/convert.ts";
 import { dayRange } from "../src/core/show.ts";
 import { balances, cashLots, mainCurrencyOf, mergeNet, simplify } from "../src/core/ledger.ts";
-import { apportion, parseAmount } from "../src/core/money.ts";
+import { apportion, convertMinor, parseAmount } from "../src/core/money.ts";
+import {
+  CHANGED_WARN_DAYS,
+  CHANGE_STRIP_DAYS,
+  MAX_WAYS,
+  PAY_PAIRS,
+  checkWays,
+  ibanCompact,
+  ibanGrouped,
+  pairOf,
+  payNote,
+  revolutHandle,
+  txFromInput,
+  viaOf,
+  wayLabel,
+  wayProblem,
+  wayValue,
+} from "../src/core/payto.ts";
 import { KINDS } from "../src/core/kinds.ts";
-import { ApiError, StaleError, getConfig, getRates, getRatesWithin, linkInfo, postEvent } from "./api.ts";
+import { owedNow, requestBetween, requestsTo, sameSide, sideKey, sideOf, waysOf, type Owed } from "../src/core/requests.ts";
+import { ApiError, StaleError, TicksMovedError, UnlinkedError, getConfig, getOnchain, getRates, getRatesWithin, linkInfo, postEvent, tickChallenge, tickGet, tickLink, tickPut, type LinkedDevice, type OnchainCheck, type Undone } from "./api.ts";
 import {
   CONNECTOR_WARNING,
   type Kid,
@@ -34,7 +52,7 @@ import {
 } from "./dom.ts";
 import { GroupData, describeError } from "./groupdata.ts";
 import { addDays, cleanInput, connectorUrl, fileSlug, fmtBytes, fmtDate, fmtDay, fmtTime, joinUrl, laterIso, nextLinkLabel, nextParties, plural, revokeQuestion, seedFromConnectorLink, short } from "./links.ts";
-import { linkReuseProof, newEd25519Key, passkeyErrorMessage, passkeyProblem, pickPasskey, rememberLink, signWithPasskey } from "./passkey.ts";
+import { linkReuseProof, newEd25519Key, passkeyErrorMessage, passkeyProblem, pickPasskey, provePasskey, rememberLink, signWithPasskey } from "./passkey.ts";
 import {
   amountParts,
   andList,
@@ -59,6 +77,7 @@ import {
   partiesText,
   peopleList,
   sayName,
+  sideAt,
   tiles,
   transferList,
   verifiedBadge,
@@ -66,11 +85,13 @@ import {
   type MoneyCard,
   type RowCtx,
 } from "./render.ts";
-import { forgetLink, forgetMe, keepDay, keptDay, listGroups, loadGroup, loadLinks, rememberMyCurrency, saveGroup } from "./store.ts";
+import { dropOthersTicks, dropTicks, forgetLink, forgetMe, forgetTickLink, keepDay, keptDay, listAll, listGroups, loadGroup, loadLinks, rememberMyCurrency, saveGroup } from "./store.ts";
 import { notifyCard } from "./notify.ts";
 import { TabPanel, type TabHost } from "./tab.ts";
-import { SPLIT4, homeSummary, otherOf, split4, split4Label, standingText, tabMemo, type Split4 } from "./tab-view.ts";
-import { TICK_KEY, adoptTicks, compact, parseTicks, reconcile, seenLine, startTicks, tickAll, tickTargets, ticker, ticksText, undoTicks, withTicks, type TickRow, type Ticks } from "./ticks.ts";
+import { standLabel, viewCurrencies } from "./stats.ts";
+import { SPLIT4, choiceOf, homeSummary, otherOf, split4, split4Label, standingText, tabMemo, type Split4 } from "./tab-view.ts";
+import { SPLIT_MODES, amountText, shareWeight, splitByAmounts, splitByShares, stepShares, typedAmount, type SplitMode, type SplitRow } from "./split.ts";
+import { TICK_KEY, TICK_SYNC_KEY, adoptTicks, compact, mergeSynced, parseTicks, reconcile, seenLine, startTicks, tickAll, tickDelta, tickTargets, ticker, ticksText, undoTicks, unionTicks, withTicks, type TickRow, type Ticks } from "./ticks.ts";
 
 const HISTORY_PAGE = 30;
 /** a run of more than this many imported entries folds into one group */
@@ -107,16 +128,26 @@ function cleanCount(s: string): number {
   return cleanInput(s, true).length;
 }
 
-/** A typed amount as parseAmount reads it: "12,000" and "1,234.50" with thousands commas, "12,50" and "1.234,50" with a
- * decimal comma. Anything else goes through as typed, and parseAmount says plainly what is wrong with it. */
-function amountText(s: string): string {
-  const raw = s.trim().replace(/[\s  ']/g, "");
-  const comma = raw.lastIndexOf(",");
-  const dot = raw.lastIndexOf(".");
-  if (comma >= 0 && dot >= 0) return comma > dot ? raw.replace(/\./g, "").replace(",", ".") : raw.replace(/,/g, "");
-  if (comma >= 0) return /^\d{1,3}(,\d{3})+$/.test(raw) ? raw.replace(/,/g, "") : raw.replace(",", ".");
-  return raw;
+/** "0x4b1e…a07d": an address cut for a quiet line (the sheet shows it whole). */
+function shortAddr(s: string): string {
+  return s.length > 14 ? `${s.slice(0, 6)}…${s.slice(-4)}` : s;
 }
+
+/** "Base", "Ethereum": a network's name as people say it. */
+function netName(network: string): string {
+  return network.charAt(0).toUpperCase() + network.slice(1);
+}
+
+/** What the fold says about a way, as the page says it: "IBAN: the check digits don't match". */
+function wayText(problem: string): string {
+  return problem.replace(/^iban\b/, "IBAN").replace(/^bic\b/, "BIC").replace(/^revolut\b/, "Revolut").replace(/^name\b/, "Name");
+}
+
+/** The kinds the add form offers, in the picker's order: Revolut, IBAN, then every crypto pair (core/payto.ts). */
+const WAY_KINDS: ReadonlyArray<{ id: string; label: string }> = [{ id: "revolut", label: "Revolut" }, { id: "iban", label: "IBAN" }, ...PAY_PAIRS.map((p) => ({ id: p.id, label: p.label }))];
+
+/** per group: the `pay_to` seq whose change strip this phone has dismissed, per member ({"m1": 14}) */
+const PAY_SEEN_KEY = "chit:payto-seen:";
 
 /** A Date as the phone's own calendar day, "2026-12-09". */
 /** Said after a write that wanted the automatic rate but got no table in time (or none for that day). */
@@ -153,13 +184,35 @@ function runSpan(run: HistRow[]): string | null {
   return days[0] === days[days.length - 1] ? null : `${fmtDay(days[0]!)} → ${fmtDay(days[days.length - 1]!)}`;
 }
 
-/** Ticked rows grey out top to bottom, all of it within this (ms); each row's own fade is SETTLE_MS of it. */
-const SETTLE_TOTAL_MS = 380;
-const SETTLE_MS = 170;
+/** Ticked rows fade to grey where they are, all together (ms; app.css --settle-ms). */
+const SETTLE_MS = 260;
 /** how long "Ticked off 5 · Undo" stays (longer while a finger or the focus is on it) */
 const TOAST_MS = 6000;
 /** this phone has ticked something off once (any group): the first-use line under History's title is gone for good */
 const TICKED_ONCE_KEY = "chit:ticked-once";
+/** tick sync: a save goes this long after the last tap; an open page looks for other devices' ticks this often, until
+ * this long after the person last touched it */
+const TICK_PUSH_MS = 300;
+const TICK_PULL_MS = 15_000;
+const TICK_WATCH_MS = 10 * 60_000;
+/** what this device and the server last agreed on (web/dashboard.ts `synced`) */
+interface TickBase {
+  rev: number;
+  base: Ticks | null;
+  off: Undone[];
+}
+/** the Undos as kept in the browser's storage */
+function asUndone(v: unknown): Undone[] {
+  const ok = (u: unknown): u is Undone => {
+    const x = u as Partial<Undone> | null;
+    return !!x && typeof x.id === "string" && Array.isArray(x.rows) && x.rows.every((s) => Number.isSafeInteger(s));
+  };
+  return Array.isArray(v) ? v.filter(ok) : [];
+}
+const NO_TICKS: Ticks = { upTo: 0, holes: [], extra: [], head: 0 };
+/** History's look on this device: "colour" = everything in full colour (a recap), else seen rows in grey */
+const HISTORY_VIEW_KEY = "chit:history-view";
+
 
 /** The add form, built once per signed-in person; `refresh` brings its lists up to date without touching what is typed. */
 interface AddForm {
@@ -169,6 +222,8 @@ interface AddForm {
 }
 
 class PasskeyCancelled extends Error {}
+/** The way picked on the pay sheet is no longer on the payee's list (a newer record came in): back to the sheet. */
+class WaysChanged extends Error {}
 
 export interface DashOpts {
   data: GroupData;
@@ -193,6 +248,24 @@ const DAY_MS = 86_400_000;
 /** "Your assistant link stops working in N days" from this many days before */
 const LINK_WARN_DAYS = 14;
 
+/** A reminder sooner than this after the last ask is a double send: they were told just then (as chit_request_payment). */
+const REMIND_AFTER_MS = 10 * 60_000;
+
+/** "Ask to pay" open on one Settle up row (its pair: from side > to side): the buttons and status survive re-renders.
+ * `from`: the member the request names (on a party's row, one of them: the party is asked as one). */
+interface AskConfirm {
+  pair: string;
+  from: MemberId;
+  /** the side asked when the confirm opened ("m2+m3"), and the request open then: both checked again when signing */
+  side: string;
+  openSeq: number | null;
+  save: HTMLButtonElement;
+  withdraw: HTMLButtonElement;
+  close: HTMLButtonElement;
+  status: HTMLParagraphElement;
+  busy: boolean;
+}
+
 /** "Mark paid" open on one Settle up row (its key: currency, from, to): the buttons and status survive re-renders. */
 interface PayConfirm {
   key: string;
@@ -208,6 +281,37 @@ interface PayConfirm {
   /** who actually paid and who got it: a single member's side is that member; a party's side is the one picked
    * ("Who paid? Ben or Cy"), null until then */
   pick: { from: MemberId | null; to: MemberId | null };
+  /** opened with "Pay" (PAY_TO_WRITES): the payee's ways as chips, then the picked one's details to copy; `marking`
+   * once its Mark paid was tapped: the confirm then carries the way (a prefilled note, the transaction for crypto,
+   * and `via`, the way as it was shown) */
+  sheet?: { picked: PayPick | null; marking: boolean; note: HTMLInputElement; tx: HTMLInputElement };
+}
+
+/** One way of a payee (or of one person in a payee party) on the pay sheet. */
+interface PayPick {
+  key: string;
+  member: MemberId;
+  way: PayWay;
+}
+
+/** The Group tab's "Ways to pay me": the list as it will be signed, and the add form's controls (made once, so what
+ * is typed survives a redraw). */
+interface PayToForm {
+  /** the saved list with this visit's adds and removes; `dirty` until saved or undone */
+  draft: PayWay[];
+  dirty: boolean;
+  adding: boolean;
+  /** "revolut", "iban" or a pair's id ("usdc-base") */
+  kind: string;
+  handle: HTMLInputElement;
+  iban: HTMLInputElement;
+  name: HTMLInputElement;
+  bic: HTMLInputElement;
+  address: HTMLInputElement;
+  add: HTMLButtonElement;
+  save: HTMLButtonElement;
+  addStatus: HTMLElement;
+  status: HTMLElement;
 }
 
 /** The main currency's picker on the Group tab: open or not, and its controls (the field holds what Save signs). */
@@ -220,6 +324,11 @@ interface MainPick {
 }
 
 /** The confirm's save is running (its button is disabled then, but also while a pick is missing). */
+/** "Revolut, IBAN or USDC on Base" */
+function orList(xs: string[]): string {
+  return xs.length <= 1 ? (xs[0] ?? "") : `${xs.slice(0, -1).join(", ")} or ${xs[xs.length - 1]}`;
+}
+
 function payBusy(p: PayConfirm): boolean {
   return p.save.getAttribute("aria-busy") === "true";
 }
@@ -313,7 +422,10 @@ class Dashboard {
   private readonly welcomeEl = h("div", "welcome-host");
   private readonly mineEl = h("section", "sec sub mine-sec");
   private readonly mineActions = h("div", "mine-actions");
-  private readonly adminEl = h("section", "sec sub admin-sec");
+  /** the last row of Members, for the admin: "Invite someone", a name and a button once opened */
+  private readonly adminEl = h("div", "invite-slot");
+  /** the list alone is drawn again on new records: the invite row under it keeps its typed name and the cursor */
+  private readonly memberList = h("div", null);
   private readonly notesEl = h("section", "sec notes-sec");
   /** the check codes under the badge are open (kept across re-renders of the header) */
   private codesOpen = false;
@@ -354,11 +466,12 @@ class Dashboard {
   /** said politely to screen readers: "Ticked off 5", "Undone" */
   private readonly tickLive = h("p", { class: "sr", attrs: { role: "status", "aria-live": "polite" } });
   private readonly toastText = h("p", "tt-main");
+  private readonly toastSub = h("p", "tt-sub", "Only you see your ticks");
   private readonly toastUndo = button("Undo", "btn tt-undo");
   private readonly toast = h(
     "div",
     { class: "tick-toast", attrs: { hidden: "" } },
-    h("div", "tt-text", this.toastText, h("p", "tt-sub", "Only you see your ticks")),
+    h("div", "tt-text", this.toastText, this.toastSub),
     this.toastUndo,
   );
   /** the group check code for the head it was computed for (async: sha256) */
@@ -378,9 +491,26 @@ class Dashboard {
     this.data = data;
     // what the server allows (LINK_REUSE: the "Use my existing link here too" card; MAIN_CURRENCY_WRITES: the main
     // currency's Change button; AUTO_RATE: the add form and Mark paid record the day's market rate); off until it answers
+    this.askConfig();
+  }
+
+  /** the server answered what it allows; opened offline, it is asked again once the connection is back */
+  private configReached = false;
+  private askConfig(): void {
     void getConfig().then((c) => {
-      if (c.link_reuse === this.linkReuseOn && c.main_currency === this.mainCurOn && c.auto_rate === this.autoRateOn && c.market === this.marketOn && c.tabs === this.tabsOn) return;
+      if (this.configReached) return;
+      this.configReached = c.reached;
+      // CHAIN_LOOKUP: what the server found on chain for crypto payments, asked once now (then while worth it)
+      if (c.chain_lookup && !this.chainOn) {
+        this.chainOn = true;
+        void this.loadChecks();
+      }
+      if (c.link_reuse === this.linkReuseOn && c.main_currency === this.mainCurOn && c.archive === this.archiveOn && c.request === this.requestOn && c.pay_to === this.payToOn && c.auto_rate === this.autoRateOn && c.market === this.marketOn && c.tabs === this.tabsOn && c.tick_sync === this.tickSyncOn) return;
       this.tabsOn = c.tabs;
+      this.archiveOn = c.archive;
+      this.requestOn = c.request;
+      this.tickSyncOn = c.tick_sync;
+      this.payToOn = c.pay_to;
       this.linkReuseOn = c.link_reuse;
       this.mainCurOn = c.main_currency;
       this.autoRateOn = c.auto_rate;
@@ -391,8 +521,40 @@ class Dashboard {
 
   /** The server records the day's market rate on a new entry with none (AUTO_RATE): the page does the same. */
   private autoRateOn = false;
+  /** The server looks crypto payments up on chain (CHAIN_LOOKUP): what it found, by payment seq. */
+  private chainOn = false;
+  private checks = new Map<number, OnchainCheck>();
+  private checksJson = "";
+  private chainTimer: ReturnType<typeof setTimeout> | null = null;
+  private chainBusy = false;
+  /** The server takes archiving (ARCHIVE_WRITES): the suggestion, Archive and Reopen. Until it answers: off. */
+  private archiveOn = false;
+  /** History and Balances: "All settled up · Archive" when the group looks over, or the line that says it is archived */
+  private readonly archEl = h("section", "arch-slot");
+  /** the Group tab's Archive card: archive this group (with a confirm), or reopen it */
+  private readonly archRowEl = h("section", "sec sub arch-sec");
+  private archConfirm = false;
+  private readonly archStatus = statusLine();
+  private readonly archRowStatus = statusLine();
+  /** The server takes ways to be paid and how a payment was made (PAY_TO_WRITES): the Group tab's "Ways to pay me" and
+   * Settle up's Pay. Until it answers: off. What is recorded already is read either way. */
+  private payToOn = false;
+  /** the Group tab's "Ways to pay me" card */
+  private readonly payToEl = h("section", "sec sub pt-sec");
+  private ptForm: PayToForm | null = null;
+  /** History and Balances: "Ana changed their payment details on 22 Dec ...", for a week, until Got it */
+  private readonly payStripEl = h("section", "pt-slot");
   /** The server has market rates at all (MARKET_RATES not off). Until /api/config answers: not asked for. */
   private marketOn = false;
+  /** The server takes payment requests (REQUEST_WRITES): Settle up's "Ask to pay". Until it answers: off. A request
+   * made already is shown to the side it asks either way. */
+  private requestOn = false;
+  /** History and Balances: "Ana asks you to pay 20.00 USD", one card per open request to the person signed in here */
+  private readonly reqEl = h("section", "rq-slot");
+  /** the "Ask to pay" confirm open on a Settle up row (one at a time) */
+  private ask: AskConfirm | null = null;
+  /** a request's card opened to its ways (when Settle up has no single row for its figure), and the way picked */
+  private rqPay: { seq: number; pick: PayPick | null } | null = null;
 
   /** The server lets a person add the connector link they already use to this group (LINK_REUSE). */
   private linkReuseOn = false;
@@ -475,7 +637,10 @@ class Dashboard {
           }),
         );
       }
-      if (changed && this.data.state) this.renderMoney(this.data.state);
+      if (changed && this.data.state) {
+        this.renderMoney(this.data.state);
+        this.renderRequests(this.data.state); // a request's figure is in the main currency too
+      }
       after?.();
     })();
   }
@@ -545,13 +710,14 @@ class Dashboard {
     if (welcome) this.welcomeEl.appendChild(welcome);
     if (tabWelcome && this.tabUi) this.welcomeEl.appendChild(tabWelcome(this.tabHost()));
     // phone: one column in this order; wide screens: money on the left, history on the right (CSS grid areas)
-    if (this.tabUi) replaceKids(this.groupEl, h("h2", null, "Settings"), h("div", "group-grid", this.tabSetEl, this.membersEl, this.mainCurEl, this.mineEl, this.recordEl, this.tabEndEl));
-    else replaceKids(this.groupEl, h("h2", null, "Group"), h("div", "group-grid", this.mainCurEl, this.membersEl, this.adminEl, this.mineEl, this.recordEl));
+    if (this.tabUi) replaceKids(this.groupEl, h("h2", null, "Settings"), h("div", "group-grid", this.tabSetEl, this.membersEl, this.mainCurEl, this.mineEl, this.payToEl, this.recordEl, this.tabEndEl));
+    else replaceKids(this.groupEl, h("h2", null, "Group"), h("div", "group-grid", this.mainCurEl, this.membersEl, this.mineEl, this.payToEl, this.recordEl, this.archRowEl));
     // phone notifications (web/notify.ts): shown only when the server has them; opens a tapped notification's entry
     const toEntry = (seq: number) => void this.refresh().then(() => this.jump(seq));
     this.mineEl.before(notifyCard({ group: this.data.group, viewKey: this.data.viewKey, state: () => this.data.state, place: "group", onMe: () => ((this.mineBuiltFor = null), this.render()), jump: toEntry, toGroup: () => this.setTab("group") }));
+    const ask = notifyCard({ group: this.data.group, viewKey: this.data.viewKey, state: () => this.data.state, place: "ask", onMe: () => ((this.mineBuiltFor = null), this.render()), toGroup: () => this.setTab("group") });
     for (const el of [this.settleEl, this.balancesEl, this.cashEl]) el.dataset.panel = "money";
-    for (const el of [this.historyEl, this.notesEl]) el.dataset.panel = "history";
+    for (const el of [this.addEl, this.historyEl, this.notesEl]) el.dataset.panel = "history"; // adding belongs to the list, not to who owes whom
     this.groupEl.dataset.panel = "group";
     replaceKids(
       this.tabsEl,
@@ -573,8 +739,11 @@ class Dashboard {
       this.banner,
       this.welcomeEl,
       this.tabsEl,
-      this.addEl,
-      h("div", "dash-grid", this.settleEl, this.balancesEl, this.cashEl, this.historyEl, this.notesEl),
+      ask,
+      this.archEl,
+      this.payStripEl,
+      this.reqEl,
+      h("div", "dash-grid", this.settleEl, this.balancesEl, this.cashEl, h("div", "history-col", this.addEl, this.historyEl), this.notesEl),
       this.groupEl,
       this.footEl,
       this.fab,
@@ -588,19 +757,40 @@ class Dashboard {
     this.render();
     if (this.fabWired) return; // "Try again" after a failed load: the listeners are there already
     this.fabWired = true;
-    const onFocus = () => this.autoPull();
+    const onFocus = () => {
+      this.autoPull();
+      void this.pullTicks();
+    };
     window.addEventListener("focus", onFocus);
     document.addEventListener("visibilitychange", () => {
-      if (document.visibilityState === "visible") this.autoPull();
-      else this.leaveSeen();
+      if (document.visibilityState === "visible") {
+        this.autoPull();
+        void this.pullTicks(true);
+        void this.loadChecks();
+      } else {
+        this.leaveSeen();
+        this.flushTicks();
+      }
       this.histTick();
     });
-    window.addEventListener("pagehide", () => this.leaveSeen());
+    window.addEventListener("pagehide", () => {
+      this.leaveSeen();
+      this.flushTicks();
+    });
+    this.watchTicks();
     // ticks made in another tab of this browser: take them over
     window.addEventListener("storage", (e) => {
       if (e.key !== this.tickKey()) return;
-      const t = parseTicks(e.newValue);
       const st = this.data.state;
+      if (e.newValue === null) {
+        // another tab's "Not you? Unlink": the person's ticks went with them, here too
+        this.ticks = null;
+        this.synced = null;
+        this.tickUndo = null;
+        if (st) this.render();
+        return;
+      }
+      const t = parseTicks(e.newValue);
       if (!t || !st) return;
       this.ticks = this.ticks ? adoptTicks(t, this.ticks, this.tickRows(st).map((r) => r.seq)) : t;
       this.renderHistory(st);
@@ -803,8 +993,10 @@ class Dashboard {
         throw new Error(`This can't be recorded: ${describeError(err)}`);
       }
       step("Saving…");
+      let device: LinkedDevice | null = null;
       try {
-        await postEvent(this.data.group, this.data.viewKey, signed, linkProof);
+        // this very passkey check links the device too, if it isn't yet (TICK_SYNC): no second Face ID for the ticks
+        device = (await postEvent(this.data.group, this.data.viewKey, signed, { ...(linkProof === undefined ? {} : { linkProof }), link: !this.tickToken() || !this.tokenWorks })).device;
       } catch (err) {
         if (err instanceof StaleError) {
           this.data.lastPull = 0;
@@ -819,6 +1011,7 @@ class Dashboard {
         if (!seen || seen.fp === this.gfp.fp) this.gfpAck = true;
       }
       this.data.adoptOwn(signed, next);
+      if (device && this.me()?.cred === me.cred) this.takeLink(device, me.cred, false);
       this.render();
       return signed;
     } finally {
@@ -829,6 +1022,11 @@ class Dashboard {
   // ---------------------------------------------------------------- render
 
   private render(): void {
+    this.borrowLink();
+    if (!this.tickPulled && this.data.state && this.tickToken()) {
+      this.tickPulled = true;
+      void this.pullTicks(true);
+    }
     this.renderTop();
     const st = this.data.state;
     if (!st) {
@@ -849,10 +1047,54 @@ class Dashboard {
     this.renderMine(st);
     this.renderAdmin(st);
     this.renderTabParts(st);
+    this.renderArchive(st);
+    this.renderPayTo(st);
+    this.renderPayStrip(st);
+    this.renderRequests(st);
     this.renderRecord(st);
     this.renderFoot();
     this.renderTabs(st);
     this.histTick(); // new rows while History is on screen: looked at too, after the same pause
+    if (this.chainWanted(st)) this.chainSoon(2000); // a crypto payment just recorded: its lookup has started
+  }
+
+  // ---------------------------------------------------------------- found on chain (CHAIN_LOOKUP)
+
+  /** A crypto payment under 2 h old whose lookup may still change (none yet, looking, pending, seen). */
+  private chainWanted(st: State): boolean {
+    if (!this.chainOn) return false;
+    const now = Date.now();
+    return st.entries.some((e) => {
+      if (e.kind !== "payment" || e.voided || e.body.via?.kind !== "crypto" || now - Date.parse(e.ts) > 2 * 3_600_000) return false;
+      const c = this.checks.get(e.seq);
+      return !c || c.state === "looking" || c.state === "pending" || c.state === "seen";
+    });
+  }
+
+  private chainSoon(ms: number): void {
+    if (!this.chainOn || this.chainTimer) return;
+    this.chainTimer = setTimeout(() => {
+      this.chainTimer = null;
+      void this.loadChecks();
+    }, ms);
+  }
+
+  /** Asks what the server found (every 15 s while worth it, only while the page is on screen). */
+  private async loadChecks(): Promise<void> {
+    if (!this.chainOn || this.chainBusy || document.visibilityState !== "visible") return;
+    this.chainBusy = true;
+    try {
+      const list = await getOnchain(this.data.group, this.data.viewKey);
+      const json = list ? JSON.stringify(list) : this.checksJson;
+      if (list && json !== this.checksJson) {
+        this.checksJson = json;
+        this.checks = new Map(list.map((c) => [c.seq, c]));
+        if (this.data.state) this.renderHistory(this.data.state);
+      }
+    } finally {
+      this.chainBusy = false;
+    }
+    if (this.data.state && this.chainWanted(this.data.state)) this.chainSoon(15_000);
   }
 
   // ---------------------------------------------------------------- sealed by / logged by assistant
@@ -886,13 +1128,17 @@ class Dashboard {
       btn,
       status,
       async (step) => {
+        const by = this.me()?.cred;
         const ev = await this.sign(() => ({ type: "confirm", body: {} }), step);
         const st = this.data.state;
-        if (st && this.ticks) {
+        // (someone else may have signed in on this browser while it was saved: their ticks are theirs)
+        if (st && this.ticks && this.me()?.cred === by) {
           this.syncTicks(st);
           this.ticks = tickAll(this.ticks, st.head.seq);
           this.saveTicks(this.ticks);
+          this.noteTicked(this.tickRows(st).map((r) => r.seq));
           this.tickedOnce();
+          this.ownTicks();
           this.tickUndo = null;
           this.renderHistory(st);
         }
@@ -1224,16 +1470,7 @@ class Dashboard {
       // the leading currency's number, never "the biggest digits": 30,250 CLP is not more than 1,000 USD
       const top = mine.find((x) => x.c.cur === lead) ?? mine[0]!;
       const k = top.k!;
-      const self = sayName(st, k, me);
-      let label: string;
-      if (top.a > 0) {
-        const from = top.c.transfers.filter((t) => t.to === k).map((t) => t.from);
-        const plural_ = from.length > 1 || from.some(isParty);
-        label = from.length ? `${capital(andList(from.map((f) => sayName(st, f, me))))} ${plural_ ? "owe" : "owes"} ${self}` : `${capital(self)} get back`;
-      } else {
-        const to = top.c.transfers.filter((t) => t.from === k).map((t) => sayName(st, t.to, me));
-        label = to.length ? `${capital(self)} owe ${andList(to)}` : `${capital(self)} owe`;
-      }
+      const label = standLabel(st, me, k, top.a, top.c.transfers);
       const rest = mine.length - 1;
       const sub = rest ? `Plus ${rest} more ${rest === 1 ? "currency" : "currencies"} in the tiles below.` : everyIn(top.c);
       return { label, amount: { a: Math.abs(top.a), cur: top.c.cur }, sub };
@@ -1258,13 +1495,32 @@ class Dashboard {
     this.renderBalances(st, v, me);
   }
 
-  /** "Add an expense" by hand: a short form, signed with this person's passkey like a note. An equal split between
-   * the people picked; anything finer goes through the assistant. Built once per signed-in person; later renders
+  /** "Add an expense" by hand: a short form, signed with this person's passkey like a note. Split evenly between the
+   * people picked, by shares or by exact amounts (web/split.ts); a receipt with items goes through the assistant. Built once per signed-in person; later renders
    * only refresh its lists in place, so a refresh never wipes what is being typed. */
   private readonly addEl = h("section", "sec add-sec");
   private addFor: MemberId | null | undefined = undefined;
+  /** what the add slot shows: a member's form (their id), "This is me" ("?"), or nothing ("") */
+  private addKey: string | undefined = undefined;
+
+  /** History on a device that doesn't know the person: adding (and their ticks) starts with one passkey check. */
+  private meCard(): HTMLElement {
+    const status = statusLine();
+    const btn = button("This is me: use my passkey", "btn primary", "key");
+    btn.addEventListener("click", () => {
+      void runBusy(btn, status, (step) => this.thisIsMe(step), (err) => describeError(err));
+    });
+    return h(
+      "div",
+      "card me-card",
+      h("p", "me-t", "Add expenses here too"),
+      h("p", "muted", this.tickSyncOn ? "This device doesn't know you yet. One Face ID with your Chit passkey, and what you ticked off on your other devices comes along." : "This device doesn't know you yet. One Face ID with your Chit passkey."),
+      btn,
+      status,
+    );
+  }
   private addForm: AddForm | null = null;
-  /** phones: the round "+" that opens the add form from Balances or History */
+  /** phones: the round "+" on History, once its add card is scrolled away */
   private readonly fab = h(
     "button",
     { class: "fab", attrs: { type: "button", "aria-label": "Add an expense", title: "Add an expense", hidden: "" }, onclick: () => this.openAdd() },
@@ -1272,12 +1528,14 @@ class Dashboard {
   );
 
   private renderAdd(st: State): void {
-    // a closed tab takes nothing more: no form
+    // a closed tab takes nothing more: no form. A device that doesn't know the person yet: "This is me" in its place
     const me = st.closed ? null : (this.me()?.member ?? null);
-    if (me !== this.addFor) {
+    const key = me ?? (st.closed || !st.members.some((m) => m.passkey && m.removed_seq === null) ? "" : this.tickSyncOn ? "?sync" : "?");
+    if (key !== this.addKey) {
+      this.addKey = key;
       this.addFor = me;
       this.addForm = me ? this.buildAdd(me) : null;
-      replaceKids(this.addEl, this.addForm?.det ?? null);
+      replaceKids(this.addEl, this.addForm?.det ?? (key.startsWith("?") ? this.meCard() : null));
       this.root.classList.remove("adding");
       this.fab.hidden = !this.addForm;
     }
@@ -1295,12 +1553,12 @@ class Dashboard {
     return this.mainCur(st) || (this.currencies(st)[0] ?? "");
   }
 
-  /** Open the add form where the person is (History or Balances; from Group, History), bring it into view, the cursor
-   * in "What was it?". */
+  /** Open the add form at the top of History (from another tab, History opens; wide screens show it beside Balances
+   * already), bring it into view, the cursor in "What was it?". */
   private openAdd(): void {
     const f = this.addForm;
     if (!f) return;
-    if (this.tab === "group") this.setTab("history");
+    if (this.tab === "group" || (this.tab === "money" && !this.wide?.matches)) this.setTab("history");
     f.det.open = true;
     f.desc.focus({ preventScroll: true });
     this.addEl.scrollIntoView({ behavior: motion(), block: "start" });
@@ -1365,28 +1623,39 @@ class Dashboard {
       summarize();
     });
     const each = h("p", { class: "add-each", attrs: { "aria-live": "polite" } });
+    // not evenly: a row per person, with shares (− 2 +, what they come to under the name) or an exact amount
+    let mode: SplitMode = "even";
+    const typed: Record<"shares" | "amounts", Map<MemberId, string>> = { shares: new Map(), amounts: new Map() };
+    const modeSeg = h(
+      "div",
+      { class: "seg split-mode", attrs: { id: "add-mode", role: "group", "aria-labelledby": "add-split-l" } },
+      ...SPLIT_MODES.map(([v, label]) => h("button", { class: "seg-btn", attrs: { type: "button", "data-mode": v, "aria-pressed": String(v === mode) }, onclick: () => setMode(v) }, label)),
+    );
+    const rowsEl = h("div", { class: "sp-rows", attrs: { id: "add-rows", role: "group", "aria-labelledby": "add-split-l", hidden: "" } });
+    const otherWay = h("button", { class: "linkish small", attrs: { type: "button", id: "add-other-way" }, onclick: () => setMode("shares") }, "Split by shares or amounts");
     // AUTO_RATE: what it comes to in the main currency at the day's market rate, before signing
     const autoEl = h("p", { class: "add-auto", attrs: { id: "add-auto", "aria-live": "polite" } });
     const moreSum = h("span", "more-sum");
-    const splitField = h("div", "field", h("span", { class: "field-l", attrs: { id: "add-split-l" } }, "Split with"), chips, each, h("p", "add-hint", "Uneven, or a receipt with items? Tell your assistant."));
+    const splitField = h("div", "field split-field", h("div", "split-head", h("span", { class: "field-l", attrs: { id: "add-split-l" } }, "Split"), modeSeg), chips, rowsEl, each, h("p", "add-hint", "A receipt with items? Tell your assistant."));
     const payerField = h("label", { class: "field", attrs: { for: "add-payer" } }, h("span", null, "Paid by"), h("span", "sel", payer));
     // the four choices sit right under the amount (no fold to open); the split's line goes with them
-    const seg4Field = h("div", { class: "field split4-field", attrs: { hidden: "" } }, seg4);
+    const seg4Field = h("div", { class: "field split4-field", attrs: { hidden: "" } }, seg4, otherWay);
+    const moreBody = h(
+      "div",
+      "more-body",
+      h(
+        "div",
+        "add-row",
+        h("label", { class: "field", attrs: { for: "add-day" } }, h("span", null, "Day"), dayBox),
+        h("label", { class: "field", attrs: { for: "add-kind" } }, h("span", null, "Category"), h("span", "sel", kind)),
+      ),
+      splitField,
+    );
     const more = h(
       "details",
       "add-more",
       h("summary", null, h("span", "more-l", "More options"), moreSum, icon("chevron", "icon sm chev")),
-      h(
-        "div",
-        "more-body",
-        h(
-          "div",
-          "add-row",
-          h("label", { class: "field", attrs: { for: "add-day" } }, h("span", null, "Day"), dayBox),
-          h("label", { class: "field", attrs: { for: "add-kind" } }, h("span", null, "Category"), h("span", "sel", kind)),
-        ),
-        splitField,
-      ),
+      moreBody,
     );
     const status = statusLine();
     status.id = "add-status";
@@ -1407,18 +1676,151 @@ class Dashboard {
         return null;
       }
     };
-    // the fold's one quiet line says what it holds: "Today · Other · Everyone"
+    const people = () => this.data.state?.members.filter((m) => m.removed_seq === null) ?? [];
+    const rowsOf = (k: "shares" | "amounts"): SplitRow[] => people().map((m) => ({ m: m.id, text: typed[k].get(m.id) ?? "" }));
+    const rowInput = (m: MemberId) => rowsEl.querySelector<HTMLInputElement>(`[data-m="${m}"] .sp-in`);
+    const setRow = (m: MemberId, text: string) => {
+      if (mode === "even") return;
+      typed[mode].set(m, text);
+      const box = rowInput(m);
+      if (box && box.value !== text) box.value = text;
+      if (box) clearBad(box);
+      summarize();
+    };
+    /** The rows of the mode picked, drawn anew (a switch of mode, someone new, another currency); typing only updates
+     * what stands beside the fields. */
+    const drawRows = () => {
+      const k = mode;
+      if (k === "even") return replaceKids(rowsEl);
+      const st = this.data.state;
+      const list = people();
+      // typing goes on where it was
+      const typing = document.activeElement instanceof HTMLInputElement && rowsEl.contains(document.activeElement) ? document.activeElement : null;
+      const at = typing ? { m: typing.closest<HTMLElement>(".sp-row")!.dataset.m!, from: typing.selectionStart, to: typing.selectionEnd } : null;
+      replaceKids(
+        rowsEl,
+        ...list.map((m, i) => {
+          const id = `add-sp-${m.id}`;
+          const last = i === list.length - 1;
+          const box = h("input", { class: "sp-in", attrs: { id, type: "text", inputmode: "decimal", autocomplete: "off", maxlength: "20", enterkeyhint: last ? "done" : "next", placeholder: k === "shares" ? "0" : typedAmount(0, cur.value || "USD") } });
+          box.value = typed[k].get(m.id) ?? "";
+          box.addEventListener("input", () => setRow(m.id, box.value));
+          box.addEventListener("focus", () => box.select());
+          box.addEventListener("keydown", (ev) => {
+            if (ev.key !== "Enter" || ev.isComposing) return;
+            ev.preventDefault();
+            if (last) btn.click();
+            else rowInput(list[i + 1]!.id)?.focus();
+          });
+          const step = (by: 1 | -1) =>
+            h("button", { class: "sp-step", attrs: { type: "button", "aria-label": by > 0 ? `One share more for ${m.name}` : `One share less for ${m.name}` }, onclick: () => setRow(m.id, stepShares(box.value, by)) }, icon(by > 0 ? "plus" : "minus", "icon sm"));
+          return h(
+            "div",
+            { class: "sp-row", attrs: { "data-m": m.id } },
+            st ? avatar(st, m.id) : null,
+            h("label", { class: "sp-who", attrs: { for: id } }, h("span", "sp-n", m.name), k === "shares" ? h("span", "sp-amt") : null),
+            k === "shares" ? h("span", "sp-box", step(-1), box, step(1)) : h("span", "sp-box sp-money", box, h("span", "sp-cur", cur.value)),
+          );
+        }),
+      );
+      const again = at ? rowInput(at.m) : null;
+      again?.focus();
+      if (at) again?.setSelectionRange(at.from, at.to);
+    };
+    /** Which parts show: for two people the four choices until they ask for shares or amounts; else the chips or the rows. */
+    const layout = () => {
+      const four = !!two && mode === "even";
+      seg4Field.hidden = !four;
+      payerField.hidden = four;
+      splitField.hidden = four;
+      chips.hidden = mode !== "even";
+      rowsEl.hidden = mode === "even";
+      for (const b of modeSeg.querySelectorAll<HTMLElement>("button")) b.setAttribute("aria-pressed", String(b.dataset.mode === mode));
+      // for two it sits under the amount, where the four choices were; else in the fold
+      if (two && splitField.parentElement === moreBody) seg4Field.after(splitField);
+      else if (!two && splitField.parentElement !== moreBody) moreBody.append(splitField);
+      // the one line on what it comes to goes with whichever split is shown
+      if (four && each.parentElement !== seg4Field) otherWay.before(each);
+      else if (!four && each.parentElement !== splitField) rowsEl.after(each);
+    };
+    const setMode = (to: SplitMode) => {
+      if (to === mode) return;
+      const focusIn = document.activeElement === otherWay;
+      // for two, who paid carries over between the four choices and Paid by
+      if (two && mode === "even") payer.value = split4(choice, me, two.other, 1).paid[0]!.m;
+      if (two && to === "even") {
+        choice = payer.value === me ? "me-even" : "them-even";
+        drawSeg4();
+      }
+      if (to === "shares") {
+        // starts from who is picked: one share each
+        for (const m of people()) {
+          const on = !!two || (picked.get(m.id) ?? true);
+          if (!on) typed.shares.set(m.id, "0");
+          else if (!shareWeight(typed.shares.get(m.id) ?? "")) typed.shares.set(m.id, "1");
+        }
+      } else if (mode === "shares" && to === "even" && !two) {
+        // and goes back the same way: no shares, not picked
+        for (const r of rowsOf("shares")) {
+          const on = shareWeight(r.text) !== 0;
+          picked.set(r.m, on);
+          chips.querySelector(`[data-m="${r.m}"]`)?.setAttribute("aria-pressed", String(on));
+        }
+      }
+      mode = to;
+      drawRows();
+      layout();
+      summarize();
+      if (focusIn) modeSeg.querySelector<HTMLElement>(`[data-mode="${to}"]`)?.focus();
+      else if (two && to === "even") seg4.querySelector<HTMLElement>(`[data-c="${choice}"]`)?.focus();
+    };
+    /** By shares or amounts: each row's own figure, and one line for the whole: how many shares, or what is left. */
+    const sayRows = (total: number | null) => {
+      const st = this.data.state;
+      if (mode === "shares") {
+        const s = splitByShares(total, rowsOf("shares"));
+        for (const r of rowsOf("shares")) {
+          const el = rowsEl.querySelector(`[data-m="${r.m}"]`);
+          el?.classList.toggle("out", shareWeight(r.text) === 0);
+          const amt = s.owed.find((x) => x.m === r.m)?.amt ?? 0;
+          const at = el?.querySelector(".sp-amt");
+          if (at) at.textContent = shareWeight(r.text) === 0 ? "not in" : s.owed.length ? money(amt, cur.value) : "";
+        }
+        if (s.bad) replaceKids(each, `${st ? nameOf(st, s.bad) : "One person"}'s shares: a number like 2 or 1.5.`);
+        else if (s.shares === "0") replaceKids(each, "Give at least one person a share.");
+        else replaceKids(each, `${s.shares} ${s.shares === "1" ? "share" : "shares"} in all.`, total === null ? " Type the amount to see what each one owes." : "");
+        return;
+      }
+      const a = splitByAmounts(total, rowsOf("amounts"), cur.value);
+      for (const r of rowsOf("amounts")) rowsEl.querySelector(`[data-m="${r.m}"]`)?.classList.toggle("out", !a.owed.some((x) => x.m === r.m) && a.left === 0);
+      if (a.bad) replaceKids(each, `${st ? nameOf(st, a.bad.m) : "One person"}'s amount isn't a number yet.`);
+      else if (a.left === null) replaceKids(each, "Type the whole amount first, then who had how much.");
+      else if (a.left === 0) replaceKids(each, icon("check", "icon sm ok-tick"), "Adds up to ", h("span", "amt-txt", money(total!, cur.value)), ".");
+      else if (a.left < 0) replaceKids(each, h("span", "amt-txt over", money(-a.left, cur.value)), " too much.");
+      else {
+        // one person left without an amount: the rest is theirs on a tap
+        const one = a.blank.length === 1 ? a.blank[0]! : null;
+        const rest = a.left;
+        replaceKids(
+          each,
+          h("span", "amt-txt", money(rest, cur.value)),
+          " left to give out. ",
+          one && a.owed.length ? h("button", { class: "linkish small sp-rest", attrs: { type: "button" }, onclick: () => setRow(one, typedAmount(rest, cur.value)) }, `Give it to ${st ? nameOf(st, one) : "the last one"}`) : null,
+        );
+      }
+    };
+    // the fold's one quiet line says what it holds: "Today · Other · Split evenly"
     const summarize = () => {
       const all = chips.querySelectorAll(".pchip").length;
       const ids = pickedIds();
       const st = this.data.state;
-      const who = !ids.length ? "Nobody" : ids.length === all ? "Everyone" : st ? andList(ids.map((m) => nameOf(st, m))) : `${ids.length} people`;
+      const who = mode !== "even" ? (mode === "shares" ? "By shares" : "By amounts") : !ids.length ? "Nobody" : ids.length === all ? "Split evenly" : st ? andList(ids.map((m) => nameOf(st, m))) : `${ids.length} people`;
       const d = /^\d{4}-\d{2}-\d{2}$/.test(day.value) ? dayWord(day.value) : "Today";
       dayFace.textContent = d;
       moreSum.textContent = `${d} · ${capital(kind.value)} · ${who}`;
       const total = amountOf();
-      if (two) {
-        moreSum.textContent = `${d} · ${capital(kind.value)}`;
+      if (two) moreSum.textContent = `${d} · ${capital(kind.value)}`;
+      if (two && mode === "even") {
         if (total === null) replaceKids(each, choice.endsWith("even") ? "Half each." : choice === "me-all" ? `All of it is ${two.name}'s share.` : "All of it is your share.");
         else {
           const meId = me;
@@ -1434,7 +1836,8 @@ class Dashboard {
         return;
       }
       // what each one's share comes to, as soon as there is an amount
-      if (total !== null && ids.length > 1) {
+      if (mode !== "even") sayRows(total);
+      else if (total !== null && ids.length > 1) {
         const hi = Math.max(...apportion(total, ids.map(() => 1)));
         replaceKids(each, h("span", "amt-txt", money(hi, cur.value)), ` each, split evenly between ${ids.length}`);
       } else if (total !== null && ids.length === 1) {
@@ -1453,7 +1856,10 @@ class Dashboard {
     };
     for (const el of [desc, amt]) el.addEventListener("input", () => clearBad(el));
     amt.addEventListener("input", summarize);
-    cur.addEventListener("change", summarize);
+    cur.addEventListener("change", () => {
+      if (mode === "amounts") drawRows();
+      summarize();
+    });
     /** the currency the form put there itself; once the person picks another, theirs stays */
     let curSet = "";
     day.addEventListener("change", summarize);
@@ -1489,7 +1895,15 @@ class Dashboard {
       const curs = [...new Set([...this.currencies(st), ...(own ? [own] : []), "USD", "EUR"])];
       const lead = own || curs[0]!;
       const key = JSON.stringify([live.map((m) => [m.id, m.name]), curs]);
-      if (key !== listKey) {
+      const changed = key !== listKey;
+      const o = st.tab || (this.tabsOn && live.length === 2) ? live.find((m) => m.id !== me) : undefined;
+      if (two && !o && mode === "even") {
+        // a third person joined while the four choices were up: what was picked there stays picked in the ordinary form
+        const was = split4(choice, me, two.other, 2);
+        payer.value = was.paid[0]!.m;
+        if (was.owed.length === 1) for (const m of live) picked.set(m.id, m.id === was.owed[0]!.m);
+      }
+      if (changed) {
         listKey = key;
         const keepCur = cur.value;
         const ownPick = !!keepCur && keepCur !== curSet && curs.includes(keepCur);
@@ -1513,16 +1927,12 @@ class Dashboard {
       } else if (cur.value === curSet && lead !== curSet && curs.includes(lead)) {
         cur.value = curSet = lead; // nothing picked by hand: follow the group's leading currency
       }
-      const o = st.tab || (this.tabsOn && live.length === 2) ? live.find((m) => m.id !== me) : undefined;
+      if (o && !two && mode === "even") choice = choiceOf(payer.value, pickedIds().filter((m) => live.some((x) => x.id === m)), me, o.id); // and back
       const was = two ? `${two.other}:${two.name}` : "";
       two = o ? { other: o.id, name: o.name } : null;
       if ((two ? `${two.other}:${two.name}` : "") !== was) drawSeg4();
-      seg4Field.hidden = !two;
-      payerField.hidden = !!two;
-      splitField.hidden = !!two;
-      // the shares' line goes with whichever split is shown
-      if (two && each.parentElement !== seg4Field) seg4Field.append(each);
-      else if (!two && each.parentElement !== splitField) chips.after(each);
+      if (changed && mode !== "even") drawRows(); // someone new, or another list of currencies: what was typed stays
+      layout();
       summarize();
     };
 
@@ -1534,8 +1944,31 @@ class Dashboard {
         this.field = field;
       }
     }
+    const evenSplit = (total: number): Share[] => {
+      const picks = pickedIds();
+      if (!picks.length) throw new FieldProblem(chips, "Pick at least one person to split it with.");
+      const parts = apportion(total, picks.map(() => 1));
+      return picks.map((m, i) => ({ m, amt: parts[i]! })).filter((s) => s.amt > 0);
+    };
+    /** What the rows come to, the same figures the form shows; or the row to look at and why. */
+    const rowSplit = (total: number, c: Currency): Share[] => {
+      const name = (m: MemberId) => people().find((x) => x.id === m)?.name ?? "One person";
+      const at = (m: MemberId | undefined) => (m && rowInput(m)) || rowsEl.querySelector<HTMLElement>(".sp-in")!;
+      if (mode === "shares") {
+        const s = splitByShares(total, rowsOf("shares"));
+        if (s.bad) throw new FieldProblem(at(s.bad), `${name(s.bad)}'s shares: type a number like 2 or 1.5.`);
+        if (!s.owed.length) throw new FieldProblem(at(undefined), "Give at least one person a share.");
+        return s.owed;
+      }
+      const a = splitByAmounts(total, rowsOf("amounts"), c);
+      if (a.bad) throw new FieldProblem(at(a.bad.m), `${name(a.bad.m)}'s amount: ${describeError(a.bad.error)}`);
+      if (a.left !== 0) {
+        throw new FieldProblem(at(a.left! > 0 ? a.blank[0] : undefined), a.left! > 0 ? `${money(a.left!, c)} left to give out: the amounts must add up to ${money(total, c)}.` : `The amounts are ${money(-a.left!, c)} more than ${money(total, c)}.`);
+      }
+      return a.owed;
+    };
     btn.addEventListener("click", () => {
-      for (const el of [desc, amt, chips]) clearBad(el);
+      for (const el of [desc, amt, chips, ...rowsEl.querySelectorAll(".sp-in")]) clearBad(el);
       void runBusy(
         btn,
         status,
@@ -1556,11 +1989,8 @@ class Dashboard {
             throw new FieldProblem(amt, describeError(err));
           }
           if (total <= 0) throw new FieldProblem(amt, "The amount must be more than zero.");
-          const picks = pickedIds();
-          if (!two && !picks.length) throw new FieldProblem(chips, "Pick at least one person to split it with.");
-          const parts = apportion(total, picks.map(() => 1));
-          const four = two ? split4(choice, me, two.other, total) : null;
-          const owed = four ? four.owed : picks.map((m, i) => ({ m, amt: parts[i]! })).filter((s) => s.amt > 0);
+          const four = two && mode === "even" ? split4(choice, me, two.other, total) : null;
+          const owed = four ? four.owed : mode === "even" ? evenSplit(total) : rowSplit(total, c);
           const date = /^\d{4}-\d{2}-\d{2}$/.test(day.value) ? day.value : today();
           const paidBy = four ? four.paid[0]!.m : payer.value;
           // AUTO_RATE: that day's table, asked fresh (never one kept from an earlier day's visit), before the passkey
@@ -1579,6 +2009,17 @@ class Dashboard {
           }, step);
           desc.value = "";
           amt.value = "";
+          // an uneven split was for this one: the next starts evenly, between the same people as before
+          const carry = mode !== "even";
+          typed.shares.clear();
+          typed.amounts.clear();
+          if (carry) {
+            mode = "even";
+            if (two) choice = paidBy === me ? "me-even" : "them-even";
+            if (two) drawSeg4();
+            drawRows();
+            layout();
+          }
           summarize();
           const conv = auto ? ` (${money(auto.converted, auto.fx.to)} at that day's market rate, recorded as automatic)` : "";
           const noRate = tried && !auto ? ` ${NO_RATE_NOW}` : "";
@@ -1598,7 +2039,7 @@ class Dashboard {
           if (err instanceof FieldProblem) {
             err.field.setAttribute("aria-invalid", "true");
             err.field.setAttribute("aria-describedby", status.id); // the error beside the button is read with the field
-            if (err.field === chips) more.open = true;
+            if (more.contains(err.field)) more.open = true;
             (err.field === chips ? chips.querySelector<HTMLElement>(".pchip") : err.field)?.focus();
           }
           if (err instanceof StaleError) setLabel(btn, "Add again");
@@ -1663,32 +2104,55 @@ class Dashboard {
     const canMark = !!me && this.data.ok;
     let open = false;
     let index = 0;
+    const asked = new Set<string>();
+    let askOpen = false;
     const extra = (li: HTMLElement, t: Transfer, c: MoneyCard) => {
       const key = `${c.cur}|${t.from}|${t.to}`;
       li.dataset.key = key;
       const at = index++;
+      // Ask to pay (REQUEST_WRITES): on a row someone owes me, in any view (a request names no amount), once a pair
+      if (canMark && this.requestOn && this.askRow(st, li, t, me!, asked)) askOpen = true;
       if (!canMark || v.to || c.conv || c.left) return;
       if (this.pay?.key === key) {
         open = true;
         this.pay.index = at;
       }
-      this.markPaid(st, li, t, c.cur, me!, key);
+      // Pay (PAY_TO_WRITES): on a row I pay (or my party does), to someone who listed ways to be paid
+      const payable = this.payToOn && hasMe(t.from, me) && this.payWaysOf(st, t.to).length > 0;
+      this.markPaid(st, li, t, c.cur, me!, key, payable);
     };
     const list = any ? transferList(st, v.cards, me, extra) : h("p", "settle-none", icon("check", "icon sm"), "All square: nobody owes anybody.");
     // the row it was open on is gone (paid by someone else, or the view changed): nothing left to confirm
     if (this.pay && !open && !payBusy(this.pay)) this.pay = null;
+    if (this.ask && !askOpen && !this.ask.busy) this.ask = null;
     // one quiet line, so the first view stays as it was
     const hint = canMark && any && v.to ? "Switch to Each currency to mark a payment." : null;
+    // someone owes me and I list no ways to be paid: say where they go (the Group tab), one tap away
+    let ways: HTMLElement | null = null;
+    if (canMark && this.payToOn && v.cards.some((c) => c.transfers.some((t) => hasMe(t.to, me))) && !(st.members.find((x) => x.id === me)?.pay_to?.ways.length)) {
+      const go = h("button", { class: "linkish settle-ways-go", attrs: { type: "button" } }, "Add your ways to be paid");
+      go.addEventListener("click", () => {
+        this.setTab("group");
+        this.payToEl.scrollIntoView({ behavior: motion(), block: "start" });
+        this.payToEl.querySelector<HTMLElement>(".pt-open, .pt-kind, button")?.focus({ preventScroll: true });
+      });
+      ways = h("p", "settle-ways", "They can't see how to pay you yet (Revolut, IBAN, crypto). ", go);
+    }
     // the payments first; "Show in" under them changes how they (and the balances) are shown
-    replaceKids(this.settleEl, h("h2", null, "Settle up"), list, hint ? h("p", "settle-hint", hint) : null, this.settleStatus, this.showInField(st));
+    replaceKids(this.settleEl, h("h2", null, "Settle up"), list, hint ? h("p", "settle-hint", hint) : null, ways, this.settleStatus, this.showInField(st));
   }
 
   /** A quiet "Mark paid" at the end of a Settle up row; when it is the open one, the confirm inside the row. A payment
    * is always between two members, so on a party's side ("Ben + Cy") the confirm asks which of them paid, or got it:
    * the party's balance moves the same either way. */
-  private markPaid(st: State, li: HTMLElement, t: Transfer, cur: Currency, me: MemberId, key: string): void {
+  private markPaid(st: State, li: HTMLElement, t: Transfer, cur: Currency, me: MemberId, key: string, payable = false): void {
     const p = this.pay?.key === key ? this.pay : null;
-    const mark = h("button", { class: "t-mark", attrs: { type: "button", "data-key": key, "aria-expanded": String(!!p) } }, "Mark paid");
+    if (payable) {
+      const pay = h("button", { class: "t-mark t-pay", attrs: { type: "button", "data-key": key, "aria-expanded": String(!!p?.sheet) } }, "Pay");
+      pay.addEventListener("click", () => this.openPay(key, t, me, true));
+      li.appendChild(pay);
+    }
+    const mark = h("button", { class: "t-mark t-markpaid", attrs: { type: "button", "data-key": key, "aria-expanded": String(!!p && !p.sheet) } }, "Mark paid");
     mark.addEventListener("click", () => this.openPay(key, t, me));
     li.classList.add("markable");
     li.appendChild(mark);
@@ -1697,6 +2161,12 @@ class Dashboard {
     p.cur = cur;
     p.li = li;
     li.classList.add("paying");
+    // Pay: the ways first; its Mark paid then opens the confirm below, with the way filled in
+    if (p.sheet && !p.sheet.marking) {
+      li.appendChild(this.paySheet(st, p, t, cur, me));
+      return;
+    }
+    const way = p.sheet?.picked ?? null;
     // the question names who is picked so far ("Ben + Cy paid you …" until one of them is); save waits for the picks
     const q = h("p", "t-q");
     // AUTO_RATE: "≈ 32.11 USD at today's market rate", before signing
@@ -1728,13 +2198,24 @@ class Dashboard {
       return h("div", { class: "t-who-row", attrs: { role: "group", "aria-label": label } }, h("p", "t-who-q", label), h("div", "t-who-chips", ...chips));
     };
     sync();
+    const crypto = way?.way.kind === "crypto" ? way.way : null;
     const box = h(
       "div",
       { class: "t-confirm", attrs: { role: "group", "aria-label": "Mark this payment as paid" } },
       q,
       autoText ? h("p", "t-auto", autoText) : null,
       who("from"),
-      who("to"),
+      way ? null : who("to"),
+      // from the pay sheet: the way it went (kept with the payment as it was shown), a note, the transaction
+      way && p.sheet
+        ? h(
+            "div",
+            "t-fields",
+            h("p", "t-via", `${way.member === me ? "To you" : `To ${nameOf(st, way.member)}`} · ${wayLabel(way.way)} · `, h("span", "mono", way.way.kind === "crypto" ? shortAddr(way.way.address) : wayValue(way.way))),
+            h("label", { class: "field t-field", attrs: { for: "t-note" } }, h("span", null, "Note"), p.sheet.note),
+            crypto ? h("label", { class: "field t-field", attrs: { for: "t-tx" } }, h("span", null, "Transaction link (optional)"), p.sheet.tx) : null,
+          )
+        : null,
       h("div", "t-btns", p.save, p.cancel),
       p.status,
     );
@@ -1749,21 +2230,36 @@ class Dashboard {
   }
 
   /** Open the confirm on one row (one at a time); its buttons, picks and status live until it is saved or cancelled. */
-  private openPay(key: string, t: Transfer, me: MemberId): void {
+  private openPay(key: string, t: Transfer, me: MemberId, sheet = false): void {
     if (this.pay && payBusy(this.pay)) return; // one save at a time
+    if (this.ask?.busy) return;
+    this.ask = null;
     // a single member's side is that member; a party's side starts unpicked, unless the viewer is in it
     const side = (id: string): MemberId | null => (!isParty(id) ? id : hasMe(id, me) ? me : null);
     const p: PayConfirm = {
       key,
       save: button("Save with my passkey", "btn t-save", "key"),
-      cancel: button("Cancel", "btn t-cancel"),
+      cancel: button(sheet ? "Close" : "Cancel", "btn t-cancel"),
       status: statusLine(),
       t: null,
       cur: "",
       li: null,
       index: -1,
       pick: { from: side(t.from), to: side(t.to) },
+      ...(sheet
+        ? {
+            sheet: {
+              picked: null,
+              marking: false,
+              note: h("input", { class: "input t-in", attrs: { id: "t-note", type: "text", maxlength: "300", autocomplete: "off" } }),
+              tx: h("input", { class: "input t-in mono", attrs: { id: "t-tx", type: "text", autocomplete: "off", autocapitalize: "off", spellcheck: "false", placeholder: "The explorer link, or the hash" } }),
+            },
+          }
+        : {}),
     };
+    // one way listed: picked already
+    const ways = sheet && this.data.state ? this.payWaysOf(this.data.state, t.to) : [];
+    if (p.sheet && ways.length === 1) this.pickWay(p, ways[0]!);
     this.pay = p;
     setStatus(this.settleStatus, "", "");
     p.save.addEventListener("click", () => this.savePay(p));
@@ -1774,6 +2270,10 @@ class Dashboard {
       this.settleEl.querySelector<HTMLElement>(`.t-mark[data-key="${CSS.escape(key)}"]`)?.focus();
     });
     this.redrawMoney();
+    if (p.sheet) {
+      p.li?.querySelector<HTMLElement>('.t-way[aria-pressed="true"], .t-way')?.focus();
+      return;
+    }
     // nothing to pick: straight to save; else the first one to pick
     (p.save.disabled ? p.li?.querySelector<HTMLElement>('.t-who[aria-pressed="false"]') : p.save)?.focus();
   }
@@ -1786,10 +2286,26 @@ class Dashboard {
     const { from, to } = p.pick;
     if (!t || !cur || !from || !to || this.pay !== p) return;
     const date = localDay(new Date());
+    const way = p.sheet?.marking ? p.sheet.picked : null;
     void runBusy(
       p.save,
       p.status,
       async (step) => {
+        // from the pay sheet: the note and the transaction are checked before the passkey, as the record checks them
+        let note = "";
+        let tx = "";
+        if (way && p.sheet) {
+          const typed = cleanInput(p.sheet.note.value, true);
+          note = typed ? fieldText(typed, "Note", 300, true) : "";
+          if (way.way.kind === "crypto") {
+            const pair = pairOf(way.way.network, way.way.token)!;
+            const got = txFromInput(p.sheet.tx.value, pair);
+            if (got === null) throw new Error(`That isn't a transaction on ${netName(pair.network)}: paste the link from the explorer, or the hash. Or leave it empty.`);
+            tx = got;
+            // in the note too, written so a reader (or a later lookup) finds it: "Paid in USDC on Base · tx 0x…"
+            if (tx && !note.includes(tx)) note = note ? `${note} · tx ${tx}` : `tx ${tx}`;
+          }
+        }
         // AUTO_RATE: today's table, asked fresh, before the passkey
         const st0 = this.data.state;
         let table: MarketTable | null = null;
@@ -1802,10 +2318,18 @@ class Dashboard {
         await this.sign((st) => {
           // the latest entries came in just before signing and the row changed or went: never sign what it no longer says
           if (!p.li?.isConnected || !p.t || p.t.amount !== t.amount) throw new Error("The balances just changed. Look at Settle up again, then save.");
+          // the way as the payee lists it in the record being signed on (newer entries may have come in since the
+          // sheet was drawn): never an address they no longer list, which the record refuses anyway
+          let via: PayVia | undefined;
+          if (way) {
+            const now = this.payWaysOf(st, to).find((w) => w.member === way.member && canonical(w.way) === canonical(way.way));
+            if (!now) throw new WaysChanged(`${capital(nameOf(st, way.member))} just changed their ways to be paid. Look at them again, then pay.`);
+            via = viaOf(now.way, tx || undefined);
+          }
           // one payment between the two members, for the row's whole amount (a party's balance moves the same whoever of it is picked)
           const auto = this.autoFor(st, cur, t.amount, date, table);
           pinned = !!auto;
-          const body = { from, to, currency: cur, amount: t.amount, date };
+          const body = { from, to, currency: cur, amount: t.amount, date, ...(note ? { note } : {}), ...(via ? { via } : {}) };
           return { type: "payment", body: auto ? { ...body, fx: [auto.fx] } : body };
         }, step);
         const st = this.data.state!;
@@ -1816,13 +2340,25 @@ class Dashboard {
         setStatus(
           this.settleStatus,
           "ok",
-          `Saved: ${capital(sayName(st, from, me))} paid ${sayName(st, to, me)} ${money(t.amount, cur)}. It's in History under ${dayWord(date)}.${tried && !pinned ? ` ${NO_RATE_NOW}` : ""}`,
+          `Saved: ${capital(sayName(st, from, me))} paid ${sayName(st, to, me)} ${money(t.amount, cur)}${way ? ` (${wayLabel(way.way)})` : ""}. It's in History under ${dayWord(date)}.${tried && !pinned ? ` ${NO_RATE_NOW}` : ""}`,
         );
         this.leave(ghost, p.index, p.key);
       },
       (err) => {
         setLabel(p.save, err instanceof StaleError ? "Save again" : "Save with my passkey");
         const msg = describeError(err);
+        // the payee's list changed under the confirm (or the record says the way is not on it): back to the sheet,
+        // with the ways as they are now and the word why
+        if (p.sheet && this.pay === p && (err instanceof WaysChanged || /doesn't list that way to be paid|lists no ways to be paid/.test(msg))) {
+          setLabel(p.save, "Save with my passkey");
+          p.sheet.marking = false;
+          p.sheet.picked = null;
+          this.redrawMoney();
+          if (p.li?.isConnected) {
+            p.li.querySelector<HTMLElement>(".t-way, .t-cancel")?.focus();
+            return msg;
+          }
+        }
         if (!p.li?.isConnected && this.pay === p) {
           // the row is gone: say it under Settle up instead
           this.pay = null;
@@ -2023,9 +2559,7 @@ class Dashboard {
   /** The currencies money can be shown in: those in use, and the main currency a note chose even before anything
    * was paid in it (the entries then show converted into it). */
   private viewCurrencies(st: State): Currency[] {
-    const curs = this.currencies(st);
-    const main = st.mainCurrency;
-    return main && curs.length && !curs.includes(main) ? [...curs, main].sort() : curs;
+    return viewCurrencies(st);
   }
 
   /** The members as a row of initials in the header: one tap goes to the Group section. */
@@ -2064,6 +2598,16 @@ class Dashboard {
   private jump(seq: number): void {
     const st = this.data.state;
     if (!st) return;
+    // a tapped payment request still open: its card (the figure, the ways, Pay), not the note in History
+    const rq = this.reqEl.querySelector<HTMLElement>(`[data-rq="${seq}"]`);
+    if (rq) {
+      if (this.tab === "group") this.setTab("money");
+      rq.scrollIntoView({ behavior: motion(), block: "center" });
+      rq.classList.remove("flash");
+      void rq.offsetWidth;
+      rq.classList.add("flash");
+      return;
+    }
     this.setTab("history");
     let el = document.getElementById(`e${seq}`);
     if (!el && !this.showAll) {
@@ -2130,7 +2674,15 @@ class Dashboard {
   }
 
   private rowCtx(st: State, me: MemberId | null): RowCtx {
-    return { state: st, meId: me, jump: (s: number) => this.jump(s), open: this.open, mark: (seq, actor) => this.markOf(st, seq, actor), showIn: this.showIn || undefined };
+    return {
+      state: st,
+      meId: me,
+      jump: (s: number) => this.jump(s),
+      open: this.open,
+      mark: (seq, actor) => this.markOf(st, seq, actor),
+      showIn: this.showIn || undefined,
+      ...(this.chainOn ? { chain: (seq: number) => this.checks.get(seq) } : {}),
+    };
   }
 
   // ---------------------------------------------------------------- History, ticked off by hand (web/ticks.ts)
@@ -2140,17 +2692,618 @@ class Dashboard {
   }
 
   private saveTicks(t: Ticks): void {
+    this.writeTicks(t);
+    if (this.tickToken()) this.queuePush();
+  }
+
+  /** This device's copy only (the server's copy goes with saveTicks). */
+  private writeTicks(t: Ticks): void {
     try {
       localStorage.setItem(this.tickKey(), ticksText(t));
+      this.ticksUnkept = false;
     } catch {
-      /* private mode or storage full: the ticks hold for this visit */
+      this.ticksUnkept = true; // private mode or storage full: the ticks hold for this visit
     }
+  }
+  /** the browser refused to keep the latest ticks: what it still has is older, never taken over these */
+  private ticksUnkept = false;
+
+  // ---------------------------------------------------------------- the same ticks on each of the person's devices
+  // (TICK_SYNC, src/server/ticks.ts): a device the person linked with their passkey sends its ticks on top of the
+  // revision it last saw, and takes another device's on load, on coming back, and when a save finds theirs newer.
+  // One request at a time (a save never crosses a fetch); every copy is brought up to the record shown before a merge.
+
+  /** The server keeps a member's ticks for their linked devices. Until it answers: off. */
+  private tickSyncOn = false;
+  /** the ticks as last agreed with the server and their revision: what this device changed since is its own to send.
+   * `off`: the person's Undos here that the server hasn't confirmed yet, the only thing that ever un-ticks a row. Read from
+   * the browser's storage each time (loadSynced): its other tabs of this page share it. */
+  private synced: TickBase | null = null;
+  private syncedUnkept = false;
+  private tickPushTimer: ReturnType<typeof setTimeout> | null = null;
+  /** a fetch or a save is out (never both) */
+  private tickBusy = false;
+  private tickPushAgain = false;
+  private tickPullAt = 0;
+  private tickPulled = false;
+
+  private syncKey(): string {
+    return TICK_SYNC_KEY + this.data.group;
+  }
+
+  /** This device's token, while the person it was linked for is the one known here and the server keeps ticks. */
+  private tickToken(): string | null {
+    const me = this.me();
+    if (!this.tickSyncOn || !me) return null;
+    const l = loadGroup(this.data.group)?.tick_link;
+    return l && l.member === me.member && l.cred === me.cred && !this.deadTokens.has(l.token) ? l.token : null;
+  }
+  /** tokens the server said no to in this visit: not borrowed again */
+  private readonly deadTokens = new Set<string>();
+  /** the server took this device's token in this visit: an entry signed here needn't bring a new one */
+  private tokenWorks = false;
+
+  /** This browser proved it is the person's in another of their records, or for "Find my tabs": that proof holds here
+   * too (the server goes by the passkey itself), so one Face ID links a device for every group and tab of theirs. */
+  private borrowLink(): void {
+    const me = this.me();
+    if (!this.tickSyncOn || !me || this.tickToken()) return;
+    const ok = (l: { token: string; member: string; cred: string } | undefined, member: string) => !!l && l.cred === me.cred && l.member === member && !this.deadTokens.has(l.token);
+    for (const g of listAll()) {
+      const who = g.store.me;
+      if (who?.cred !== me.cred) continue;
+      const l = [g.store.tick_link, g.store.tabs_link].find((x) => ok(x, who.member));
+      if (!l) continue;
+      saveGroup(this.data.group, { view_key: this.data.viewKey, tick_link: { token: l.token, member: me.member, cred: me.cred } });
+      this.tickPulled = false;
+      this.tokenWorks = false;
+      return;
+    }
+  }
+
+  /** The person ticked something off here by hand (not a start this device guessed). Ticks made here before anyone
+   * said who they are (a visitor's, "") count as theirs: it is their browser. So do ticks from before this was noted
+   * down (no `ticked_by`), when this browser has ticked and these aren't known to be a guess. */
+  private isOwn(member: MemberId): boolean {
+    const g = loadGroup(this.data.group);
+    const by = g?.ticked_by;
+    return by === member || by === "" || g?.ticks_of === member || (by === undefined && !g?.ticks_guess && this.hasTicked());
+  }
+
+  /** Ticks another member made or brought here (they were signed in on this browser before): never shown to, or sent
+   * for, the person now known here; they start from a fresh guess. */
+  private dropOthersTicks(me: MemberId | undefined = this.me()?.member): void {
+    if (!me || !dropOthersTicks(this.data.group, me)) return;
+    this.ticks = null;
+    this.synced = null;
+    this.tickUndo = null;
+  }
+
+  private loadSynced(): TickBase | null {
+    if (this.syncedUnkept) return this.synced;
+    try {
+      const raw = localStorage.getItem(this.syncKey());
+      const v = raw ? (JSON.parse(raw) as { rev?: unknown; base?: unknown; off?: unknown }) : null;
+      this.synced =
+        v && typeof v.rev === "number"
+          ? { rev: v.rev, base: typeof v.base === "string" ? parseTicks(v.base) : null, off: asUndone(v.off) }
+          : null;
+    } catch {
+      /* storage refused: what this visit remembers */
+    }
+    return this.synced;
+  }
+
+  private storeSynced(s: TickBase): void {
+    this.synced = s;
+    try {
+      localStorage.setItem(this.syncKey(), JSON.stringify({ rev: s.rev, base: s.base ? ticksText(s.base) : null, off: s.off }));
+      this.syncedUnkept = false;
+    } catch {
+      this.syncedUnkept = true; // this visit remembers it
+    }
+  }
+
+  /** One Undo of the person's: noted down, under its own id, until the server has counted it. */
+  private noteUndo(rows: number[]): void {
+    const s = this.loadSynced();
+    if (s) this.storeSynced({ ...s, off: [...s.off, { id: b64(crypto.getRandomValues(new Uint8Array(12))), rows }] });
+  }
+
+  /** The person ticked `rows`: an Undo of one of them that still waits is off. It may have reached the server with its
+   * answer lost, so the row counts as not ticked there: this tick goes up either way. Or it may still be on its way: it
+   * keeps its id, without those rows (even with none left), so that the late one counts for nothing. */
+  private noteTicked(rows: number[]): void {
+    const s = this.loadSynced();
+    if (!s || !s.off.length) return;
+    const now = new Set(rows);
+    const again = s.off.flatMap((u) => u.rows).filter((x) => now.has(x));
+    if (!again.length) return;
+    const off = s.off.map((u) => ({ id: u.id, rows: u.rows.filter((x) => !now.has(x)) }));
+    this.storeSynced({ ...s, base: s.base ? withTicks(s.base, [], again) : null, off });
+  }
+
+  /** The Undos the server hasn't confirmed yet: what may un-tick a row elsewhere. Also of a row the server was never
+   * seen to have: the save that ticked it may have arrived with its answer lost. */
+  private undoneSince(s: TickBase, cur: Ticks): Undone[] {
+    const is = ticker(cur);
+    return s.off.map((u) => ({ id: u.id, rows: u.rows.filter((x) => !is(x)) }));
+  }
+
+  /** The rows a merge goes over: History's as shown, and every place in the record past it that one of the copies knows
+   * of (another tab of this browser, or another device, saw more than this page did): nothing there is dropped. */
+  private rowsTo(st: State, ...copies: Array<Ticks | null | undefined>): number[] {
+    const rows = this.tickRows(st).map((r) => r.seq);
+    const top = Math.max(st.head.seq, ...copies.map((t) => t?.head ?? 0));
+    for (let s = st.head.seq + 1; s <= top; s++) rows.push(s);
+    return rows;
+  }
+
+  private queuePush(): void {
+    if (this.tickPushTimer) clearTimeout(this.tickPushTimer);
+    this.tickPushTimer = setTimeout(() => {
+      this.tickPushTimer = null;
+      void this.pushTicks();
+    }, TICK_PUSH_MS);
+  }
+
+  /** The page goes away (the app closed, another tab): what the server doesn't have yet goes out now, not at the next
+   * visit, whatever other request is still out. Nobody may be left to read the answer, so it is sent as "these rows,
+   * ticked since", which the server adds to what it has by then; the next look here agrees on the rest. */
+  private flushTicks(): void {
+    if (this.tickPushTimer) clearTimeout(this.tickPushTimer);
+    this.tickPushTimer = null;
+    const token = this.tickToken();
+    const me = this.me()?.member;
+    const st = this.data.state;
+    if (!token || !me || !st || !this.ticks) return;
+    this.syncTicks(st);
+    const cur = this.ticks;
+    // linked a moment ago, its first fetch still out: what the person ticked here goes out all the same
+    const s = this.loadSynced() ?? { rev: 0, base: null, off: [] };
+    const off = this.undoneSince(s, cur);
+    if (s.base ? ticksText(s.base) === ticksText(cur) && !off.length : !this.isOwn(me)) return;
+    const out = `${s.rev} ${off.map((u) => u.id).join()} ${ticksText(cur)}`;
+    if (this.flushed === out) return; // hidden, then closed: once
+    this.flushed = out;
+    const on = tickDelta(s.base ?? NO_TICKS, cur, this.rowsTo(st, cur, s.base)).on;
+    void tickPut(this.data.group, this.data.viewKey, token, ticksText(cur), s.rev, { off, on }).catch(() => {
+      this.flushed = null; // still here, and nothing went out: the next look sends it
+    });
+  }
+  private flushed: string | null = null;
+
+  /** After a fetch or a save: a save that waited for it goes now. */
+  private tickSyncDone(): void {
+    this.tickBusy = false;
+    if (this.tickPushAgain) {
+      this.tickPushAgain = false;
+      if (document.visibilityState === "hidden") void this.pushTicks();
+      else this.queuePush();
+    }
+  }
+
+  /** A page left open takes what the person ticks elsewhere within TICK_PULL_MS, and sends what a lost connection kept
+   * back; not for long after they last touched it (the server sleeps when nobody asks). */
+  private watchTicks(): void {
+    let used = Date.now();
+    const touch = () => {
+      const away = Date.now() - used >= TICK_WATCH_MS;
+      used = Date.now();
+      if (away) void this.pullTicks(true);
+    };
+    for (const e of ["pointerdown", "keydown", "scroll", "focus"]) window.addEventListener(e, touch, { passive: true, capture: true });
+    document.addEventListener("visibilitychange", touch);
+    window.addEventListener("online", () => {
+      if (!this.configReached) this.askConfig();
+      void this.pullTicks(true);
+    });
+    window.setInterval(() => {
+      if (!this.configReached && document.visibilityState === "visible") this.askConfig();
+      if (document.visibilityState === "visible" && Date.now() - used < TICK_WATCH_MS && !this.busy) void this.pullTicks();
+    }, TICK_PULL_MS);
+  }
+
+  /** Send this device's ticks on top of the revision it last saw; another device saved first: theirs, then this
+   * device's own changes again on top, and send that. Offline: the next change or visit tries again. */
+  private async pushTicks(): Promise<void> {
+    const token = this.tickToken();
+    const me = this.me()?.member;
+    if (!token || !me || !this.data.state || !this.ticks || !this.loadSynced()) return;
+    if (this.tickBusy) {
+      this.tickPushAgain = true;
+      return;
+    }
+    this.tickBusy = true;
+    try {
+      for (let tries = 0; tries < 5; tries++) {
+        if (this.data.state) this.syncTicks(this.data.state); // another tab of this browser may have ticked since
+        const cur = this.ticks;
+        const s = this.loadSynced();
+        if (!cur || !s) return;
+        const off = this.undoneSince(s, cur);
+        if (s.base && ticksText(s.base) === ticksText(cur) && !off.length) return;
+        // nothing agreed yet and never ticked here: only the start this device guessed, not the person's to send
+        if (!s.base && !this.isOwn(me)) return;
+        try {
+          const { rev, kept } = await tickPut(this.data.group, this.data.viewKey, token, ticksText(cur), s.rev, { off });
+          if (this.tickToken() !== token) return; // unlinked meanwhile
+          this.tokenWorks = true;
+          const now = this.loadSynced();
+          // another tab of this browser agreed on a later one meanwhile: that one stands
+          if (now && now.rev >= (kept?.rev ?? rev) && now.rev > s.rev) continue;
+          const sent = off.map((u) => u.id);
+          this.storeSynced({ rev, base: cur, off: (now?.off ?? []).filter((u) => !sent.includes(u.id)) });
+          // the server had ticks this device didn't: they are here now too
+          if (kept && this.takeServer(kept.ticks, kept.rev, sent)) this.redrawTicks();
+        } catch (err) {
+          if (this.tickToken() !== token) return;
+          if (err instanceof TicksMovedError) {
+            if (!(await this.caughtUp(err.ticks))) return;
+            if (this.tickToken() !== token) return;
+            const now = this.loadSynced();
+            if (now && now.rev > s.rev && now.rev > err.rev) continue; // another tab took these, or later ones, already
+            if (this.takeServer(err.ticks, err.rev, err.undone)) this.redrawTicks();
+            continue;
+          }
+          if (err instanceof UnlinkedError) this.unlinkTicks();
+          return;
+        }
+      }
+    } finally {
+      this.tickSyncDone();
+    }
+  }
+
+  /** Another device's ticks came in: History drawn again, the list standing still under the person's eyes. */
+  private redrawTicks(): void {
+    const st = this.data.state;
+    if (st) this.still("all", () => this.renderHistory(st));
+  }
+
+  /** The server's copy (another device's): this device's own changes since they last agreed made again on top. All
+   * three copies are first brought up to the record shown (reconcile), so only what the person did here counts as
+   * theirs. Whether this device's ticks changed. */
+  private takeServer(text: string | null, rev: number, undone: string[]): boolean {
+    const st = this.data.state;
+    if (!st) return false;
+    const me = this.me()?.member ?? null;
+    const info = this.tickRows(st);
+    const up = (t: Ticks) => reconcile(t, info, me, st.head.seq);
+    this.loadTicks(st);
+    this.syncTicks(st); // a tick made in another tab of this browser a moment ago is in it
+    const before = this.loadTicks(st);
+    const cur = up(before);
+    const server = parseTicks(text);
+    const s = this.loadSynced();
+    // an Undo the server has counted is done with: a tick of that row there now was made after it
+    const off = s ? this.undoneSince(s, cur).filter((u) => !undone.includes(u.id)) : [];
+    const back = off.flatMap((u) => u.rows);
+    let next = cur;
+    if (server) {
+      const base = s?.base ?? null;
+      const rows = this.rowsTo(st, cur, server, base);
+      // the rows ticked here since they last agreed, and those the person took back here: nothing else un-ticks.
+      // Nothing agreed yet: the person's own ticks here are kept with the server's; a guessed start gives way
+      next = base
+        ? mergeSynced(up(server), cur, { on: tickDelta(up(base), cur, rows).on, off: back }, rows, st.head.seq)
+        : me && this.isOwn(me)
+          ? withTicks(unionTicks(up(server), cur, rows, st.head.seq), [], back)
+          : up(server);
+      this.tickedOnce();
+      if (me) this.ticksOf(me);
+    }
+    this.storeSynced({ rev, base: server, off });
+    if (ticksText(next) === ticksText(before)) return false;
+    this.ticks = next;
+    this.writeTicks(next);
+    return true;
+  }
+
+  /** The ticks here are this member's, from the server: nobody else signed in here is ever shown them. */
+  private ticksOf(member: MemberId): void {
+    const g = loadGroup(this.data.group);
+    if (g?.ticks_of === member && !g.ticks_guess) return;
+    saveGroup(this.data.group, { view_key: this.data.viewKey, ticks_of: member, ticks_guess: false });
+  }
+
+  /** The server's ticks saw more of the record than this page (another device, newer): the page fetches the record
+   * first, so every row they speak of is known here. Whether the page is level now (if not, the merge waits for the
+   * next try). */
+  private async caughtUp(text: string | null): Promise<boolean> {
+    const head = parseTicks(text)?.head ?? 0;
+    if (!this.data.state || head <= this.data.state.head.seq) return true;
+    if (await this.data.pull()) this.render();
+    return !!this.data.state && head <= this.data.state.head.seq;
+  }
+
+  /** What the other devices ticked, taken; this device's unsent changes go up after. */
+  private async pullTicks(now = false): Promise<void> {
+    const token = this.tickToken();
+    const me = this.me()?.member;
+    if (!token || !me || !this.data.state || this.tickBusy) return;
+    if (!now && Date.now() - this.tickPullAt < 5_000) return;
+    this.tickPullAt = Date.now();
+    this.tickBusy = true;
+    try {
+      let got: Awaited<ReturnType<typeof tickGet>>;
+      try {
+        got = await tickGet(this.data.group, this.data.viewKey, token);
+      } catch (err) {
+        if (err instanceof UnlinkedError && this.tickToken() === token) this.unlinkTicks();
+        return;
+      }
+      if (this.tickToken() !== token) return; // someone else signed in meanwhile
+      if (got.member !== me) {
+        this.unlinkTicks(); // a token for another person: never theirs to read or write
+        return;
+      }
+      this.tokenWorks = true;
+      this.flushed = null;
+      if (!(await this.caughtUp(got.ticks)) || this.tickToken() !== token) return;
+      const s = this.loadSynced();
+      if (s && got.rev < s.rev) return; // older than what this device (or another tab of it) saved since
+      if (!s || got.rev !== s.rev) {
+        if (this.takeServer(got.ticks, got.rev, got.undone)) this.redrawTicks();
+      }
+      const now = this.loadSynced();
+      if (this.ticks && (!now?.base || ticksText(now.base) !== ticksText(this.ticks) || this.undoneSince(now, this.ticks).length)) this.tickPushAgain = true;
+    } finally {
+      this.tickSyncDone();
+    }
+  }
+
+  /** The link ended (the person left, or their passkey changed): this device keeps its own ticks, as before. */
+  private unlinkTicks(): void {
+    const dead = loadGroup(this.data.group)?.tick_link?.token;
+    if (dead) this.deadTokens.add(dead);
+    forgetTickLink(this.data.group);
+    this.synced = null;
+    this.syncedUnkept = false;
+    this.tokenWorks = false;
+    try {
+      localStorage.removeItem(this.syncKey());
+    } catch {
+      /* nothing kept */
+    }
+    if (this.data.state) this.render();
+  }
+
+  /** "Not you? Unlink this phone": the person's ticks go with them; the next one here starts clean. */
+  private resetTicks(): void {
+    if (this.tickPushTimer) clearTimeout(this.tickPushTimer);
+    this.tickPushTimer = null;
+    this.tickPushAgain = false;
+    forgetTickLink(this.data.group, true);
+    dropTicks(this.data.group);
+    this.ticks = null;
+    this.synced = null;
+    this.syncedUnkept = false;
+    this.ticksUnkept = false;
+    this.tokenWorks = false;
+    this.tickUndo = null;
+    this.tickPulled = false;
+    this.hideToast();
+  }
+
+  /** "This is me" on a device that doesn't know the person: with tick sync, the same one Face ID links the device. */
+  private async thisIsMe(step: (text: string) => void): Promise<void> {
+    if (this.tickSyncOn) return this.linkDevice(step);
+    return this.knowMe(step);
+  }
+
+  /** "This is me" without the server: the person picks their passkey, and this device knows them. */
+  private async knowMe(step: (text: string) => void): Promise<void> {
+    const st = this.data.state;
+    if (!st) throw new Error("The group isn't loaded yet. Try again in a moment.");
+    const problem = passkeyProblem();
+    if (problem) throw new Error(problem);
+    step("Pick your Chit passkey…");
+    let cred: string;
+    try {
+      cred = await pickPasskey();
+    } catch (err) {
+      throw new Error(passkeyErrorMessage(err, "looking for your passkey"));
+    }
+    const cur = this.data.state ?? st;
+    const m = cur.members.find((x) => x.passkey?.cred === cred && x.removed_seq === null);
+    if (!m) throw new Error(this.notMineText());
+    this.dropOthersTicks(m.id);
+    saveGroup(this.data.group, { view_key: this.data.viewKey, me: { member: m.id, cred } });
+    this.mineBuiltFor = null;
+    this.render();
+  }
+
+  private notMineText(): string {
+    return this.w("That passkey isn't a member of this group. Pick the one named after you and this group.", "That passkey isn't one of the two here. Pick the one with your name.");
+  }
+
+  /** One Face ID: the person's passkey signs the server's challenge, and this device is theirs from now on: it knows
+   * who they are, and keeps their ticks with their other devices. `cred`: the passkey this device knows already (the
+   * Group tab's "Keep my ticks on all my devices"); without, "This is me", which still works when the server can't
+   * link right now (the device then knows the person, and the ticks link another time). */
+  private async linkDevice(step: (text: string) => void, cred?: string): Promise<void> {
+    const st = this.data.state;
+    if (!st) throw new Error("The group isn't loaded yet. Try again in a moment.");
+    const problem = passkeyProblem();
+    if (problem) throw new Error(problem);
+    // another window of this browser may unlink the person, or sign someone else in, before the answer is here
+    const who = () => {
+      const g = loadGroup(this.data.group);
+      return JSON.stringify([g?.me?.member, g?.me?.cred, g?.unlinked]);
+    };
+    const before = who();
+    const same = () => {
+      if (who() !== before) throw new Error("Who is signed in on this device changed meanwhile. Try again.");
+    };
+    step("Getting ready…");
+    let challenge: string;
+    try {
+      challenge = await tickChallenge(this.data.group, this.data.viewKey);
+    } catch (err) {
+      if (cred) throw err;
+      return this.knowMe(step);
+    }
+    step(cred ? "Use your passkey…" : "Pick your Chit passkey…");
+    let sig: Awaited<ReturnType<typeof provePasskey>>;
+    try {
+      sig = await provePasskey(challenge, cred);
+    } catch (err) {
+      throw new Error(passkeyErrorMessage(err, "looking for your passkey"));
+    }
+    const pre = (this.data.state ?? st).members.find((x) => x.passkey?.cred === sig.cred && x.removed_seq === null);
+    if (!pre) throw new Error(this.notMineText());
+    step("Linking this device…");
+    let got: Awaited<ReturnType<typeof tickLink>>;
+    try {
+      got = await tickLink(this.data.group, this.data.viewKey, challenge, sig);
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 403) throw new Error(this.notMineText());
+      if (cred) throw err;
+      same();
+      // the passkey just showed who this is: this device knows them; the ticks link another time
+      this.dropOthersTicks(pre.id);
+      saveGroup(this.data.group, { view_key: this.data.viewKey, me: { member: pre.id, cred: sig.cred } });
+      this.mineBuiltFor = null;
+      this.render();
+      this.say("This device knows you now. Your ticks will link another time.");
+      return;
+    }
+    same();
+    if (!this.takeLink(got, sig.cred, cred !== undefined)) throw new Error(this.notMineText());
+    this.mineBuiltFor = null;
+    this.render();
+    this.say(got.ticks ? "This device is linked. Your ticks from your other devices are here." : "This device is linked.");
+  }
+
+  /** The server took this device as the person's (an answered challenge, or an entry they just signed here): it keeps
+   * its token, and its ticks join the ones kept for their other devices. `asked`: they pressed the button that keeps
+   * this device's ticks. Nothing the person ticked here is ever lost by it. false: no such member. */
+  private takeLink(got: LinkedDevice, cred: string, asked: boolean): boolean {
+    const cur = this.data.state;
+    const m = cur?.members.find((x) => x.id === got.member && x.passkey?.cred === cred && x.removed_seq === null);
+    if (!cur || !m) return false;
+    this.dropOthersTicks(m.id);
+    const kept = loadGroup(this.data.group);
+    const knew = this.me()?.member === m.id;
+    this.tokenWorks = true;
+    this.tickPulled = true;
+    if (knew && kept?.tick_link?.member === m.id && this.loadSynced()) {
+      // linked already: only the token is new, and what was agreed with the server stands
+      saveGroup(this.data.group, { view_key: this.data.viewKey, tick_link: { token: got.token, member: m.id, cred } });
+      void this.pullTicks(true);
+      return true;
+    }
+    // this device's ticks are the person's own when they ticked here by hand, or asked to keep them here signed in as
+    // themselves; a start the device only guessed gives way to the server's, and is never sent as theirs
+    this.loadTicks(cur);
+    this.syncTicks(cur);
+    const shown = this.loadTicks(cur);
+    const now = loadGroup(this.data.group);
+    const own = this.isOwn(m.id) || (asked && knew && now?.ticked_by === undefined && !now?.ticks_guess);
+    saveGroup(this.data.group, { view_key: this.data.viewKey, me: { member: m.id, cred }, tick_link: { token: got.token, member: m.id, cred }, ...(own ? { ticked_by: m.id } : {}) });
+    const info = this.tickRows(cur);
+    const up = (t: Ticks) => reconcile(t, info, m.id, cur.head.seq);
+    const server = parseTicks(got.ticks);
+    const rows = this.rowsTo(cur, shown, server);
+    const here = own || knew ? up(shown) : null;
+    const mine = own ? here : null;
+    // nothing kept on the server yet: what this device shows its person stays as it is; one that only now learns who
+    // they are starts from what the record says they confirmed
+    const next = server ? (mine ? unionTicks(up(server), mine, rows, cur.head.seq) : up(server)) : (here ?? startTicks({ seen: this.seenAtStart, sealed: m.confirmed_seq ?? null, head: cur.head.seq }));
+    this.ticks = next;
+    this.writeTicks(next);
+    this.storeSynced({ rev: got.rev, base: server, off: [] });
+    if (server) {
+      this.tickedOnce();
+      this.ticksOf(m.id);
+    } else if (!here) saveGroup(this.data.group, { view_key: this.data.viewKey, ticks_guess: true });
+    // what the person ticked here goes up; a device that never ticked sends nothing of its own
+    if (mine && (!server || ticksText(server) !== ticksText(next))) this.queuePush();
+    return true;
+  }
+
+  /** On top of History, on a device that knows the person but keeps its ticks to itself: says so, and one Face ID makes
+   * them the same everywhere. Built once, so a check in progress keeps its button and status through a redraw. */
+  private syncLineEl: HTMLElement | null = null;
+  private syncLine(): HTMLElement | null {
+    if (!this.tickSyncOn || !this.me() || this.tickToken()) return (this.syncLineEl = null);
+    if (this.syncLineEl) return this.syncLineEl;
+    const status = statusLine();
+    const go = button("Same on all my devices", "btn small", "key");
+    go.addEventListener("click", () => {
+      void runBusy(go, status, (step) => this.linkDevice(step, this.me()?.cred), (err) => describeError(err));
+    });
+    return (this.syncLineEl = h("div", "tick-sync", h("p", null, "Your ticks are only on this device."), go, status));
+  }
+
+  /** History in full colour on this device (a recap), or seen rows in grey (the default). */
+  private recapMem: boolean | null = null;
+  private get recap(): boolean {
+    if (this.recapMem === null) {
+      try {
+        this.recapMem = localStorage.getItem(HISTORY_VIEW_KEY) === "colour";
+      } catch {
+        this.recapMem = false;
+      }
+    }
+    return this.recapMem && this.hasTicked();
+  }
+
+  private setRecap(on: boolean): void {
+    this.recapMem = on;
+    try {
+      localStorage.setItem(HISTORY_VIEW_KEY, on ? "colour" : "grey");
+    } catch {
+      /* this visit remembers it */
+    }
+    const st = this.data.state;
+    if (st) this.renderHistory(st);
+    this.say(on ? "History in full colour." : "Seen rows in grey.");
+  }
+
+  /** On History's title line once the person ticks: "Recap" shows everything in full colour with no ticks (pressed),
+   * and back. One small button, so the list never moves when it appears. */
+  private recapButton(): HTMLElement | null {
+    if (!this.hasTicked()) return null;
+    const on = this.recap;
+    const b = h(
+      "button",
+      { class: "btn recap-btn", attrs: { type: "button", "aria-pressed": String(on), title: on ? "Back to seen rows in grey" : "Everything in full colour, no ticks: a recap" } },
+      "Recap",
+    );
+    b.addEventListener("click", () => this.setRecap(!this.recap));
+    return b;
+  }
+
+  /** The Group tab, under the person's links: their ticks on all their devices (one Face ID links this one), or that
+   * they are. Built once per state, so a link in progress keeps its button and status through a redraw. */
+  private ticksCardEl: { key: string; el: HTMLElement } | null = null;
+  private ticksCard(): HTMLElement | null {
+    if (!this.tickSyncOn || !this.me()) return null;
+    const linked = !!this.tickToken();
+    const key = linked ? "linked" : "alone";
+    if (this.ticksCardEl?.key === key) return this.ticksCardEl.el;
+    let el: HTMLElement;
+    if (linked) {
+      el = h("div", "card ticks-card", h("p", "tc-t", "Your ticks"), h("p", "muted small", "The same on every device you linked with your passkey. Only you see them."));
+    } else {
+      const status = statusLine();
+      const go = button("Keep my ticks on all my devices", "btn small", "key");
+      go.addEventListener("click", () => {
+        void runBusy(go, status, (step) => this.linkDevice(step, this.me()?.cred), (err) => describeError(err));
+      });
+      el = h("div", "card ticks-card", h("p", "tc-t", "Your ticks"), h("p", "muted small", "What you tick off in History is on this device only. One Face ID keeps it the same on your phone, laptop and any other device you link."), go, status);
+    }
+    this.ticksCardEl = { key, el };
+    return el;
   }
 
   /** This phone's ticks, read once. A phone with none starts from what it already knew: the old "seen" mark or the
    * person's last passkey confirmation, whichever is later; with neither, everything so far counts as ticked. */
   private loadTicks(st: State): Ticks {
     if (this.ticks) return this.ticks;
+    this.dropOthersTicks();
     let t: Ticks | null = null;
     try {
       t = parseTicks(localStorage.getItem(this.tickKey()));
@@ -2161,27 +3314,23 @@ class Dashboard {
       const me = this.me()?.member;
       const sealed = me ? (st.members.find((m) => m.id === me)?.confirmed_seq ?? null) : null;
       t = startTicks({ seen: this.seenAtStart, sealed, head: st.head.seq });
+      saveGroup(this.data.group, { view_key: this.data.viewKey, ticks_guess: true });
       this.saveTicks(t);
     }
     this.ticks = t;
     return t;
   }
 
-  /** Every History row as the tick logic sees it: who logged it, whose key signed it, what voided or replaced it. */
+  /** Every History row as the tick logic sees it: who logged it, and whose key signed it. */
   private tickRows(st: State): TickRow[] {
-    const pk = (seq: number) => this.data.events[seq - 1]?.sig?.alg === "webauthn";
-    const change = (v: Voided | null) => (v ? { seq: v.by_seq, actor: v.actor, passkey: pk(v.by_seq) } : null);
-    return [
-      ...st.entries.map((e) => ({ seq: e.seq, actor: e.actor, passkey: pk(e.seq), change: change(e.voided) })),
-      ...(st.cash ?? []).map((c) => ({ seq: c.seq, actor: c.actor, passkey: pk(c.seq), change: change(c.voided) })),
-      ...(st.assumptions ?? []).map((a) => ({ seq: a.seq, actor: a.actor, passkey: pk(a.seq) })),
-    ];
+    const row = (x: { seq: number; actor: string }) => ({ seq: x.seq, actor: x.actor, passkey: this.data.events[x.seq - 1]?.sig?.alg === "webauthn" });
+    return [...st.entries.map(row), ...(st.cash ?? []).map(row), ...(st.assumptions ?? []).map(row)];
   }
 
   /** Right before a tick or an Undo writes: what another tab of this browser stored meanwhile, taken over (its
    * storage event may not have arrived yet), so the write builds on the latest state, never on an older copy. */
   private syncTicks(st: State): void {
-    if (!this.ticks) return;
+    if (!this.ticks || this.ticksUnkept) return;
     let theirs: Ticks | null = null;
     try {
       theirs = parseTicks(localStorage.getItem(this.tickKey()));
@@ -2214,12 +3363,12 @@ class Dashboard {
     const me = this.me()?.member ?? null;
     const is = ticker(this.freshTicks(st, me));
     const entryOf = new Map(st.entries.map((e) => [e.seq, e]));
-    // one signal per row: not ticked off yet says "new to you"; on such an expense someone else added, the person's
+    // on an expense someone else added, ticked off or not (a row keeps its height when it is ticked), the person's
     // part of it: "your share 4,500.00", whoever paid (the row's line says who). Never what is left to pay or get
     // back: one row is not a balance, and "you owe" or "you get back" on it would read as still open.
     const owe = (seq: number): string | null => {
       const e = entryOf.get(seq);
-      if (!me || !e || is(seq) || e.actor === me || e.kind !== "expense" || e.voided) return null;
+      if (!me || !e || e.actor === me || e.kind !== "expense" || e.voided) return null;
       const share = e.body.owed.find((x) => x.m === me)?.amt ?? 0;
       return share > 0 ? `your share ${bare(share, e.body.currency)}` : null;
     };
@@ -2231,7 +3380,7 @@ class Dashboard {
     const rows: Row[] = [
       ...st.entries.map((e): Row => ({ seq: e.seq, day: e.body.date, imported: e.body.imported, name: this.rowName(st, e, me), draw: () => entryRow(e, ctx) })),
       ...(st.cash ?? []).map((c): Row => ({ seq: c.seq, day: c.body.date, name: `${capital(sayName(st, c.body.member, me))} got cash`, draw: () => cashRow(c, ctx) })),
-      ...(st.assumptions ?? []).map((a): Row => ({ seq: a.seq, day: localDay(new Date(a.ts)), name: `note “${clip(a.text)}”`, draw: () => noteRow(a, ctx) })),
+      ...(st.assumptions ?? []).map((a): Row => ({ seq: a.seq, day: localDay(new Date(a.ts)), name: a.request ? this.requestName(st, a.seq, a.said_by ?? a.actor, a.request, me) : `note “${clip(a.text)}”`, draw: () => noteRow(a, ctx) })),
     ].sort((a, b) => (a.day < b.day ? 1 : a.day > b.day ? -1 : b.seq - a.seq));
 
     // more than IMPORT_RUN imported entries in a row fold into one group (it sits under the day of its newest one)
@@ -2266,13 +3415,15 @@ class Dashboard {
     const list = units;
     const shown = this.showAll ? list : list.slice(0, HISTORY_PAGE);
     const kids: Node[] = this.histHead(line);
+    const alone = rows.length ? this.syncLine() : null;
+    if (alone) kids.push(alone);
     // a new group: the same start as Balances had (add the first expense), never a blank list
     if (!st.entries.length) kids.push(this.firstRun(me));
     if (list.length) {
       const box = h("div", "slips");
       let rowsOf: HTMLElement | null = null;
       let dayOf = "";
-      const drawLine = line.at > 0 && line.at < units.length;
+      const drawLine = !this.recap && line.at > 0 && line.at < units.length;
       shown.forEach((u, i) => {
         const day = (Array.isArray(u) ? u[0]! : u).day;
         const lineHere = drawLine && i === line.at;
@@ -2297,6 +3448,7 @@ class Dashboard {
     }
     replaceKids(this.historyEl, ...kids);
     this.historyEl.classList.toggle("untouched", !this.hasTicked()); // no grey before the person's first tick
+    this.historyEl.classList.toggle("recap", this.recap); // all in colour, no ticks: a recap
     this.afterHistory();
   }
 
@@ -2330,13 +3482,14 @@ class Dashboard {
   }
 
   private tickWrap(el: HTMLElement, ticked: boolean, from: number, label: string, seq: number): HTMLElement {
+    if (this.recap) return h("div", { class: "trow", attrs: { "data-seq": String(seq) } }, el);
     const w = h("div", { class: `trow${ticked ? " ticked" : ""}`, attrs: { "data-seq": String(seq) } });
     // ticked: nothing of its own to show (grey, under the line, says it); screen readers still hear it
     if (ticked) el.querySelector("summary")?.appendChild(h("span", "sr", " · ticked off"));
     else {
       const b = h(
         "button",
-        { class: "tick", attrs: { type: "button", "aria-label": `Tick off until ${label}`, title: "Seen until here? Tick it off. Only on this phone, nobody else sees it." } },
+        { class: "tick", attrs: { type: "button", "aria-label": `Tick off until ${label}`, title: this.tickToken() ? "Seen until here? Tick it off. Only you see it." : "Seen until here? Tick it off. Only on this phone, nobody else sees it." } },
         tickTarget(),
       );
       b.addEventListener("click", () => this.tickFrom(from, seq));
@@ -2352,12 +3505,14 @@ class Dashboard {
   private histHead(line: { above: number; below: number }): Node[] {
     const n = line.above + line.below;
     const title = h("h2", { attrs: { id: "history-h", tabindex: "-1" } }, "History", h("span", "h2-sub", "by day, newest first · tap one for the details"));
-    if (!n) return [h("div", "hist-head", title)];
+    const recap = this.recapButton();
+    if (this.recap || !n) return [h("div", "hist-head", title, recap)];
     const all = h("button", { class: "btn tick-all", attrs: { type: "button" } }, pencilTick("ta-tick"), h("span", "label", `Tick off all ${n}`));
     all.addEventListener("click", () => this.tickAllNow());
-    const out: Node[] = [h("div", "hist-head has-ticks", title, all)];
+    const out: Node[] = [h("div", "hist-head has-ticks", title, recap ? h("div", "hh-actions", recap, all) : all)];
     // first use on this phone only: one quiet line, gone for good after the first tick
-    if (!this.hasTicked()) out.push(h("p", "tick-hint", "Tap a circle: seen from here down. Only you see it."));
+    this.hintThisVisit ??= !this.hasTicked();
+    if (this.hintThisVisit) out.push(h("p", "tick-hint", "Tap a circle: seen from here down. Only you see it."));
     if (line.below) {
       const text = line.above ? `${line.below} of them further down` : line.below === 1 ? "It's further down" : "They're further down";
       const further = h("button", { class: "linkish further", attrs: { type: "button" } }, h("span", null, text), icon("chevron", "icon sm"));
@@ -2368,9 +3523,12 @@ class Dashboard {
   }
 
   private seenLineEl(): HTMLElement {
-    return h("p", "seen-line", pencilTick("seen-tick"), h("span", "seen-l", "You've seen up to here"), pencilLine());
+    // on the seam between two rows, taking no room of its own: it can move without moving them
+    return h("p", "seen-line", h("span", "seen-tab", pencilTick("seen-tick"), h("span", "seen-l", "You've seen up to here")), pencilLine());
   }
 
+  /** the first-use line stays for the visit it was shown in: taking it away on the first tick would move the list */
+  private hintThisVisit: boolean | null = null;
   private tickedOnceMem = false;
   private hasTicked(): boolean {
     if (this.tickedOnceMem) return true;
@@ -2380,6 +3538,14 @@ class Dashboard {
       /* no storage: the line shows until the first tick of this visit */
     }
     return this.tickedOnceMem;
+  }
+  /** The person ticked here by hand: this device's ticks are theirs (kept, with the server's, when it links for them). */
+  private ownTicks(): void {
+    const who = this.me()?.member ?? "";
+    const by = loadGroup(this.data.group)?.ticked_by;
+    // a visitor's tap on ticks a member made here keeps them that member's (never anyone's to take with "This is me")
+    if (by === who || (who === "" && by)) return;
+    saveGroup(this.data.group, { view_key: this.data.viewKey, ticked_by: who });
   }
   private tickedOnce(): void {
     this.tickedOnceMem = true;
@@ -2428,13 +3594,28 @@ class Dashboard {
     // stored small (a page behind another tab's ticks leaves them as they are)
     this.ticks = prev.head <= st.head.seq ? compact(next, this.tickRows(st).map((r) => r.seq)) : next;
     this.saveTicks(this.ticks);
+    this.noteTicked(seqs);
     this.tickUndo = { seqs, back };
     this.tickedOnce();
+    this.ownTicks();
     this.settling = new Set(seqs);
     this.focusAfter = focus;
     this.showToast(`Ticked off ${seqs.length}`);
-    this.renderHistory(st);
-    this.say(`Ticked off ${plural(seqs.length, "row", "rows")}. Only on this phone.`);
+    this.still(back, () => this.renderHistory(st));
+    this.say(`Ticked off ${plural(seqs.length, "row", "rows")}. ${this.tickToken() ? "Only you see them." : "Only on this phone."}`);
+  }
+
+  /** Draw again with the list standing still: the row that was tapped (else the first one on screen) stays exactly
+   * where it was, whatever came or went above it. */
+  private still(seq: number | "all", draw: () => void): void {
+    const rows = () => [...this.historyEl.querySelectorAll<HTMLElement>(".trow")];
+    const ref = rows().find((w) => (seq === "all" ? w.getBoundingClientRect().bottom > 0 : w.dataset.seq === String(seq)));
+    const top = ref?.getBoundingClientRect().top;
+    draw();
+    const now = ref && rows().find((w) => w.dataset.seq === ref.dataset.seq);
+    if (!now || top === undefined) return;
+    const moved = now.getBoundingClientRect().top - top;
+    if (Math.abs(moved) >= 1) window.scrollBy({ top: moved, behavior: "instant" });
   }
 
   private undoTick(): void {
@@ -2447,10 +3628,11 @@ class Dashboard {
     const now = this.freshTicks(st, this.me()?.member ?? null);
     this.ticks = now.head <= st.head.seq ? compact(undoTicks(now, u.seqs), this.tickRows(st).map((r) => r.seq)) : undoTicks(now, u.seqs);
     this.saveTicks(this.ticks);
+    this.noteUndo(u.seqs);
     this.hideToast();
     this.settling = null;
     this.focusAfter = u.back;
-    this.renderHistory(st);
+    this.still(u.back, () => this.renderHistory(st));
     this.say("Undone: those rows are not ticked off again.");
   }
 
@@ -2467,7 +3649,7 @@ class Dashboard {
     el?.closest(".trow")?.querySelector<HTMLElement>(":scope > .tick")?.focus({ preventScroll: true });
   }
 
-  /** Right after History is drawn: the rows just ticked grey out top to bottom (on screen only, SETTLE_TOTAL_MS in all,
+  /** Right after History is drawn: the rows just ticked fade to grey together (on screen only, SETTLE_MS,
    * none under reduced motion); the focus goes where the tap left it. */
   private afterHistory(): void {
     const settle = this.settling;
@@ -2479,15 +3661,11 @@ class Dashboard {
         const r = w.getBoundingClientRect();
         return r.height > 0 && r.bottom > 0 && r.top < vh;
       });
-      const step = on.length > 1 ? Math.min(45, (SETTLE_TOTAL_MS - SETTLE_MS) / (on.length - 1)) : 0;
-      on.forEach((w, i) => {
-        w.style.setProperty("--settle-at", `${Math.round(i * step)}ms`);
-        w.classList.add("settle");
-      });
+      for (const w of on) w.classList.add("settle");
       this.historyEl.querySelector(".seen-line")?.classList.add("draw");
       window.setTimeout(() => {
         for (const w of on) w.classList.remove("settle");
-      }, SETTLE_TOTAL_MS + 120);
+      }, SETTLE_MS + 120);
     }
     const f = this.focusAfter;
     this.focusAfter = null;
@@ -2512,6 +3690,8 @@ class Dashboard {
 
   private showToast(text: string): void {
     replaceKids(this.toastText, text);
+    // a device that keeps its ticks to itself says so (the line on top of History makes them the same everywhere)
+    replaceKids(this.toastSub, this.tickSyncOn && this.me() && !this.tickToken() ? "Only on this device so far" : "Only you see your ticks");
     this.toast.hidden = false;
     this.root.classList.add("toasting");
     this.toast.classList.remove("in");
@@ -2702,6 +3882,875 @@ class Dashboard {
     );
   }
 
+  // ---------------------------------------------------------------- archiving
+
+  /**
+   * Everyone is square: nobody owes anybody, in each currency as paid, or in the main currency with every entry in it
+   * (a trip paid back in another currency than it was spent in). Parties count as one, as on Settle up.
+   */
+  private allSettled(st: State): boolean {
+    const all = balances(st);
+    if (Object.keys(all).every((c) => !this.card(st, c, all[c]!).transfers.length)) return true;
+    const main = this.mainCur(st);
+    if (!main) return false;
+    try {
+      this.fetchDays(marketDays(st.entries, main));
+      const cv = viewIn(st, main, {}, this.dayLookup);
+      if (!allConverted(cv) || Object.keys(cv.unconverted).length) return false;
+      return !this.card(st, main, cv.net, { conv: true }).transfers.length;
+    } catch {
+      return false;
+    }
+  }
+
+  /** It looks over: something was spent, somebody paid somebody back, and now nobody owes anybody. Not a group whose
+   * expenses merely cancel out, or one person's own costs: those never needed settling. */
+  private looksOver(st: State): boolean {
+    const live = st.entries.filter((e) => !e.voided);
+    return live.some((e) => e.kind === "expense") && live.some((e) => e.kind === "payment") && this.allSettled(st);
+  }
+
+  /** "Not yet" on the suggestion, at this head: it comes back only once something new is logged and all is square again */
+  private archLaterKey(): string {
+    return `chit:arch-later:${this.data.group}`;
+  }
+  private archLater(): number {
+    try {
+      return Number(localStorage.getItem(this.archLaterKey()) ?? 0) || 0;
+    } catch {
+      return 0;
+    }
+  }
+
+  /** The suggestion (History, Balances), the archived line, the Group tab's card; and the home list's memo. */
+  private renderArchive(st: State): void {
+    const kept = loadGroup(this.data.group);
+    // only from the newest record this phone has seen: an older tab still open must not put back an old answer
+    if (kept && st.head.seq >= (kept.head?.seq ?? 0) && kept.archived !== st.archived?.seq) saveGroup(this.data.group, { view_key: this.data.viewKey, archived: st.archived?.seq });
+    if (this.tabUi) {
+      replaceKids(this.archEl);
+      replaceKids(this.archRowEl);
+      return;
+    }
+    const me = this.me()?.member ?? null;
+    const can = this.archiveOn && me !== null && this.data.ok;
+    const a = st.archived;
+    const since = a ? `${fmtDay(localDay(new Date(a.ts)))}, by ${sayName(st, a.actor, me)}` : "";
+    if (a) {
+      const reopen = can ? h("button", { class: "linkish small", attrs: { type: "button" } }, "Reopen") : null;
+      reopen?.addEventListener("click", () => this.setArchive("off", reopen, this.archStatus));
+      replaceKids(
+        this.archEl,
+        h(
+          "div",
+          { class: "card arch-card is-archived", attrs: { role: "status" } },
+          h("p", "arch-t", icon("archive", "icon"), h("span", null, "Archived")),
+          h("p", "arch-sub", `${since}. Everything stays readable, and a new entry or fix reopens it.`),
+          reopen ? h("div", "arch-row", reopen) : null,
+          this.archStatus,
+        ),
+      );
+    } else if (can && this.looksOver(st) && this.archLater() < st.head.seq) {
+      const yes = button("Archive", "btn primary", "archive");
+      yes.addEventListener("click", () => this.setArchive("on", yes, this.archStatus));
+      const later = h("button", { class: "linkish small", attrs: { type: "button" } }, "Not yet");
+      later.addEventListener("click", () => {
+        try {
+          localStorage.setItem(this.archLaterKey(), String(st.head.seq));
+        } catch {
+          // private mode: it shows again next time
+        }
+        replaceKids(this.archEl);
+      });
+      replaceKids(
+        this.archEl,
+        h(
+          "div",
+          { class: "card arch-card", attrs: { "aria-labelledby": "arch-t" } },
+          h("p", { class: "arch-t", attrs: { id: "arch-t" } }, icon("check", "icon"), h("span", null, "All settled up")),
+          h("p", "arch-sub", `Is ${st.name} over? Archive it: it moves under Archived on everyone's home page. Nothing is deleted.`),
+          h("div", "arch-row", yes, later),
+          this.archStatus,
+        ),
+      );
+    } else if (this.archStatus.classList.contains("ok")) {
+      // just reopened from here: the line that says so stays for this visit
+      replaceKids(this.archEl, h("div", "card arch-card", this.archStatus));
+    } else {
+      replaceKids(this.archEl);
+    }
+    this.renderArchiveCard(st, can, since);
+  }
+
+  /** The Group tab: "Archive this group" (a confirm first), or, archived, since when and Reopen. */
+  private renderArchiveCard(st: State, can: boolean, since: string): void {
+    if (!st.archived && !can) {
+      replaceKids(this.archRowEl);
+      return;
+    }
+    let body: Kid[];
+    if (st.archived) {
+      const reopen = can ? button("Reopen with my passkey", "btn", "key") : null;
+      reopen?.addEventListener("click", () => this.setArchive("off", reopen, this.archRowStatus));
+      body = [h("p", "arch-t", icon("archive", "icon"), h("span", null, "Archived")), h("p", "arch-sub", `${since}. Everything stays readable, and a new entry or fix reopens it.`), reopen, this.archRowStatus];
+    } else if (this.archConfirm) {
+      const go = button("Archive with my passkey", "btn primary", "key");
+      go.addEventListener("click", () => this.setArchive("on", go, this.archRowStatus));
+      const cancel = button("Cancel", "btn");
+      cancel.addEventListener("click", () => {
+        if (go.getAttribute("aria-busy") === "true") return;
+        this.archConfirm = false;
+        setStatus(this.archRowStatus, "", "");
+        this.renderArchiveCard(st, can, since);
+        this.archRowEl.querySelector<HTMLElement>(".arch-open")?.focus();
+      });
+      body = [
+        h("p", "arch-t", h("span", null, `Archive ${st.name}?`)),
+        h("p", "arch-sub", "It moves under Archived on everyone's home page. Nothing is deleted, and a new entry or fix reopens it."),
+        !st.entries.some((e) => !e.voided) || this.allSettled(st) ? null : h("p", "arch-warn", icon("warn", "icon sm"), h("span", null, "Not everyone is square yet.")),
+        h("div", "arch-btns", go, cancel),
+        this.archRowStatus,
+      ];
+    } else {
+      const open = button("Archive this group", "btn small arch-open", "archive");
+      open.addEventListener("click", () => {
+        this.archConfirm = true;
+        setStatus(this.archRowStatus, "", "");
+        this.renderArchiveCard(st, can, since);
+        this.archRowEl.querySelector<HTMLElement>(".arch-btns .btn.primary")?.focus();
+      });
+      body = [h("p", "arch-sub", `When ${st.name} is over. Nothing is deleted, and a new entry or fix reopens it.`), open, this.archRowStatus];
+    }
+    replaceKids(this.archRowEl, h("h3", null, "Archive"), h("div", "card arch-box", ...body));
+  }
+
+  /** Sign the note that archives ("on") or reopens ("off") the group; one passkey tap. */
+  private setArchive(to: "on" | "off", btn: HTMLButtonElement, status: HTMLElement): void {
+    void runBusy(
+      btn,
+      status,
+      async (step) => {
+        await this.sign((s) => {
+          if (to === "on" && s.archived) throw new Error("It's archived already.");
+          if (to === "off" && !s.archived) throw new Error("It's open already.");
+          const text = to === "on" ? (this.looksOver(s) ? "Archived: all settled." : "Archived.") : "Reopened.";
+          return { type: "assumption", body: { text, archive: to } };
+        }, step);
+        this.archConfirm = false;
+        const st = this.data.state;
+        // reopened on purpose: the suggestion stays away until something new is logged
+        if (to === "off" && st) {
+          try {
+            localStorage.setItem(this.archLaterKey(), String(st.head.seq));
+          } catch {
+            // private mode
+          }
+        }
+        // the line first, so the redraw keeps it where it belongs (the archived card, or the "open again" line)
+        setStatus(status, "ok", to === "on" ? `Archived. ${st?.name ?? "The group"} is under Archived on the home page now.` : "Open again.");
+        this.render();
+      },
+      (err) => describeError(err),
+    );
+  }
+
+  // ---------------------------------------------------------------- ways to pay (PAY_TO_WRITES)
+
+  /** The ways a payee takes, as pay-sheet chips: a member's own list, or every list of a party's members. */
+  private payWaysOf(st: State, to: string): PayPick[] {
+    const out: PayPick[] = [];
+    for (const id of to.split("+")) {
+      const m = st.members.find((x) => x.id === id);
+      m?.pay_to?.ways.forEach((way, i) => out.push({ key: `${id}:${i}`, member: id, way }));
+    }
+    return out;
+  }
+
+  /** A way picked on the sheet: it is who gets the payment (on a party's row too), and the note it suggests. */
+  private pickWay(p: PayConfirm, w: PayPick): void {
+    if (!p.sheet) return;
+    p.sheet.picked = w;
+    p.pick.to = w.member;
+    p.sheet.note.value = payNote(w.way);
+    p.sheet.tx.value = "";
+  }
+
+  /** The pay sheet inside a Settle up row: the payee's ways as chips, the picked one's details to copy (nothing is sent
+   * from here: the person pays in their own app), then Mark paid. */
+  private paySheet(st: State, p: PayConfirm, t: Transfer, cur: Currency, me: MemberId): HTMLElement {
+    const sheet = p.sheet!;
+    const ways = this.payWaysOf(st, t.to);
+    // the list changed under the open sheet (a newer record came in): the pick goes with it
+    if (sheet.picked && !ways.some((w) => w.key === sheet.picked!.key && canonical(w.way) === canonical(sheet.picked!.way))) sheet.picked = null;
+    const party = isParty(t.to);
+    const chips = ways.map((w) => {
+      const b = h(
+        "button",
+        { class: "t-way", attrs: { type: "button", "data-way": w.key, "data-kind": w.way.kind, "aria-pressed": String(sheet.picked?.key === w.key) } },
+        h("span", null, party ? `${nameOf(st, w.member)} · ${wayLabel(w.way)}` : wayLabel(w.way)),
+      );
+      b.addEventListener("click", () => {
+        if (payBusy(p)) return;
+        this.pickWay(p, w);
+        this.redrawMoney();
+        p.li?.querySelector<HTMLElement>(`.t-way[data-way="${CSS.escape(w.key)}"]`)?.focus();
+      });
+      return b;
+    });
+    const mark = button("Mark paid", "btn t-save");
+    mark.disabled = !sheet.picked;
+    mark.addEventListener("click", () => {
+      if (!sheet.picked || payBusy(p)) return;
+      sheet.marking = true;
+      if (!payBusy(p)) p.save.disabled = !p.pick.from || !p.pick.to;
+      this.redrawMoney();
+      p.save.focus();
+    });
+    return h(
+      "div",
+      { class: "t-confirm t-sheet", attrs: { role: "group", "aria-label": `Pay ${nameOf(st, t.to)}` } },
+      h("p", "t-q", `Pay ${sayName(st, t.to, me)} `, h("span", "amt-txt", money(t.amount, cur))),
+      h("div", { class: "t-way-chips", attrs: { role: "group", "aria-label": "How to pay" } }, ...chips),
+      sheet.picked
+        ? this.wayDetail(st, sheet.picked, t, cur)
+        : h("p", "t-hint", ways.length ? "Pick one. Copy the details into your bank or wallet app, then mark it paid here." : `${capital(sayName(st, t.to, me))} lists no ways to be paid now. Ask, or close this and use Mark paid.`),
+      h("div", "t-btns", mark, p.cancel),
+      p.status,
+    );
+  }
+
+  /** One way, to copy from: the value in full with Copy, who signed it and when, and a word if it changed lately. */
+  private wayDetail(st: State, w: PayPick, t: Transfer, cur: Currency, cryptoLine?: string): HTMLElement {
+    const m = st.members.find((x) => x.id === w.member);
+    const name = nameOf(st, w.member);
+    const copy = (label: string, text: string) => copyButton(() => text, label, "btn t-copy");
+    const rows: Kid[] = [];
+    const way = w.way;
+    if (way.kind === "revolut") {
+      const open = h("a", { class: "btn t-copy t-open", attrs: { href: `https://revolut.me/${encodeURIComponent(way.handle)}`, target: "_blank", rel: "noopener noreferrer" } }, "Open Revolut");
+      rows.push(h("p", "t-val mono", `@${way.handle}`), h("div", "t-copies", copy("Copy", `@${way.handle}`), open));
+    } else if (way.kind === "iban") {
+      rows.push(
+        h("p", "t-val mono t-iban", ibanGrouped(way.iban)),
+        h("p", "t-val t-holder", way.name),
+        way.bic ? h("p", "t-val mono t-bic", `BIC ${way.bic}`) : null,
+        h("div", "t-copies", copy("Copy IBAN", way.iban), copy("Copy name", way.name), way.bic ? copy("Copy BIC", way.bic) : null),
+      );
+    } else {
+      rows.push(
+        h("p", "t-net", `${wayLabel(way)}: send on ${netName(way.network)} only.`),
+        h("p", "t-val mono t-addr", way.address),
+        h("div", "t-copies", copy("Copy address", way.address)),
+        h("p", "t-auto", cryptoLine ?? this.cryptoAmount(way, t, cur)),
+      );
+    }
+    const p = m?.pay_to;
+    const day = p ? fmtDay(localDay(new Date(p.ts))) : "";
+    const lately = !!p?.changed && Date.now() - Date.parse(p.ts) < CHANGED_WARN_DAYS * DAY_MS;
+    return h(
+      "div",
+      { class: "t-detail", attrs: { "data-kind": way.kind } },
+      ...rows,
+      h("p", "t-signed", icon("key", "icon xs"), h("span", null, `Signed by ${name}'s passkey · set ${day}`)),
+      lately ? h("p", "t-changed", icon("warn", "icon xs"), h("span", null, `Changed on ${day}: if you didn't expect it, check with ${name} before sending.`)) : null,
+    );
+  }
+
+  /** What to send in crypto: USDC is dollars (the debt at today's market rate into USD, unless it is in USD).
+   * No rate: says so, and the amount as owed. */
+  private cryptoAmount(way: CryptoWay, t: Transfer, cur: Currency): string {
+    const token = way.token;
+    const into = token === "USDC" ? "USD" : token;
+    if (cur === into) return `Amount: ${bare(t.amount, cur)} ${token}`;
+    const today = localDay(new Date());
+    const table = this.dayLookup(today);
+    if (table === undefined) this.fetchDays([today]);
+    const rate = marketRate(table, cur, into);
+    if (!rate) return `No market rate here right now: owed ${money(t.amount, cur)}, in ${token} at today's rate.`;
+    try {
+      return `≈ ${bare(convertMinor(t.amount, cur, into, rate), into)} ${token} at today's rate`;
+    } catch {
+      return `Owed: ${money(t.amount, cur)}, in ${token} at today's rate.`;
+    }
+  }
+
+  /** The Group tab's "Ways to pay me", for the person signed in here with their passkey: their list, Remove, Add a way
+   * (checked here by the record's own rules before any passkey prompt), and one passkey check for the whole list. */
+  private renderPayTo(st: State): void {
+    const me = this.me()?.member ?? null;
+    const m = me ? st.members.find((x) => x.id === me) : undefined;
+    if (!this.payToOn || !m || !this.data.ok) {
+      replaceKids(this.payToEl);
+      return;
+    }
+    const f = (this.ptForm ??= this.buildPayTo());
+    const saved = m.pay_to?.ways ?? [];
+    if (!f.dirty && f.save.getAttribute("aria-busy") !== "true") f.draft = saved.map((w) => ({ ...w }));
+    const rows = f.draft.map((w, i) => {
+      const remove = h("button", { class: "linkish small pt-remove", attrs: { type: "button", "aria-label": `Remove ${wayLabel(w)}` } }, "Remove");
+      remove.addEventListener("click", () => {
+        if (f.save.getAttribute("aria-busy") === "true") return;
+        f.draft.splice(i, 1);
+        f.dirty = canonical(f.draft) !== canonical(saved);
+        setStatus(f.status, "", "");
+        this.renderPayTo(st);
+        this.payToEl.querySelector<HTMLElement>(".pt-remove, .pt-open")?.focus();
+      });
+      return h(
+        "li",
+        { class: "pt-way", attrs: { "data-kind": w.kind } },
+        h(
+          "div",
+          "pt-main",
+          h("p", "pt-what", wayLabel(w)),
+          h("p", "pt-val mono", w.kind === "crypto" ? w.address : wayValue(w)),
+          w.kind === "iban" ? h("p", "pt-holder", w.name, w.bic ? ` · BIC ${w.bic}` : "") : null,
+        ),
+        remove,
+      );
+    });
+    const list = rows.length ? h("ul", "pt-list", ...rows) : h("p", "pt-none", "None yet. Add how people can pay you back.");
+    let tail: Kid[];
+    if (f.adding) {
+      tail = [this.payToAdd(f)];
+    } else {
+      const open = button("Add a way", "btn small pt-open", "plus");
+      open.disabled = f.draft.length >= MAX_WAYS;
+      open.addEventListener("click", () => {
+        f.adding = true;
+        setStatus(f.addStatus, "", "");
+        this.renderPayTo(st);
+        this.payToEl.querySelector<HTMLElement>(`.pt-kind[aria-pressed="true"]`)?.focus();
+      });
+      tail = [open, f.draft.length >= MAX_WAYS ? h("p", "hint", `At most ${MAX_WAYS}.`) : null];
+    }
+    const undo = h("button", { class: "linkish small", attrs: { type: "button" } }, "Undo changes");
+    undo.addEventListener("click", () => {
+      if (f.save.getAttribute("aria-busy") === "true") return;
+      f.dirty = false;
+      f.adding = false;
+      setStatus(f.status, "", "");
+      this.renderPayTo(st);
+    });
+    replaceKids(
+      this.payToEl,
+      h("h3", null, "Ways to pay me"),
+      h(
+        "div",
+        "card pt-card",
+        h("p", "pt-sub", `${this.w("Everyone in the group sees these.", "You both see these.")} Only your passkey can change them.`),
+        list,
+        ...tail,
+        f.dirty ? h("div", "pt-btns", f.save, undo) : null,
+        f.status,
+      ),
+    );
+  }
+
+  /** The controls, made once: the fields of every kind, Add, Save, and the two status lines. */
+  private buildPayTo(): PayToForm {
+    const input = (id: string, o: Record<string, string> = {}) =>
+      h("input", { class: "input pt-in", attrs: { id, type: "text", autocomplete: "off", autocapitalize: "off", spellcheck: "false", ...o } });
+    const f: PayToForm = {
+      draft: [],
+      dirty: false,
+      adding: false,
+      kind: "revolut",
+      handle: input("pt-handle", { placeholder: "@yourtag", maxlength: "60" }),
+      iban: input("pt-iban", { placeholder: "DE89 3704 0044 0532 0130 00", maxlength: "50", autocapitalize: "characters" }),
+      name: input("pt-name", { placeholder: "Name on the account", maxlength: "70", autocapitalize: "words", autocomplete: "name" }),
+      bic: input("pt-bic", { placeholder: "Optional", maxlength: "11", autocapitalize: "characters" }),
+      address: input("pt-address", { maxlength: "120" }),
+      add: button("Add", "btn primary small pt-add"),
+      save: button("Save with my passkey", "btn primary pt-save", "key"),
+      addStatus: statusLine(),
+      status: statusLine(),
+    };
+    for (const el of [f.handle, f.iban, f.name, f.bic, f.address]) {
+      el.addEventListener("input", () => {
+        el.removeAttribute("aria-invalid");
+        setStatus(f.addStatus, "", "");
+      });
+      el.addEventListener("keydown", (ev) => {
+        if (ev.key === "Enter" && !ev.isComposing) {
+          ev.preventDefault();
+          f.add.click();
+        }
+      });
+    }
+    f.add.addEventListener("click", () => this.addWay(f));
+    f.save.addEventListener("click", () => this.savePayTo(f));
+    return f;
+  }
+
+  /** "Add a way": the kind, its fields, Add and Cancel. */
+  private payToAdd(f: PayToForm): HTMLElement {
+    const kinds = WAY_KINDS.map((k) => {
+      const b = h("button", { class: "pt-kind", attrs: { type: "button", "data-kind": k.id, "aria-pressed": String(f.kind === k.id) } }, k.label);
+      b.addEventListener("click", () => {
+        f.kind = k.id;
+        setStatus(f.addStatus, "", "");
+        if (this.data.state) this.renderPayTo(this.data.state);
+        this.payToEl.querySelector<HTMLElement>(`.pt-kind[data-kind="${CSS.escape(k.id)}"]`)?.focus();
+      });
+      return b;
+    });
+    const field = (label: string, el: HTMLInputElement, hint?: string) =>
+      h("label", { class: "field pt-field", attrs: { for: el.id } }, h("span", null, label), el, hint ? h("span", "hint", hint) : null);
+    const pair = PAY_PAIRS.find((p) => p.id === f.kind);
+    let fields: Kid[];
+    if (f.kind === "revolut") fields = [field("Revolut tag", f.handle, "Your @tag, from your Revolut profile.")];
+    else if (f.kind === "iban") fields = [field("IBAN", f.iban), field("Account holder", f.name), field("BIC (optional)", f.bic)];
+    else {
+      f.address.placeholder = pair?.network === "solana" ? "Your Solana address" : "0x…";
+      fields = [field(`Address on ${netName(pair?.network ?? "")}`, f.address, `Only ${pair?.label ?? ""}: money sent on another network can be lost.`)];
+    }
+    const cancel = button("Cancel", "btn small quiet");
+    cancel.addEventListener("click", () => {
+      f.adding = false;
+      setStatus(f.addStatus, "", "");
+      if (this.data.state) this.renderPayTo(this.data.state);
+      this.payToEl.querySelector<HTMLElement>(".pt-open")?.focus();
+    });
+    return h(
+      "div",
+      { class: "pt-add-box", attrs: { role: "group", "aria-label": "Add a way to pay you" } },
+      h("div", { class: "pt-kinds", attrs: { role: "group", "aria-label": "Kind" } }, ...kinds),
+      ...fields,
+      h("div", "pt-add-btns", f.add, cancel),
+      f.addStatus,
+    );
+  }
+
+  /** Add the typed way to the draft, checked by the record's own rules (core/payto.ts): nothing wrong reaches a
+   * passkey prompt. */
+  private addWay(f: PayToForm): void {
+    let way: PayWay;
+    let field: HTMLInputElement;
+    if (f.kind === "revolut") {
+      way = { kind: "revolut", handle: revolutHandle(f.handle.value) };
+      field = f.handle;
+    } else if (f.kind === "iban") {
+      const bic = ibanCompact(f.bic.value);
+      way = { kind: "iban", iban: ibanCompact(f.iban.value), name: cleanInput(f.name.value, true), ...(bic ? { bic } : {}) };
+      field = f.iban;
+    } else {
+      const pair = PAY_PAIRS.find((p) => p.id === f.kind)!;
+      way = { kind: "crypto", network: pair.network, token: pair.token, address: f.address.value.trim() };
+      field = f.address;
+    }
+    const problem = wayProblem(way);
+    if (problem) {
+      // which field: the name and the BIC have their own words
+      const bad = /^name\b/.test(problem) ? f.name : /^bic\b/.test(problem) ? f.bic : field;
+      bad.setAttribute("aria-invalid", "true");
+      setStatus(f.addStatus, "error", `${wayText(problem)}.`);
+      bad.focus();
+      return;
+    }
+    if (f.draft.length >= MAX_WAYS) {
+      setStatus(f.addStatus, "error", `At most ${MAX_WAYS} ways.`);
+      return;
+    }
+    try {
+      checkWays([...f.draft, way]);
+    } catch {
+      setStatus(f.addStatus, "error", "That one is on the list already.");
+      return;
+    }
+    f.draft.push(way);
+    f.dirty = true;
+    f.adding = false;
+    for (const el of [f.handle, f.iban, f.name, f.bic, f.address]) el.value = "";
+    setStatus(f.addStatus, "", "");
+    setStatus(f.status, "", "");
+    if (this.data.state) this.renderPayTo(this.data.state);
+    this.payToEl.querySelector<HTMLElement>(".pt-save")?.focus();
+  }
+
+  /** Sign the whole list (`pay_to`, passkey-only): one passkey check. */
+  private savePayTo(f: PayToForm): void {
+    const ways = f.draft.map((w) => ({ ...w }));
+    void runBusy(
+      f.save,
+      f.status,
+      async (step) => {
+        await this.sign((st) => {
+          const now = st.members.find((x) => x.id === this.me()?.member)?.pay_to?.ways ?? [];
+          if (canonical(checkWays(ways)) === canonical(now)) throw new Error("Nothing changed: these are your ways to be paid already.");
+          return { type: "pay_to", body: { ways } };
+        }, step);
+        f.dirty = false;
+        setStatus(f.status, "ok", ways.length ? `Saved. ${this.w("Everyone in the group", "You both")} can see how to pay you now.` : "Saved: no ways to pay you listed now.");
+        this.render();
+      },
+      (err) => describeError(err),
+    );
+  }
+
+  /** For a week after someone changed how to pay them, everyone else sees one line on History and Balances, until
+   * they tap Got it (kept on this phone, per change). */
+  private renderPayStrip(st: State): void {
+    const me = this.me()?.member ?? null;
+    const seen = this.paySeen();
+    const now = Date.now();
+    const changed = st.members.filter((m: Member) => {
+      const p = m.pay_to;
+      return m.id !== me && m.removed_seq === null && !!p?.changed && p.ways.length > 0 && now - Date.parse(p.ts) < CHANGE_STRIP_DAYS * DAY_MS && seen[m.id] !== p.seq;
+    });
+    replaceKids(
+      this.payStripEl,
+      ...changed.map((m) => {
+        const p = m.pay_to!;
+        const got = h("button", { class: "linkish small", attrs: { type: "button" } }, "Got it");
+        got.addEventListener("click", () => {
+          try {
+            localStorage.setItem(PAY_SEEN_KEY + this.data.group, JSON.stringify({ ...this.paySeen(), [m.id]: p.seq }));
+          } catch {
+            // private mode: it shows again next time
+          }
+          if (this.data.state) this.renderPayStrip(this.data.state);
+        });
+        return h(
+          "div",
+          { class: "card pt-strip", attrs: { role: "status", "data-m": m.id } },
+          icon("info", "icon"),
+          h("p", "pt-strip-t", `${m.name} changed their payment details on ${fmtDay(localDay(new Date(p.ts)))}, signed by their passkey. Check with ${m.name} before sending money.`),
+          got,
+        );
+      }),
+    );
+  }
+
+  // ---------------------------------------------------------------- payment requests (REQUEST_WRITES)
+
+  /** "Ana asked Ben + Cy to pay", "You withdrew the payment request to Ben": a request's row name in History (with
+   * the parties as they were when it was asked). */
+  private requestName(st: State, seq: number, by: MemberId, r: { from: MemberId; cancel?: "yes" }, me: MemberId | null): string {
+    const them = sayName(st, sideAt(st, r.from, seq), me);
+    return r.cancel ? `${capital(sayName(st, by, me))} withdrew the payment request to ${them}` : `${capital(sayName(st, by, me))} asked ${them} to pay`;
+  }
+
+  /**
+   * On a Settle up row someone owes me (or my party): "Ask to pay", or, while a request is open, "Asked · 19 Dec"
+   * (which opens Remind and Withdraw). Once per pair of sides: in Each currency, or Per person, the same pair can have
+   * several rows. Never between two people who settle as one, and never on a closed tab. True when this row holds the
+   * open confirm.
+   */
+  private askRow(st: State, li: HTMLElement, t: Transfer, me: MemberId, shown: Set<string>): boolean {
+    if (st.closed || !hasMe(t.to, me) || hasMe(t.from, me)) return false;
+    // the member the request names: on a party's row, the first of them still in the group (the party is asked as one)
+    const from = t.from.split("+").find((m) => st.members.some((x) => x.id === m && x.removed_seq === null));
+    if (!from || sameSide(st, from, me)) return false;
+    const side = sideKey(st, from);
+    const pair = `${side}>${sideKey(st, me)}`;
+    if (shown.has(pair)) return false;
+    shown.add(pair);
+    const open = requestBetween(st, me, from);
+    // a new ask only when that side owes mine as Settle up counts it (parties together): Per person can show a row
+    // that the parties net away
+    if (!open && !owedNow(st, from, me, this.dayLookup).rows.length) return false;
+    const a = this.ask?.pair === pair ? this.ask : null;
+    const btn = h(
+      "button",
+      { class: `t-ask${open ? " t-asked" : ""}`, attrs: { type: "button", "data-pair": pair, "aria-expanded": String(!!a) } },
+      open ? `Asked · ${fmtDay(localDay(new Date(open.ts)))}` : "Ask to pay",
+    );
+    btn.addEventListener("click", () => this.openAsk(pair, from, side, open?.seq ?? null));
+    li.classList.add("askable");
+    li.appendChild(btn);
+    if (!a) return false;
+    li.classList.add("paying");
+    li.appendChild(this.askBox(st, a, me, open ?? null));
+    return true;
+  }
+
+  private openAsk(pair: string, from: MemberId, side: string, openSeq: number | null): void {
+    if (this.ask?.busy || (this.pay && payBusy(this.pay))) return;
+    this.pay = null;
+    const a: AskConfirm = {
+      pair,
+      from,
+      side,
+      openSeq,
+      save: button("Ask with my passkey", "btn t-save", "key"),
+      withdraw: button("Withdraw the request", "btn t-cancel"),
+      close: button("Cancel", "btn t-cancel"),
+      status: statusLine(),
+      busy: false,
+    };
+    a.save.addEventListener("click", () => this.sendAsk(a, false, a.save));
+    a.withdraw.addEventListener("click", () => this.sendAsk(a, true, a.withdraw));
+    a.close.addEventListener("click", () => {
+      if (a.busy) return;
+      this.ask = null;
+      this.redrawMoney();
+      this.settleEl.querySelector<HTMLElement>(`.t-ask[data-pair="${CSS.escape(pair)}"]`)?.focus();
+    });
+    this.ask = a;
+    this.redrawMoney();
+    (a.save.isConnected ? a.save : a.close).focus();
+  }
+
+  /** The confirm inside the row: who is asked (their whole side) and how they hear of it; a word when I list no ways. */
+  private askBox(st: State, a: AskConfirm, me: MemberId, open: OpenRequest | null): HTMLElement {
+    const them = sayName(st, a.side, me);
+    const many = a.side.includes("+");
+    const fresh = !!open && Date.now() - Date.parse(open.ts) < REMIND_AFTER_MS;
+    const noWays = waysOf(st, me).length === 0;
+    setLabel(a.save, open ? "Remind with my passkey" : "Ask with my passkey");
+    const addWays = h("button", { class: "linkish small rq-add", attrs: { type: "button" } }, "Add your ways");
+    addWays.addEventListener("click", () => {
+      this.setTab("group");
+      this.payToEl.scrollIntoView({ behavior: motion(), block: "start" });
+    });
+    const told = `${many ? "They each get" : "They get"} a notification (if they turned them on) and ${many ? "their assistants tell them" : "their assistant tells them"} the next time it checks, with your ways to be paid.`;
+    const box = h(
+      "div",
+      { class: "t-confirm rq-confirm", attrs: { role: "group", "aria-label": open ? "Remind or withdraw" : "Ask to pay" } },
+      open
+        ? h("p", "t-q", `You asked ${them} on ${fmtDay(localDay(new Date(open.ts)))}. A payment from ${many ? "either of them" : "them"} answers it.`)
+        : h("p", "t-q", `Ask ${them} to pay you back?`),
+      open && fresh ? h("p", "rq-line", "Asked minutes ago: they were told then.") : h("p", "rq-line", `${told} It stands for what Settle up shows when they look: no amount is fixed.`),
+      noWays && this.payToOn ? h("p", "rq-line rq-noways", "You list no ways to be paid yet, so they won't see where to send it. ", addWays) : null,
+      h("div", "t-btns", open && fresh ? null : a.save, open ? a.withdraw : null, a.close),
+      a.status,
+    );
+    box.addEventListener("keydown", (ev) => {
+      if (ev.key === "Escape") a.close.click();
+    });
+    return box;
+  }
+
+  /** Sign the request (or its withdrawal): a note with `request`, one passkey check. It is checked again on the record
+   * as it is when signing (the latest is fetched first): the same side, the same open request, something still owed. */
+  private sendAsk(a: AskConfirm, cancel: boolean, btn: HTMLButtonElement): void {
+    if (a.busy) return;
+    a.busy = true;
+    let them = "";
+    void runBusy(
+      btn,
+      a.status,
+      async (step) => {
+        await this.sign((st) => {
+          const me = this.me()!.member;
+          them = nameOf(st, sideKey(st, a.from));
+          if (`${sideKey(st, a.from)}>${sideKey(st, me)}` !== a.pair) throw new Error("Who settles as one changed since you opened this: look at Settle up again.");
+          const open = requestBetween(st, me, a.from);
+          if ((open?.seq ?? null) !== a.openSeq) throw new Error(open ? `${them} ${a.side.includes("+") ? "were" : "was"} asked again meanwhile: look at it again.` : "That request was answered or withdrawn meanwhile: look at Settle up again.");
+          if (cancel && !open) throw new Error(`There is no open request to ${them} now.`);
+          if (!cancel && open && Date.now() - Date.parse(open.ts) < REMIND_AFTER_MS) throw new Error(`${them} ${a.side.includes("+") ? "were" : "was"} asked minutes ago and told then.`);
+          if (!cancel && !owedNow(st, a.from, me, this.dayLookup).rows.length) throw new Error(`Settle up shows nothing owed to you by ${them} now.`);
+          const mine = nameOf(st, me);
+          return {
+            type: "assumption",
+            body: cancel ? { text: `${mine} withdrew the request to ${them}`, request: { from: a.from, cancel: "yes" } } : { text: `${mine} asks ${them} to settle up`, request: { from: a.from } },
+          };
+        }, step);
+        this.ask = null;
+        setStatus(this.settleStatus, "ok", cancel ? `The request to ${them} is withdrawn.` : `Asked: ${them} ${them.includes("+") ? "are" : "is"} told on their phone and by their assistant.`);
+        this.render();
+      },
+      (err) => describeError(err),
+    ).finally(() => {
+      a.busy = false;
+    });
+  }
+
+  /** The Each currency row (parties together) that is exactly a request's figure, if Settle up has one: then Pay can
+   * open its sheet. A figure in the main currency that mixes several currencies has none. */
+  private requestRow(st: State, mySide: string, theirSide: string, owed: Owed): { cur: Currency; amount: number } | null {
+    if (owed.rows.length !== 1) return null;
+    const { amt, cur } = owed.rows[0]!;
+    const net = balances(st)[cur];
+    if (!net) return null;
+    const hit = simplify(st.together.length ? mergeNet(net, st.together) : net).find((t) => t.from === mySide && t.to === theirSide && t.amount === amt);
+    return hit ? { cur, amount: amt } : null;
+  }
+
+  /**
+   * For the person signed in here: one card per open request to them (their party included): who asks, what Settle up
+   * shows they owe that person now (the main currency, as the views), when it was asked, the asker's ways (signed by
+   * their passkey: only a passkey sets them), and Pay. Shown whether or not the server still takes new requests; on a
+   * closed tab, with nothing to tap.
+   */
+  private renderRequests(st: State): void {
+    const me = this.me()?.member ?? null;
+    const list = me && this.data.ok ? requestsTo(st, me) : [];
+    if (!list.length) {
+      this.rqPay = null;
+      replaceKids(this.reqEl);
+      return;
+    }
+    if (this.rqPay && !list.some((r) => r.seq === this.rqPay!.seq)) this.rqPay = null;
+    const main = mainCurrencyOf(st)?.currency;
+    if (main) this.fetchDays(marketDays(st.entries, main));
+    const mySide = sideKey(st, me!);
+    replaceKids(
+      this.reqEl,
+      ...list.map((r) => {
+        const asker = nameOf(st, r.by);
+        const theirSide = sideKey(st, r.by);
+        const others = sideOf(st, me!).filter((m) => m !== me).map((m) => nameOf(st, m));
+        const you = others.length ? `you and ${andList(others)}` : "you";
+        const owed = owedNow(st, me!, r.by, this.dayLookup);
+        const ways = [...new Set(waysOf(st, r.by).map(wayLabel))];
+        const day = fmtDay(localDay(new Date(r.ts)));
+        const amount = owed.rows.map((x) => money(x.amt, x.cur)).join(" + ");
+        const payable = this.payToOn && ways.length > 0;
+        const exact = owed.rows.length ? this.requestRow(st, mySide, theirSide, owed) : null;
+        // the ways panel only while it applies: a figure that is one row now, no ways, nothing owed, a closed tab: shut
+        if (this.rqPay?.seq === r.seq && (exact || !payable || !owed.rows.length || st.closed)) this.rqPay = null;
+        const open = this.rqPay?.seq === r.seq;
+        let action: HTMLElement | null = null;
+        if (owed.rows.length && !st.closed) {
+          action = button(payable ? "Pay" : "Mark paid", "btn primary rq-pay");
+          action.setAttribute("aria-expanded", String(open));
+          // Settle up has that very figure as one row: its sheet (or Mark paid); else the ways here, in full
+          action.addEventListener("click", () => (exact ? this.payRequest(r, exact.cur, payable) : this.toggleRequestPay(r.seq, payable)));
+          if (open && !exact) action = null;
+        }
+        const card = h(
+          "div",
+          { class: `card rq-card${open ? " rq-open" : ""}`, attrs: { role: "status", "data-rq": String(r.seq) } },
+          icon("payment", "icon"),
+          h(
+            "div",
+            "rq-main",
+            owed.rows.length ? h("p", "rq-t", `${asker} asks ${you} to pay `, h("span", "amt-txt", amount)) : h("p", "rq-t", `${asker} asked ${you} to pay`),
+            h("p", "rq-sub", owed.rows.length ? `What Settle up shows now · asked ${day}` : `On ${day}. Settle up shows nothing owed to ${asker} now.`),
+            owed.rows.length
+              ? h("p", "rq-ways", ways.length ? `${asker}'s ways, signed by their passkey: ${orList(ways)}.` : `${asker} has listed no ways to be paid yet: ask them how, then mark it paid here.`)
+              : null,
+          ),
+          action,
+        );
+        if (open && owed.rows.length && !st.closed) card.appendChild(this.requestSheet(st, r, mySide, theirSide, owed));
+        return card;
+      }),
+    );
+  }
+
+  /** Pay on a request's card when Settle up has no single row for its figure: the ways shown on the card itself. */
+  private toggleRequestPay(seq: number, payable: boolean): void {
+    const st = this.data.state;
+    if (!st) return;
+    if (!payable) {
+      // nothing to copy: Settle up's rows, to mark what was paid
+      this.toSettle(st);
+      return;
+    }
+    this.rqPay = this.rqPay?.seq === seq ? null : { seq, pick: null };
+    this.renderRequests(st);
+    this.reqEl.querySelector<HTMLElement>(`[data-rq="${seq}"] .t-way`)?.focus();
+  }
+
+  /** The asker's ways as chips; the picked one in full with Copy (as the pay sheet); then how to mark it paid. */
+  private requestSheet(st: State, r: OpenRequest, mySide: string, theirSide: string, owed: Owed): HTMLElement {
+    const s = this.rqPay!;
+    const ways = this.payWaysOf(st, theirSide);
+    if (s.pick && !ways.some((w) => w.key === s.pick!.key && canonical(w.way) === canonical(s.pick!.way))) s.pick = null;
+    const party = theirSide.includes("+");
+    const chips = ways.map((w) => {
+      const b = h(
+        "button",
+        { class: "t-way", attrs: { type: "button", "data-way": w.key, "data-kind": w.way.kind, "aria-pressed": String(s.pick?.key === w.key) } },
+        h("span", null, party ? `${nameOf(st, w.member)} · ${wayLabel(w.way)}` : wayLabel(w.way)),
+      );
+      b.addEventListener("click", () => {
+        s.pick = w;
+        this.renderRequests(st);
+        this.reqEl.querySelector<HTMLElement>(`[data-rq="${r.seq}"] .t-way[data-way="${CSS.escape(w.key)}"]`)?.focus();
+      });
+      return b;
+    });
+    const first = owed.rows[0]!;
+    const t: Transfer = { from: mySide, to: theirSide, amount: first.amt };
+    const crypto = s.pick?.way.kind === "crypto" ? this.cryptoTotal(s.pick.way, owed) : undefined;
+    const settle = button("Open Settle up", "btn t-cancel rq-settle");
+    settle.addEventListener("click", () => this.toSettle(st));
+    const close = button("Close", "btn t-cancel");
+    close.addEventListener("click", () => {
+      this.rqPay = null;
+      this.renderRequests(st);
+      this.reqEl.querySelector<HTMLElement>(`[data-rq="${r.seq}"] .rq-pay`)?.focus();
+    });
+    return h(
+      "div",
+      { class: "transfer paying rq-sheet" },
+      h(
+        "div",
+        { class: "t-confirm t-sheet", attrs: { role: "group", "aria-label": `Pay ${nameOf(st, r.by)}` } },
+        h("div", { class: "t-way-chips", attrs: { role: "group", "aria-label": "How to pay" } }, ...chips),
+        s.pick ? this.wayDetail(st, s.pick, t, first.cur, crypto) : h("p", "t-hint", "Pick one. Copy the details into your bank or wallet app."),
+        h("p", "rq-line", "Settle up has this in more than one currency, so there's no single row to mark. Once you've paid, tell your assistant what you sent, or mark each row paid on Settle up."),
+        h("div", "t-btns", settle, close),
+      ),
+    );
+  }
+
+  /** What to send in crypto for a request's whole figure: every part at today's market rate into the token's currency,
+   * summed; when any part has no rate here, no single amount (never the first part passed off as the whole). */
+  private cryptoTotal(way: CryptoWay, owed: Owed): string {
+    const token = way.token;
+    const into = token === "USDC" ? "USD" : token;
+    const owes = owed.rows.map((x) => money(x.amt, x.cur)).join(" + ");
+    const today = localDay(new Date());
+    const table = this.dayLookup(today);
+    if (table === undefined) this.fetchDays([today]);
+    let sum = 0;
+    for (const x of owed.rows) {
+      if (x.cur === into) {
+        sum += x.amt;
+        continue;
+      }
+      const rate = marketRate(table, x.cur, into);
+      if (!rate) return `No single amount here right now: owed ${owes}, in ${token} at today's rate.`;
+      try {
+        sum += convertMinor(x.amt, x.cur, into, rate);
+      } catch {
+        return `Owed: ${owes}, in ${token} at today's rate.`;
+      }
+    }
+    return `≈ ${bare(sum, into)} ${token} at today's rate (all of ${owes})`;
+  }
+
+  /** Settle up in Each currency with parties together, scrolled to. */
+  private toSettle(st: State): void {
+    this.setTab("money");
+    if (this.showIn || this.perPerson) {
+      this.showIn = "";
+      this.showInPicked = true;
+      this.perPerson = false;
+      this.renderMoney(st);
+      this.renderHistory(st);
+    }
+    this.settleEl.scrollIntoView({ behavior: motion(), block: "start" });
+  }
+
+  /** Pay from a request's card when Settle up has its figure as one row: that row's pay sheet (or Mark paid), in Each
+   * currency with parties together. */
+  private payRequest(r: OpenRequest, cur: Currency, payable: boolean): void {
+    const st = this.data.state;
+    const me = this.me()?.member;
+    if (!st || !me) return;
+    this.toSettle(st);
+    const key = `${cur}|${sideKey(st, me)}|${sideKey(st, r.by)}`;
+    const row = this.settleEl.querySelector<HTMLElement>(`li[data-key="${CSS.escape(key)}"]`);
+    if (!row) return;
+    row.querySelector<HTMLButtonElement>(payable ? ".t-pay" : ".t-markpaid")?.click();
+    this.settleEl.querySelector<HTMLElement>(`li[data-key="${CSS.escape(key)}"]`)?.scrollIntoView({ behavior: motion(), block: "center" });
+  }
+
+  private paySeen(): Record<string, number> {
+    try {
+      const v = JSON.parse(localStorage.getItem(PAY_SEEN_KEY + this.data.group) ?? "{}") as unknown;
+      return v && typeof v === "object" && !Array.isArray(v) ? (v as Record<string, number>) : {};
+    } catch {
+      return {};
+    }
+  }
+
   private renderMembers(st: State): void {
     // a tab: "You and Dana", no admin, nobody to invite or take out
     if (this.tabUi) {
@@ -2755,7 +4804,8 @@ class Dashboard {
       }
       ul.appendChild(li);
     }
-    replaceKids(this.membersEl, h("h3", null, "Members"), this.memberPanels, h("div", "card", ul));
+    replaceKids(this.memberList, ul);
+    if (!this.adminEl.isConnected || !this.membersEl.contains(this.adminEl)) replaceKids(this.membersEl, h("h3", null, "Members"), this.memberPanels, h("div", "card members-card", this.memberList, this.adminEl));
   }
 
   /** A join link shown once, in `panels`. */
@@ -2850,12 +4900,13 @@ class Dashboard {
     forget.addEventListener("click", () => {
       if (!window.confirm(`Unlink ${who}'s passkey from this phone's view${this.w(" of the group", "")}? (The passkey itself stays.)`)) return;
       forgetMe(this.data.group);
+      this.resetTicks();
       this.mineBuiltFor = null;
       this.render();
     });
     this.pruneLinks(st);
     const reuse = this.reuseCard(st, me);
-    replaceKids(this.mineEl, h("h3", null, "My links", h("span", "h2-sub", who)), expiry, reuse, h("div", "card", this.mineList, this.mineActions), this.sealCard(st, me.member), forget);
+    replaceKids(this.mineEl, h("h3", null, "My links", h("span", "h2-sub", who)), expiry, reuse, h("div", "card", this.mineList, this.mineActions), this.sealCard(st, me.member), this.ticksCard(), forget);
   }
 
   /**
@@ -3017,7 +5068,8 @@ class Dashboard {
       if (me) this.buildNoteForm();
     }
     this.noteRefresh?.(st);
-    const notes = st.assumptions ?? [];
+    // a payment request is no agreement to follow: History has it, the Notes do not
+    const notes = (st.assumptions ?? []).filter((a) => !a.request);
     replaceKids(
       this.notesList,
       notes.length
@@ -3123,27 +5175,11 @@ class Dashboard {
     replaceKids(this.noteForm, det);
   }
 
-  private buildThisIsMe(st: State): void {
+  private buildThisIsMe(_st: State): void {
     const status = statusLine();
     const btn = button("This is me: use my passkey", "btn primary", "key");
     btn.addEventListener("click", () => {
-      void runBusy(btn, status, async (step) => {
-        const problem = passkeyProblem();
-        if (problem) throw new Error(problem);
-        step("Pick your Chit passkey…");
-        let cred: string;
-        try {
-          cred = await pickPasskey();
-        } catch (err) {
-          throw new Error(passkeyErrorMessage(err, "looking for your passkey"));
-        }
-        const cur = this.data.state ?? st;
-        const m = cur.members.find((x) => x.passkey?.cred === cred && x.removed_seq === null);
-        if (!m) throw new Error(this.w("That passkey isn't a member of this group. Pick the one named after you and this group.", "That passkey isn't one of the two here. Pick the one with your name."));
-        saveGroup(this.data.group, { view_key: this.data.viewKey, me: { member: m.id, cred } });
-        this.mineBuiltFor = null;
-        this.render();
-      }, (err) => describeError(err));
+      void runBusy(btn, status, (step) => this.thisIsMe(step), (err) => describeError(err));
     });
     append(
       this.mineActions,
@@ -3238,8 +5274,7 @@ class Dashboard {
     }
     if (this.adminBuilt) return;
     this.adminBuilt = true;
-    const panels = h("div", "panels");
-    const input = h("input", { class: "input", attrs: { id: "invite-name", type: "text", maxlength: "80", placeholder: "Ben", autocomplete: "off" } });
+    const input = h("input", { class: "input", attrs: { id: "invite-name", type: "text", maxlength: "80", placeholder: "Their name", "aria-label": "Their name", autocomplete: "off", enterkeyhint: "done" } });
     const status = statusLine();
     const btn = button("Invite", "btn primary");
     btn.addEventListener("click", () => {
@@ -3263,7 +5298,8 @@ class Dashboard {
           member = `m${s.members.length + 1}`;
           return { type: "invite", body: { member, name, invite_key: k.pub } };
         }, step);
-        this.showJoinLink(panels, cur.name, member, name, k.seed);
+        this.showJoinLink(this.memberPanels, cur.name, member, name, k.seed);
+        row.open = false;
         input.value = "";
         setLabel(btn, "Invite");
       }, (err) => {
@@ -3271,19 +5307,19 @@ class Dashboard {
         return describeError(err);
       });
     });
-    replaceKids(
-      this.adminEl,
-      h("h3", null, "Invite someone"),
-      panels,
-      h(
-        "div",
-        "card form",
-        h("label", { class: "field", attrs: { for: "invite-name" } }, h("span", null, "Their name"), input),
-        btn,
-        h("p", "hint", "You get a join link to send them. Your phone asks for your passkey once. Only your passkey can invite: Claude can't."),
-        status,
-      ),
+    input.addEventListener("keydown", (e) => {
+      if (e.key === "Enter" && !e.isComposing) btn.click();
+    });
+    const row = h(
+      "details",
+      "invite-row",
+      h("summary", null, h("span", "inv-plus", icon("plus", "icon sm")), h("span", null, "Invite someone")),
+      h("div", "inv-body", h("div", "inv-line", input, btn), h("p", "hint", "Your passkey signs it. You get a link to send them."), status),
     );
+    row.addEventListener("toggle", () => {
+      if (row.open) input.focus({ preventScroll: true });
+    });
+    replaceKids(this.adminEl, row);
   }
 
   /** The verified events in memory as a JSON file; rebuilt only when the record changed. */

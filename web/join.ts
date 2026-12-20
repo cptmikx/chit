@@ -13,7 +13,7 @@ import { mountDashboard } from "./dashboard.ts";
 import { myPasskeys, tabInviteText, tabSteps, type MyPasskey } from "./tab.ts";
 import { welcomePanel } from "./welcome.ts";
 import { tabMemo } from "./tab-view.ts";
-import { loadGroup, saveGroup } from "./store.ts";
+import { dropOthersTicks, loadGroup, saveGroup } from "./store.ts";
 import { messageView } from "./home.ts";
 
 const SESSION_DAYS = 90;
@@ -165,8 +165,11 @@ export async function renderJoin(root: HTMLElement, r: { group: string; viewKey:
           throw new Error(`This join can't be recorded: ${describeError(err)}`);
         }
         step("Joining…");
+        // the passkey that just joined proves this device: its ticks go with the person's other devices from the start
+        let tickLink: { tick_link?: { token: string; member: string; cred: string } } = {};
         try {
-          await postEvent(r.group, r.viewKey, signed);
+          const { device } = await postEvent(r.group, r.viewKey, signed, { link: true });
+          if (device && device.member === member.id) tickLink = { tick_link: { token: device.token, member: member.id, cred: pk.cred } };
         } catch (err) {
           if (err instanceof StaleError) {
             data.lastPull = 0;
@@ -175,16 +178,18 @@ export async function renderJoin(root: HTMLElement, r: { group: string; viewKey:
           throw err;
         }
         data.adoptOwn(signed, next);
+        // someone else was signed in here before: their ticks are theirs
+        dropOthersTicks(r.group, member.id);
         if (isTab) {
           const starter = st.members.find((m) => m.id !== member.id)?.name ?? "";
-          saveGroup(r.group, { view_key: r.viewKey, name: st.name, me: { member: member.id, cred: pk.cred }, tab: tabMemo(st, starter) });
+          saveGroup(r.group, { view_key: r.viewKey, name: st.name, me: { member: member.id, cred: pk.cred }, ...tickLink, tab: tabMemo(st, starter) });
           history.replaceState(null, "", dash.slice(location.origin.length));
           session = null;
           await mountDashboard(root, { data, tabWelcome: (host) => tabSteps(host, { other: starter, joined: true }), preloaded: true });
           window.scrollTo(0, 0);
           return;
         }
-        saveGroup(r.group, { view_key: r.viewKey, name: st.name, me: { member: member.id, cred: pk.cred } });
+        saveGroup(r.group, { view_key: r.viewKey, name: st.name, me: { member: member.id, cred: pk.cred }, ...tickLink });
         // which link this phone made here (nothing secret), for the revoke question in other groups
         rememberLink(session.pub, next, r.group, member.id);
         history.replaceState(null, "", dash.slice(location.origin.length));

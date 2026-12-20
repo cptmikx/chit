@@ -25,6 +25,8 @@ export function welcomePanel(o: { name: string; group: string; seed: Uint8Array;
     b.addEventListener("click", () => {
       // the Group tab, then the cursor in "Their name" (the phone scrolls it into view)
       document.querySelector<HTMLElement>('.tabs [data-tab="group"]')?.click();
+      const row = document.querySelector<HTMLDetailsElement>(".invite-row");
+      if (row) row.open = true;
       document.getElementById("invite-name")?.focus();
     });
     invite = b;
@@ -61,7 +63,7 @@ export function welcomePanel(o: { name: string; group: string; seed: Uint8Array;
       "p",
       "lede",
       o.admin
-        ? `${o.group} is set up. Next, invite the others under “Invite someone” on this page. Only your passkey can invite: Claude can't.`
+        ? `${o.group} is set up. Next, invite the others: “Invite someone” under Members on this page. Only your passkey can invite: Claude can't.`
         : `You're in ${o.group}.`,
     ),
     h("div", "first-acts", invite, addBtn),

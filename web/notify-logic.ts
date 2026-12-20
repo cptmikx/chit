@@ -23,6 +23,15 @@ export type CardState =
 
 export type NotifyMode = "all" | "balance";
 
+/** what a phone gets unless its owner picks the other */
+export const DEFAULT_MODE: NotifyMode = "balance";
+
+/** On without a tap: only where this phone already allows Chit's notifications and a passkey here says who reads, and
+ * never after a choice was made for this group (`chose`: picked, or turned on and off again). */
+export function autoOn(a: { permission: string; on: boolean; sure: boolean; chose: boolean }): boolean {
+  return a.permission === "granted" && !a.on && a.sure && !a.chose;
+}
+
 export interface Env {
   /** GET /api/config gave a push_key */
   configured: boolean;
@@ -98,8 +107,8 @@ export function homeScreenPath(group: string, viewKey: string, member: string | 
 
 /** The one line under the title, per choice. */
 export const MODE_TEXT: Record<NotifyMode, { label: string; sub: string; on: string }> = {
-  all: { label: "Everything new", sub: "Entries, payments, fixes, notes, who joins", on: "everything new" },
   balance: { label: "Only what changes my balance", sub: "Entries I'm in, payments to or from me, fixes to those", on: "only what changes your balance" },
+  all: { label: "Everything new", sub: "Entries, payments, fixes, notes, who joins", on: "everything new" },
 };
 
 /** The prompt for a daily scheduled task in Claude (paid plans), to copy. Nothing in it is secret. */

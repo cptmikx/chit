@@ -20,6 +20,9 @@
  *   latest expiry it has there. Every stored event passed that check, so the rebuild takes every (key, group).
  * - `sessions` (key -> its first group) is the older index, kept and still filled the same way (first group wins), so
  *   an older server can open this database.
+ * - `onchain_checks` (CHAIN_LOOKUP, src/server/onchain.ts): what the server found on chain for a crypto payment, one
+ *   row per payment (group, seq), rewritten at each lookup. Not part of any record: no event, fold or hash depends on
+ *   it, and losing it only means looking again. Made at boot only with the switch on; an older server ignores it.
  * - Phone notifications (src/server/push.ts) keep their own file beside this one, made only when the server has a
  *   VAPID key: nothing of them is in here. An append tells `onAppend` listeners after it is stored; a listener only
  *   notes it in memory (no SQLite, no await) and nothing it does can fail or slow the append.
@@ -29,7 +32,7 @@ import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { activeSession, applyEvent } from "../core/chain.ts";
-import { canonical, unb64 } from "../core/codec.ts";
+import { canonical, nameKey, unb64 } from "../core/codec.ts";
 import { ed25519Verify, linkReuseMessage } from "../core/crypto.ts";
 import { ChainError } from "../core/errors.ts";
 import type { B64, IsoTime, MemberId, SignedEvent, State } from "../core/types.ts";
@@ -85,6 +88,48 @@ export interface CreateCodeRow {
 }
 
 /** What an append listener hears: the group, the events just stored (in order), the state before and after. */
+/** One payment's chain lookup (CHAIN_LOOKUP, onchain.ts), as stored in `onchain_checks`. */
+export interface OnchainRow {
+  group_id: string;
+  /** the payment's seq: the live entry (a correction gets its own row) */
+  seq: number;
+  network: string;
+  token: string;
+  /** the payee's address, as the payment's via says */
+  to_addr: string;
+  /** the transaction: the payment's via.tx, or the one a search matched */
+  tx: string | null;
+  /** wrong_amount: the transaction moved the token to the payee, but not the payment's amount; taken: another payment
+   * (not of this one's correction chain) found that transaction first */
+  state: "looking" | "pending" | "seen" | "final" | "not_found" | "wrong_transfer" | "wrong_amount" | "taken" | "failed";
+  /** what was searched for, in token units ("128.82"): the payment at its day's market rate */
+  expected: string | null;
+  /** what reached the payee, in token units */
+  amount: string | null;
+  from_addr: string | null;
+  /** the block's time, ISO */
+  at: string | null;
+  confirmations: number | null;
+  url: string | null;
+  /** how the amount compares: exact, close (within the tolerance), or unchecked (no market rate to compare with) */
+  match: string | null;
+  note: string | null;
+  /** when the payment was logged (ms) */
+  paid_at: number;
+  created_at: number;
+  /** when the transfer was first found (ms) */
+  found_at: number | null;
+  checked_at: number | null;
+  /** the next lookup (ms); null: no more */
+  next_at: number | null;
+  tries: number;
+  /** the payee was told it was found (once) */
+  notified: number;
+}
+
+const ONCHAIN_COLS =
+  "group_id, seq, network, token, to_addr, tx, state, expected, amount, from_addr, at, confirmations, url, match, note, paid_at, created_at, found_at, checked_at, next_at, tries, notified";
+
 export type AppendListener = (appended: { group: string; events: SignedEvent[]; previous: State; state: State }) => void;
 
 /** A tab start was refused before anything was written: the starter is not in a group here, or not in the closed tab
@@ -96,6 +141,30 @@ export class TabStartError extends Error {
     super(message);
     this.name = "TabStartError";
     this.kind = kind;
+  }
+}
+
+/** A person's own tab, as GET /my-tabs lists it: its link is theirs already, from any device they used it on. */
+export interface OwnTab {
+  group: string;
+  view_key: string;
+  member: MemberId;
+  name: string;
+  /** the other person's name */
+  with: string;
+  closed: boolean;
+  /** the closed tab it was started fresh from */
+  from?: string;
+}
+
+/** A tab start was refused before anything was written: the person (their passkey signed the start) has an open tab with
+ * a friend of that name already. Only when the page asked for this check (`once`); it goes to that person alone. */
+export class HaveTabError extends Error {
+  tabs: OwnTab[];
+  constructor(tabs: OwnTab[]) {
+    super("You already have a tab with that friend.");
+    this.name = "HaveTabError";
+    this.tabs = tabs;
   }
 }
 
@@ -194,7 +263,7 @@ export class Store {
 
   /** Opens (or creates) the database file; ":memory:" works too. `memberTabs`: keep the two tables tabs people start
    * themselves need (made then, and only then; the passkey index is rebuilt from the events at every open). */
-  static open(path: string, opts: { memberTabs?: boolean } = {}): Store {
+  static open(path: string, opts: { memberTabs?: boolean; onchain?: boolean } = {}): Store {
     if (path !== ":memory:") mkdirSync(dirname(path), { recursive: true });
     const db = new DatabaseSync(path, { timeout: 5_000 });
     db.exec("PRAGMA journal_mode = WAL");
@@ -240,6 +309,37 @@ export class Store {
         CREATE TABLE IF NOT EXISTS tab_starts (pkh TEXT NOT NULL, group_id TEXT NOT NULL, created_at INTEGER NOT NULL, source_group TEXT NOT NULL, source_seq INTEGER NOT NULL);
         CREATE INDEX IF NOT EXISTS tab_starts_at ON tab_starts (created_at);
         CREATE TABLE IF NOT EXISTS tab_successors (source_group TEXT PRIMARY KEY, group_id TEXT NOT NULL, pkh TEXT NOT NULL);
+      `);
+    }
+    // CHAIN_LOOKUP: the lookups' findings, made only with the switch on (a server without it keeps exactly its tables)
+    if (opts.onchain === true) {
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS onchain_checks (
+          group_id TEXT NOT NULL,
+          seq INTEGER NOT NULL,
+          network TEXT NOT NULL,
+          token TEXT NOT NULL,
+          to_addr TEXT NOT NULL,
+          tx TEXT,
+          state TEXT NOT NULL,
+          expected TEXT,
+          amount TEXT,
+          from_addr TEXT,
+          at TEXT,
+          confirmations INTEGER,
+          url TEXT,
+          match TEXT,
+          note TEXT,
+          paid_at INTEGER NOT NULL,
+          created_at INTEGER NOT NULL,
+          found_at INTEGER,
+          checked_at INTEGER,
+          next_at INTEGER,
+          tries INTEGER NOT NULL,
+          notified INTEGER NOT NULL,
+          PRIMARY KEY (group_id, seq)
+        );
+        CREATE INDEX IF NOT EXISTS onchain_next ON onchain_checks (next_at);
       `);
     }
     const store = new Store(db, tabTables);
@@ -318,6 +418,67 @@ export class Store {
     this.db.prepare("INSERT OR IGNORE INTO rate_days (day, source, json, fetched_at, checked) VALUES (?, ?, ?, ?, ?)").run(day, source, json, fetchedAt, checked);
   }
 
+  // ---------------------------------------------------------------- onchain_checks (CHAIN_LOOKUP)
+
+  private onchainRowOf(r: Record<string, unknown>): OnchainRow {
+    const num = (v: unknown) => (v === null || v === undefined ? null : Number(v));
+    return {
+      group_id: String(r.group_id),
+      seq: Number(r.seq),
+      network: String(r.network),
+      token: String(r.token),
+      to_addr: String(r.to_addr),
+      tx: (r.tx as string | null) ?? null,
+      state: String(r.state) as OnchainRow["state"],
+      expected: (r.expected as string | null) ?? null,
+      amount: (r.amount as string | null) ?? null,
+      from_addr: (r.from_addr as string | null) ?? null,
+      at: (r.at as string | null) ?? null,
+      confirmations: num(r.confirmations),
+      url: (r.url as string | null) ?? null,
+      match: (r.match as string | null) ?? null,
+      note: (r.note as string | null) ?? null,
+      paid_at: Number(r.paid_at),
+      created_at: Number(r.created_at),
+      found_at: num(r.found_at),
+      checked_at: num(r.checked_at),
+      next_at: num(r.next_at),
+      tries: Number(r.tries),
+      notified: Number(r.notified),
+    };
+  }
+
+  /** A group's chain lookups, by payment seq. */
+  onchainRows(group: string): OnchainRow[] {
+    const rows = this.db.prepare(`SELECT ${ONCHAIN_COLS} FROM onchain_checks WHERE group_id = ? ORDER BY seq`).all(group) as Array<Record<string, unknown>>;
+    return rows.map((r) => this.onchainRowOf(r));
+  }
+
+  onchainRow(group: string, seq: number): OnchainRow | undefined {
+    const r = this.db.prepare(`SELECT ${ONCHAIN_COLS} FROM onchain_checks WHERE group_id = ? AND seq = ?`).get(group, seq) as Record<string, unknown> | undefined;
+    return r ? this.onchainRowOf(r) : undefined;
+  }
+
+  /** Every lookup still to come (boot: their timers are set again). */
+  onchainScheduled(): OnchainRow[] {
+    const rows = this.db.prepare(`SELECT ${ONCHAIN_COLS} FROM onchain_checks WHERE next_at IS NOT NULL ORDER BY next_at`).all() as Array<Record<string, unknown>>;
+    return rows.map((r) => this.onchainRowOf(r));
+  }
+
+  /** Writes a lookup's row whole (a new one, or what the latest lookup found). */
+  putOnchain(row: OnchainRow): void {
+    const cols = ONCHAIN_COLS.split(", ");
+    const values = cols.map((c) => row[c as keyof OnchainRow] ?? null) as Array<string | number | null>;
+    this.db.prepare(`INSERT OR REPLACE INTO onchain_checks (${ONCHAIN_COLS}) VALUES (${cols.map(() => "?").join(", ")})`).run(...values);
+  }
+
+  /** Inserts the row unless the payment has one already; whether it did. */
+  addOnchain(row: OnchainRow): boolean {
+    const cols = ONCHAIN_COLS.split(", ");
+    const values = cols.map((c) => row[c as keyof OnchainRow] ?? null) as Array<string | number | null>;
+    return Number(this.db.prepare(`INSERT OR IGNORE INTO onchain_checks (${ONCHAIN_COLS}) VALUES (${cols.map(() => "?").join(", ")})`).run(...values).changes) > 0;
+  }
+
   groupExists(group: string): boolean {
     return this.db.prepare("SELECT 1 AS one FROM groups WHERE id = ?").get(group) !== undefined;
   }
@@ -390,15 +551,16 @@ export class Store {
    * label (none: it works nowhere). Groups whose record does not verify give it nothing.
    */
   async linkReach(key: B64, at: IsoTime, except?: string): Promise<{ expires: IsoTime; label: string } | null> {
+    for (const group of this.groupsOfSession(key)) if (group !== except) await this.state(group).catch(() => undefined);
+    return this.reachNow(key, at, except);
+  }
+
+  /** linkReach from the states folded so far (every committed append and creation leaves its own there). */
+  private reachNow(key: B64, at: IsoTime, except?: string): { expires: IsoTime; label: string } | null {
     let best: { expires: IsoTime; label: string } | null = null;
     for (const group of this.groupsOfSession(key)) {
-      if (group === except) continue;
-      let s;
-      try {
-        s = activeSession(await this.state(group), key, at);
-      } catch {
-        continue;
-      }
+      const st = group === except ? undefined : this.cache.get(group);
+      const s = st ? activeSession(st, key, at) : undefined;
       if (s && (!best || s.expires > best.expires)) best = { expires: s.expires, label: s.label };
     }
     return best;
@@ -412,12 +574,14 @@ export class Store {
    * it does there (so adding it around can never stretch its life). Without `linkProof` (or with LINK_REUSE off, when
    * the caller never passes one) it is refused exactly as before.
    */
-  private async checkSessionKeys(group: string, event: SignedEvent, linkProof?: B64, coverage?: State): Promise<void> {
+  private async checkSessionKeys(group: string, event: SignedEvent, linkProof?: B64, coverage?: State): Promise<{ proven: boolean }> {
+    let checked = false;
     for (const key of sessionKeysOf(event)) {
       const elsewhere = this.groupsOfSession(key).filter((g) => g !== group);
       if (!elsewhere.length) continue;
-      // "Let Claude log here too" (TAB_WRITES): a tab may take the link its person already uses, by their passkey alone
-      if (event.type === "delegate" && linkProof === undefined && coverage?.tab) {
+      // "Let Claude log here too" (TAB_WRITES): a tab may take the link its person already uses, by their passkey alone,
+      // in its own delegate or in the genesis that starts it (one passkey check for both)
+      if ((event.type === "delegate" || event.type === "genesis") && linkProof === undefined && coverage?.tab) {
         await this.coveredByPasskey(group, event, coverage);
         continue;
       }
@@ -431,34 +595,65 @@ export class Store {
         proven = false;
       }
       if (!proven) throw new ChainError("not_authorised", "The proof that this link is yours does not check out. Paste your connector link again, or make a new one.");
-      const reach = await this.linkReach(key, event.ts, group);
-      if (!reach) throw new ChainError("not_authorised", "That connector link no longer works in any group (revoked or expired). Make a new one.");
-      const expires = (event.body as { expires?: unknown }).expires;
-      if (typeof expires !== "string" || expires > reach.expires) {
-        throw new ChainError("bad_time", `The link works until ${reach.expires.slice(0, 10)} in your other groups; here it can run until then at most.`);
-      }
+      await this.linkReach(key, event.ts, group); // folds them; decided in reachCovers
+      this.reachCovers(group, event, key);
+      checked = true;
+    }
+    return { proven: checked };
+  }
+
+  /** A link brought with its own proof still works in another group, and runs no longer here than it does there. */
+  private reachCovers(group: string, event: SignedEvent, key: B64): void {
+    const reach = this.reachNow(key, event.ts, group);
+    if (!reach) throw new ChainError("not_authorised", "That connector link no longer works in any group (revoked or expired). Make a new one.");
+    const expires = (event.body as { expires?: unknown }).expires;
+    if (typeof expires !== "string" || expires > reach.expires) {
+      throw new ChainError("bad_time", `The link works until ${reach.expires.slice(0, 10)} in your other groups; here it can run until then at most.`);
     }
   }
 
   /**
-   * A tab's delegate that carries a connector key another record already holds, with no link proof: allowed only when
-   * the passkey that signs it is the one that granted that link (the same pkh as the key's member) in a record where
-   * that member is joined, not removed, and the key is live (not revoked, not expired, not a closed tab); and only up to
-   * the latest expiry it has there. So only the person whose passkey granted the link can bring it here, by a separate
-   * passkey signature they chose to make; nobody else, and no link alone. `state`: the tab before the delegate.
+   * checkSessionKeys' rule looked at again inside the transaction that commits the event, with nothing able to get in
+   * between: a key another record took meanwhile, a link revoked meanwhile. `proven`: the link's own proof was verified
+   * then (it is about this one event); a proof nobody looked at, because the key was in no other record yet, isn't one.
+   */
+  private sessionKeysNow(group: string, event: SignedEvent, proven: boolean, coverage?: State): void {
+    for (const key of sessionKeysOf(event)) {
+      if (!this.groupsOfSession(key).some((g) => g !== group)) continue;
+      if (proven) {
+        this.reachCovers(group, event, key);
+        continue;
+      }
+      if ((event.type !== "delegate" && event.type !== "genesis") || !coverage?.tab) {
+        throw new ChainError("duplicate", "That session key is already used in another group. Make a new one.");
+      }
+      this.coverageNow(group, event, coverage);
+    }
+  }
+
+  /**
+   * A tab's delegate (or its genesis, with `session`) that carries a connector key another record already holds, with no
+   * link proof: allowed only when the passkey that signs it is the one that granted that link (the same pkh as the key's
+   * member) in a record where that member is joined, not removed, and the key is live (not revoked, not expired, not a
+   * closed tab); and only up to the latest expiry it has there. So only the person whose passkey granted the link can bring it here, by a
+   * passkey signature they chose to make; nobody else, and no link alone. `state`: the tab before the delegate, or the
+   * one its genesis makes. Folds the other records, then decides (coverageNow); the caller decides again inside its
+   * transaction, so a revoke that lands meanwhile counts.
    */
   private async coveredByPasskey(group: string, event: SignedEvent, state: State): Promise<void> {
-    const body = event.body as { key: B64; expires: IsoTime };
+    const { key } = (event.type === "genesis" ? event.body.session : event.body) as { key: B64 };
+    for (const other of this.groupsOfSession(key)) await this.state(other).catch(() => undefined);
+    this.coverageNow(group, event, state);
+  }
+
+  /** coveredByPasskey's decision, from the states folded so far (every committed append leaves its own there). */
+  private coverageNow(group: string, event: SignedEvent, state: State): void {
+    const body = (event.type === "genesis" ? event.body.session : event.body) as { key: B64; expires: IsoTime };
     const pkh = state.members.find((m) => m.id === event.actor)?.pkh ?? null;
     let until: IsoTime | null = null;
     for (const other of this.groupsOfSession(body.key)) {
-      if (other === group) continue;
-      let st: State;
-      try {
-        st = await this.state(other);
-      } catch {
-        continue;
-      }
+      const st = other === group ? undefined : this.cache.get(other);
+      if (!st) continue;
       const s = activeSession(st, body.key, event.ts);
       if (!s || pkh === null) continue;
       const owner = st.members.find((m) => m.id === s.member);
@@ -524,6 +719,36 @@ export class Store {
         used.pkh === pkh ? "You already started a fresh one from this tab." : `${by?.name ?? "The other person"} already started a fresh one from this tab. Ask ${by?.name ?? "them"} for the link.`,
       );
     }
+  }
+
+  /**
+   * Every tab this person (a passkey's pkh) is in, open or closed, with its view key: for a device that proved the
+   * passkey (GET /my-tabs). Decided by folding each record now; the index only names candidates. Never a tab they were
+   * only invited to or whose invite was cancelled.
+   */
+  async tabsOf(pkh: B64): Promise<OwnTab[]> {
+    if (!this.tabTables) return [];
+    for (const group of this.groupsOfPkh(pkh)) await this.state(group).catch(() => undefined);
+    return this.tabsNow(pkh);
+  }
+
+  private groupsOfPkh(pkh: B64): string[] {
+    return (this.db.prepare("SELECT group_id FROM member_pkhs WHERE pkh = ? ORDER BY rowid").all(pkh) as Array<{ group_id: string }>).map((r) => r.group_id);
+  }
+
+  /** tabsOf from the states folded so far (every committed append and creation leaves its own there). */
+  private tabsNow(pkh: B64): OwnTab[] {
+    const out: OwnTab[] = [];
+    for (const group of this.groupsOfPkh(pkh)) {
+      const st = this.cache.get(group);
+      if (!st) continue; // unknown, or a record that does not verify
+      const me = st.tab ? st.members.find((m) => m.pkh === pkh && m.joined_seq !== null && m.removed_seq === null) : undefined;
+      const other = me ? st.members.find((m) => m.id !== me.id) : undefined;
+      const viewKey = this.viewKeyOf(group);
+      if (!me || !other || !viewKey) continue;
+      out.push({ group, view_key: viewKey, member: me.id, name: st.name, with: other.name, closed: !!st.closed, ...(st.tab_from ? { from: st.tab_from.group } : {}) });
+    }
+    return out;
   }
 
   /** Who started a closed tab fresh (their member id in it), or null: never which tab, nor its link. */
@@ -595,13 +820,13 @@ export class Store {
     viewKey: string,
     createdAt: IsoTime,
     code?: { hash: string; at: number },
-    tab?: { at: number; caps: TabCaps },
+    tab?: { at: number; caps: TabCaps; once?: boolean },
   ): Promise<State> {
     const group = genesis.group;
     return this.mutex.run(group, async () => {
       if (this.groupExists(group)) throw new ChainError("duplicate", "A group with that id already exists.");
       const state = await applyEvent(null, genesis);
-      await this.checkSessionKeys(group, genesis);
+      await this.checkSessionKeys(group, genesis, undefined, state.tab ? state : undefined);
       // a tab a person starts themselves (MEMBER_TABS): their passkey (the genesis signature proved it) must be a joined
       // member of a record here that is not a tab; found by folding, checked again inside the transaction below
       const pkh = state.members[0]!.pkh!;
@@ -612,7 +837,18 @@ export class Store {
       if (from) await this.freshSource(from, pkh);
       const source = tab && !from ? await this.tabSource(pkh) : null;
       if (tab && (!state.tab || (!from && !source))) throw new TabStartError("not_eligible", "Only someone who is in a group on this server can start a tab.");
+      const once = !!tab?.once && !from;
+      if (once) await this.tabsOf(pkh); // folds them; decided below
       this.transaction(() => {
+        // decided here, with no await before the commit: a revoke, the same key taken elsewhere, or a start on another
+        // device that got in since the checks above counts
+        this.sessionKeysNow(group, genesis, false, state.tab ? state : undefined);
+        // the page that started it didn't know of one with this friend (another browser's): that one, not a second
+        if (once) {
+          const key = nameKey(state.members[1]!.name);
+          const have = this.tabsNow(pkh).filter((t) => !t.closed && nameKey(t.with) === key);
+          if (have.length) throw new HaveTabError(have);
+        }
         let sourceGroup = from?.group ?? source?.group ?? "";
         let sourceSeq = 0;
         if (from) {
@@ -672,8 +908,12 @@ export class Store {
       const event = await build(previous);
       if (event.group !== group) throw new ChainError("bad_shape", "The event is for another group.");
       const state = await applyEvent(previous, event);
-      await this.checkSessionKeys(group, event, opts.linkProof, opts.tabCoverage ? previous : undefined);
-      this.transaction(() => this.insertEvent(group, event, state.head.hash));
+      const coverage = opts.tabCoverage ? previous : undefined;
+      const { proven } = await this.checkSessionKeys(group, event, opts.linkProof, coverage);
+      this.transaction(() => {
+        this.sessionKeysNow(group, event, proven, coverage);
+        this.insertEvent(group, event, state.head.hash);
+      });
       this.cache.set(group, state);
       this.tell(group, [event], previous, state);
       return { event, state, previous };

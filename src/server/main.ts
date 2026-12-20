@@ -18,6 +18,28 @@
  *                   Group tab). Off (default): no route writes one; notes that already carry it are read and followed
  *                   either way. Turn it on only once every phone runs an app that reads it, and don't roll back past
  *                   this version after.
+ *   ARCHIVE_WRITES  "on": a note may archive or reopen the group (chit_note archive, the dashboard's "Archive"). Off
+ *                   (default): no route writes one; groups archived already are read and shown either way. Turn it on
+ *                   only once every phone runs an app that reads it, and don't roll back past this version after.
+ *   REQUEST_WRITES  "on": a member may ask someone to pay them back (a note with `request`: chit_request_payment,
+ *                   the dashboard's "Ask to pay"); the asked side is told by phone and by their assistant. Off
+ *                   (default): no route writes one; requests already made are read and shown either way. Turn it on
+ *                   only once every phone runs an app that reads it, and don't roll back past this version after.
+ *   TICK_SYNC       "on": a member may link a device with their passkey (one signature per device) and their History
+ *                   ticks are kept for each linked device (src/server/ticks.ts, its own file beside the record).
+ *                   Off (default): ticks live in one browser, as before. Nothing in the record depends on it, so it
+ *                   can be turned off again at any time (linked devices then keep their own copy).
+ *   PAY_TO_WRITES   "on": a member may list their ways to be paid (Revolut, IBAN, a crypto address; the dashboard's
+ *                   Group tab, with their passkey only) and a payment may say how it was made (`via`). Off (default):
+ *                   no route writes either; lists and payments that already carry them are read and shown either way.
+ *                   Turn it on only once every phone runs an app that reads them, and don't roll back past this
+ *                   version after.
+ *   CHAIN_LOOKUP    "on": a payment recorded as made in crypto (a `via` with a network) is looked up on that network's
+ *                   public node (src/server/onchain.ts, src/server/chainscan): found, pending, final, with its explorer
+ *                   link, shown on the payment and told to the payee once. What leaves the server: the payee's
+ *                   address, the transaction hash, the amount and a time window; no name, nothing about the group.
+ *                   Off (default): no lookup and no network call at all. CHAIN_RPC_ETHEREUM, CHAIN_RPC_BASE,
+ *                   CHAIN_RPC_SOLANA: another node to ask instead of the keyless public one.
  *   TAB_WRITES      "on": a tab (two people, no group) may be started (with the create key or a code, or with
  *                   MEMBER_TABS by a person in a group here) and closed, and may take its person's own connector link
  *                   by passkey. Off (default): no route writes a tab's start or close; tabs already stored are read and
@@ -42,11 +64,17 @@ import { createApp, type AppOptions } from "./http.ts";
 import { GROUPS_PER_HOUR, IMPORTS_PER_HOUR, REST_WRITES_PER_HOUR, WriteLimiter } from "./limits.ts";
 import { normaliseOrigin } from "./links.ts";
 import { listen } from "./node.ts";
+import { TickSync, ticksDbPath } from "./ticks.ts";
 import { Pusher, pushDbPath } from "./push.ts";
+import { endpointsFromEnv, type ChainOptions } from "./chainscan/index.ts";
+import { ChainLookups, foundMessage } from "./onchain.ts";
 import { vapidKeys } from "./webpush.ts";
 import { Store } from "./store.ts";
 
-import { latestOnly, market, type Market, type RateTable } from "./rates.ts";
+import { DAYS_PER_CALL, latestOnly, market, type Market, type RateTable } from "./rates.ts";
+import { mainCurrencyOf } from "../core/ledger.ts";
+import { marketDays } from "../core/convert.ts";
+import { owedNow } from "../core/requests.ts";
 export interface StartOptions {
   port: number;
   host: string;
@@ -79,11 +107,24 @@ export interface StartOptions {
   linkReuse?: boolean;
   /** MAIN_CURRENCY_WRITES (default off) */
   mainCurrencyWrites?: boolean;
+  /** ARCHIVE_WRITES (default off) */
+  archiveWrites?: boolean;
+  /** REQUEST_WRITES (default off) */
+  requestWrites?: boolean;
+  /** PAY_TO_WRITES (default off) */
+  payToWrites?: boolean;
+  /** TICK_SYNC (default off) */
+  tickSync?: boolean;
   /** VAPID_PRIVATE_KEY: phone notifications on (unset: off everywhere) */
   vapidPrivateKey?: string;
   /** tests only: notification tuning and a fake push service. `testOrigins` are origins taken as push endpoints
    * besides the real push services (an e2e's server on localhost); there is no environment variable for it. */
   push?: { testOrigins?: string[]; fetch?: typeof fetch; quietMs?: number; maxWaitMs?: number; sendTimeoutMs?: number; retryMs?: number[]; maxAgeMs?: number };
+  /** CHAIN_LOOKUP (default off): crypto payments looked up on public nodes */
+  chainLookup?: boolean;
+  /** the lookups' options: CHAIN_RPC_* endpoints (endpointsFromEnv); tests pass a fake fetch, short timeouts and a
+   * faster schedule (there is no environment variable for those) */
+  chain?: ChainOptions & { firstChecksMs?: number[]; seenFastMs?: number };
   /** TAB_WRITES (default off) */
   tabWrites?: boolean;
   /** MEMBER_TABS (default off; needs tabWrites) */
@@ -102,6 +143,8 @@ export interface Running {
   store: Store;
   /** phone notifications, when a VAPID key is set */
   pusher?: Pusher;
+  /** CHAIN_LOOKUP: the chain lookups */
+  chain?: ChainLookups;
   /** http://host:port the server listens on */
   url: string;
   close(): Promise<void>;
@@ -110,7 +153,7 @@ export interface Running {
 export async function startServer(options: StartOptions): Promise<Running> {
   // a VAPID key that cannot be read stops the start here, before anything listens
   if (options.vapidPrivateKey) vapidKeys(options.vapidPrivateKey);
-  const store = Store.open(options.dbPath, { memberTabs: options.tabWrites === true && options.memberTabs === true });
+  const store = Store.open(options.dbPath, { memberTabs: options.tabWrites === true && options.memberTabs === true, onchain: options.chainLookup === true });
   try {
     // A port of 0 is only known after listen; links need the origin, so resolve the app lazily.
     let handler: ((request: Request) => Promise<Response>) | undefined;
@@ -159,6 +202,54 @@ export async function startServer(options: StartOptions): Promise<Running> {
         log({ route: "push", msg: `off: the push file can't be opened (${error instanceof Error ? error.message : "unknown error"})` });
       }
     }
+    // a payment request's figure at send time: Settle up in the main currency, at the same rates as the views
+    if (pusher) {
+      pusher.owedOn = async (state, from, to) => {
+        const main = mainCurrencyOf(state)?.currency;
+        if (!main || !rates) return owedNow(state, from, to);
+        const days = marketDays(state.entries, main);
+        let got = new Map<string, RateTable | null>();
+        try {
+          if (days.length) got = await rates.days(days, DAYS_PER_CALL);
+        } catch {
+          // a rate source that is down: the entries without a rate stay out ("about")
+        }
+        return owedNow(state, from, to, (d) => got.get(d));
+      };
+    }
+    // TICK_SYNC: a member's ticks for their linked devices, in a file of its own (a damaged one: off, the record served)
+    let ticks: TickSync | undefined;
+    if (options.tickSync === true) {
+      try {
+        ticks = new TickSync({ path: ticksDbPath(options.dbPath), state: (g) => store.state(g), publicOrigin, now });
+      } catch (error) {
+        log({ route: "ticks", msg: `off: the ticks file can't be opened (${error instanceof Error ? error.message : "unknown error"})` });
+      }
+    }
+    // CHAIN_LOOKUP: only with the switch on is anything looked up (or the engine reached at all)
+    let chain: ChainLookups | undefined;
+    if (options.chainLookup === true) {
+      const { firstChecksMs, seenFastMs, ...engine } = options.chain ?? {};
+      chain = new ChainLookups({
+        store,
+        ...(rates ? { market: rates } : {}),
+        chain: engine,
+        now,
+        log,
+        ...(firstChecksMs ? { firstChecksMs } : {}),
+        ...(seenFastMs !== undefined ? { seenFastMs } : {}),
+      });
+      if (pusher) {
+        const p = pusher;
+        chain.onFound = (group, seq, payee) => {
+          p.chainFound(group, seq, payee);
+        };
+        p.chainText = (group, seq, state) => {
+          const row = store.onchainRow(group, seq);
+          return row ? foundMessage(row, state) : null;
+        };
+      }
+    }
     handler = createApp({
       store,
       publicOrigin,
@@ -176,24 +267,33 @@ export async function startServer(options: StartOptions): Promise<Running> {
       saidByWrites: options.saidByWrites === true,
       linkReuse: options.linkReuse === true,
       mainCurrencyWrites: options.mainCurrencyWrites === true,
+      archiveWrites: options.archiveWrites === true,
+      requestWrites: options.requestWrites === true,
+      payToWrites: options.payToWrites === true,
       ...(pusher ? { pusher } : {}),
+      ...(chain ? { chain } : {}),
+      ...(ticks ? { ticks } : {}),
       tabWrites: options.tabWrites === true,
       memberTabs: options.memberTabs === true,
       ...(options.tabCaps ? { tabCaps: options.tabCaps } : {}),
     });
     // what a stopped machine left: handed over from each group's cursor and sent now (older than a day: dropped)
     pusher?.start();
+    chain?.start();
     return {
       server,
       store,
       ...(pusher ? { pusher } : {}),
+      ...(chain ? { chain } : {}),
       url,
       close: async () => {
         // before the stop, within 3 s: open windows handed over, every waiting message tried once; the rest waits
+        await chain?.close(2000).catch(() => {});
         await pusher?.close(3000).catch(() => {});
         await new Promise<void>((resolve) => {
           server.closeAllConnections();
           server.close(() => {
+            ticks?.close();
             store.close();
             resolve();
           });
@@ -212,9 +312,12 @@ async function main(): Promise<void> {
   if (!Number.isInteger(port) || port < 0 || port > 65535) throw new Error("PORT must be a port number");
   const createKey = env.CREATE_KEY?.trim() || undefined;
   const marketOn = env.MARKET_RATES?.trim().toLowerCase() !== "off";
-  // on unless switched off: the owner's default ("convert at that day's rate by default")
+  // on unless switched off: an entry with no rate of its own takes its day's market rate
   const autoRate = env.AUTO_RATE?.trim().toLowerCase() !== "off";
   if (createKey && createKey.length < 32) throw new Error("CREATE_KEY must be at least 32 characters (openssl rand -hex 32)");
+  // CHAIN_LOOKUP: another node per network, read (and a typo refused) only with the switch on
+  const chainLookup = envSwitch(env.CHAIN_LOOKUP);
+  const endpoints = chainLookup ? endpointsFromEnv(env) : {};
   const running = await startServer({
     port,
     host: env.HOST?.trim() || "127.0.0.1",
@@ -227,9 +330,15 @@ async function main(): Promise<void> {
     saidByWrites: envSwitch(env.SAID_BY_WRITES),
     linkReuse: envSwitch(env.LINK_REUSE),
     mainCurrencyWrites: envSwitch(env.MAIN_CURRENCY_WRITES),
+    archiveWrites: envSwitch(env.ARCHIVE_WRITES),
+    requestWrites: envSwitch(env.REQUEST_WRITES),
+    payToWrites: envSwitch(env.PAY_TO_WRITES),
+    tickSync: envSwitch(env.TICK_SYNC),
     ...(env.VAPID_PRIVATE_KEY?.trim() ? { vapidPrivateKey: env.VAPID_PRIVATE_KEY.trim() } : {}),
     tabWrites: envSwitch(env.TAB_WRITES),
     memberTabs: envSwitch(env.MEMBER_TABS),
+    chainLookup,
+    ...(chainLookup ? { chain: { endpoints } } : {}),
   });
   process.stdout.write(
     `${JSON.stringify({
@@ -241,11 +350,16 @@ async function main(): Promise<void> {
       said_by_writes: envSwitch(env.SAID_BY_WRITES) ? "on" : "off",
       link_reuse: envSwitch(env.LINK_REUSE) ? "on" : "off",
       main_currency_writes: envSwitch(env.MAIN_CURRENCY_WRITES) ? "on" : "off",
+      archive_writes: envSwitch(env.ARCHIVE_WRITES) ? "on" : "off",
+      request_writes: envSwitch(env.REQUEST_WRITES) ? "on" : "off",
+      pay_to_writes: envSwitch(env.PAY_TO_WRITES) ? "on" : "off",
+      tick_sync: envSwitch(env.TICK_SYNC) ? "on" : "off",
       tab_writes: envSwitch(env.TAB_WRITES) ? "on" : "off",
       member_tabs: envSwitch(env.TAB_WRITES) && envSwitch(env.MEMBER_TABS) ? "on" : "off",
       market_rates: marketOn ? "on" : "off",
       auto_rate: autoRate && marketOn ? "on" : "off",
       notifications: running.pusher ? "on" : "off (no VAPID_PRIVATE_KEY)",
+      chain_lookup: chainLookup ? `on${Object.keys(endpoints).length ? ` (own node: ${Object.keys(endpoints).join(", ")})` : ""}` : "off",
     })}\n`,
   );
   const stop = () => {

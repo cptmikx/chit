@@ -7,26 +7,19 @@
 //
 //   ticked(seq) = seq <= upTo ? !holes.has(seq) : extra.has(seq)
 //
-// and `head`, the record this state was last brought up to date with (reconcile): what happened after it is news. A
-// ticked row that someone else then voids or replaces comes back un-ticked (what changed is what the person needs to
-// see); a row the person signed with their own passkey counts as ticked (what their assistant logged does not:
-// assistants mishear).
+// and `head`, the record this state was last brought up to date with (reconcile): rows logged after it are news. A row
+// the person signed with their own passkey counts as ticked (what their assistant logged does not: assistants mishear).
+// Ticked is for good: only the person's own Undo un-ticks a row. One that someone voids later stays ticked (it says
+// itself that it was voided); a correction is a new row, so it is news by itself.
+
+import { MAX_EXCEPTIONS, asc, compact, ticker, withTicks, type Ticks } from "../src/core/ticks.ts";
+
+export { MAX_EXCEPTIONS, compact, spans, ticker, withTicks, type Ticks } from "../src/core/ticks.ts";
 
 /** localStorage key prefix, per group */
 export const TICK_KEY = "chit:tick:";
-/** More exceptions than this and the state keeps only its longest ticked stretch (it only ever un-ticks). */
-export const MAX_EXCEPTIONS = 400;
-
-export interface Ticks {
-  /** every History row with seq <= upTo is ticked, except `holes` */
-  upTo: number;
-  /** rows at or below upTo that are not ticked (ascending) */
-  holes: number[];
-  /** rows above upTo that are ticked (ascending) */
-  extra: number[];
-  /** the record (head seq) this state was last brought up to date with */
-  head: number;
-}
+/** and what the ticks were last agreed as with the server (TICK_SYNC) */
+export const TICK_SYNC_KEY = "chit:tick-sync:";
 
 /** A History row (an expense, payment, cash source or note) as the tick logic sees it. */
 export interface TickRow {
@@ -35,12 +28,9 @@ export interface TickRow {
   actor: string;
   /** signed with that member's passkey (on the page), not through a connector link */
   passkey: boolean;
-  /** what voided or replaced it, if anything: that event's seq, who, and whether their passkey signed it */
-  change?: { seq: number; actor: string; passkey: boolean } | null;
 }
 
 const isSeq = (n: unknown): n is number => typeof n === "number" && Number.isSafeInteger(n) && n >= 0;
-const asc = (s: Iterable<number>): number[] => [...new Set(s)].sort((a, b) => a - b);
 
 /** The stored text back into a state; null when missing or unreadable (the caller starts afresh). */
 export function parseTicks(raw: string | null | undefined): Ticks | null {
@@ -80,28 +70,6 @@ export function startTicks(o: { seen: number | null; sealed: number | null; head
   return { upTo: base, holes: [], extra: [], head: base };
 }
 
-/** A fast "is this row ticked?" for one state. */
-export function ticker(t: Ticks): (seq: number) => boolean {
-  const holes = new Set(t.holes);
-  const extra = new Set(t.extra);
-  return (seq) => (seq <= t.upTo ? !holes.has(seq) : extra.has(seq));
-}
-
-/** Tick `on` and un-tick `off` (rows by seq), nothing else. */
-export function withTicks(t: Ticks, on: Iterable<number>, off: Iterable<number> = []): Ticks {
-  const holes = new Set(t.holes);
-  const extra = new Set(t.extra);
-  for (const s of on) {
-    if (s <= t.upTo) holes.delete(s);
-    else extra.add(s);
-  }
-  for (const s of off) {
-    if (s <= t.upTo) holes.add(s);
-    else extra.delete(s);
-  }
-  return { upTo: t.upTo, head: t.head, holes: asc(holes), extra: asc(extra) };
-}
-
 /**
  * Undo one tap: un-tick exactly the rows that tap ticked (`seqs`), on the state as it is NOW. Whatever happened since
  * stays: ticks another tab of this browser made, rows that came in and were brought up to date (reconcile). Never
@@ -125,61 +93,14 @@ export function adoptTicks(theirs: Ticks, ours: Ticks, rowSeqs: Iterable<number>
 }
 
 /**
- * The same ticks, stored small: the high-water mark that leaves the fewest exceptions (rows <= t.head, all known to
- * the caller). Too many exceptions all the same: the longest ticked stretch from the first row, and nothing else,
- * which can only un-tick (never mark something as seen that was not).
- */
-export function compact(t: Ticks, rowSeqs: Iterable<number>): Ticks {
-  const rows = asc(rowSeqs).filter((s) => s > 0 && s <= t.head);
-  const is = ticker(t);
-  const ticked = rows.map(is);
-  const tickedTotal = ticked.filter(Boolean).length;
-  // cost(u) = un-ticked rows <= u (holes) + ticked rows > u (extra); u = 0 first, then each row, then the head
-  let best = 0;
-  let bestCost = tickedTotal;
-  let holes = 0;
-  let below = 0;
-  for (let i = 0; i < rows.length; i++) {
-    if (ticked[i]) below++;
-    else holes++;
-    const cost = holes + (tickedTotal - below);
-    if (cost <= bestCost) {
-      bestCost = cost;
-      best = rows[i]!;
-    }
-  }
-  // past the last row the cost stays the same: the head itself (rows logged later are above it, so un-ticked)
-  if (holes <= bestCost) best = t.head;
-  const out: Ticks = {
-    upTo: best,
-    head: t.head,
-    holes: rows.filter((s, i) => s <= best && !ticked[i]),
-    extra: rows.filter((s, i) => s > best && ticked[i]),
-  };
-  if (out.holes.length + out.extra.length <= MAX_EXCEPTIONS) return out;
-  let upTo = 0;
-  for (let i = 0; i < rows.length && ticked[i]; i++) upTo = rows[i]!;
-  if (rows.length && ticked.every(Boolean)) upTo = t.head;
-  return { upTo, head: t.head, holes: [], extra: [] };
-}
-
-/**
- * Bring the state up to the record at `head`: a row signed with `me`'s own passkey since the last time is ticked; a
- * ticked row voided or replaced since then by anything but `me`'s own passkey (someone else, or `me`'s assistant)
- * comes back un-ticked. A page behind the state (another tab saw more): left as it is. Returns `t` itself when nothing
- * changed.
+ * Bring the state up to the record at `head`: a row signed with `me`'s own passkey since the last time is ticked.
+ * Nothing is ever un-ticked here, whatever happened to a row since. A page behind the state (another tab saw more):
+ * left as it is. Returns `t` itself when nothing changed.
  */
 export function reconcile(t: Ticks, rows: TickRow[], me: string | null, head: number): Ticks {
   if (head <= t.head) return t;
-  const mine = (x: { actor: string; passkey: boolean }) => me !== null && x.actor === me && x.passkey;
-  const is = ticker(t);
-  const on = rows.filter((r) => r.seq > t.head && r.seq <= head && mine(r)).map((r) => r.seq);
-  const onSet = new Set(on);
-  const off = rows
-    .filter((r) => r.change && r.change.seq > t.head && r.change.seq <= head && !mine(r.change) && (is(r.seq) || onSet.has(r.seq)))
-    .map((r) => r.seq);
-  const next = withTicks(withTicks({ ...t, head }, on), [], off);
-  return compact(next, rows.map((r) => r.seq));
+  const on = rows.filter((r) => r.seq > t.head && r.seq <= head && me !== null && r.actor === me && r.passkey).map((r) => r.seq);
+  return compact(withTicks({ ...t, head }, on), rows.map((r) => r.seq));
 }
 
 /** Everything ticked, up to the record at `head`. */
@@ -231,4 +152,60 @@ export function tickTargets(ticked: boolean[], line: number, k: number): number[
     for (let i = k; i < ticked.length && !ticked[i]; i++) out.push(i);
   }
   return out;
+}
+
+// ---------------------------------------------------------------- the same ticks on each of the person's devices
+// (TICK_SYNC, src/server/ticks.ts). The server keeps one copy per member with a revision; a device sends its ticks on
+// top of the revision it last saw. Another device saved first: its ticks are taken (adoptTicks) and this device's own
+// changes since it last agreed with the server are made again on top (applyDelta): the rows ticked here since
+// (tickDelta), and the rows the person took back with Undo, which the page notes down as such. A row that is merely
+// missing here is never sent, or taken, as un-ticked.
+
+/** The rows whose tick differs between `from` and `to` (among `rowSeqs`): what a device changed since `from`. */
+export function tickDelta(from: Ticks, to: Ticks, rowSeqs: Iterable<number>): { on: number[]; off: number[] } {
+  const a = ticker(from);
+  const b = ticker(to);
+  const on: number[] = [];
+  const off: number[] = [];
+  for (const s of asc(rowSeqs)) {
+    if (s <= 0) continue;
+    if (b(s) && !a(s)) on.push(s);
+    else if (!b(s) && a(s)) off.push(s);
+  }
+  return { on, off };
+}
+
+/** `t` with a device's own changes (tickDelta) made again on top. */
+export function applyDelta(t: Ticks, d: { on: number[]; off: number[] }): Ticks {
+  return d.on.length || d.off.length ? withTicks(t, d.on, d.off) : t;
+}
+
+/** Stored small when this page knows every row up to its head (`known`: the record's head here); else as it is. */
+function small(t: Ticks, rows: number[], known: number): Ticks {
+  return t.head <= known ? compact(t, rows) : t;
+}
+
+/** Two devices' ticks that grew apart (a phone and a laptop linking for the first time): a row is ticked when either
+ * ticked it. Seen on one device is seen. The copy that saw more of the record is the base; the other adds its ticks
+ * only on the rows it saw. `rowSeqs`: the rows this page knows, up to `known` (its record's head). */
+export function unionTicks(a: Ticks, b: Ticks, rowSeqs: Iterable<number>, known: number): Ticks {
+  const [hi, lo] = a.head >= b.head ? [a, b] : [b, a];
+  const all = asc(rowSeqs);
+  const isLo = ticker(lo);
+  const seenByLo = all.filter((s) => s > 0 && s <= lo.head);
+  return small(withTicks(hi, seenByLo.filter(isLo)), all, known);
+}
+
+/** The server's copy and this device's (both brought up to the record shown first, see reconcile): the server's when
+ * it saw as much of the record, else the server's with this device's say on the rows only it saw; then `mine`, this
+ * device's own changes since they last agreed, made again on top. Never compacted past what this page knows. */
+export function mergeSynced(server: Ticks, local: Ticks, mine: { on: number[]; off: number[] }, rowSeqs: Iterable<number>, known: number): Ticks {
+  const rows = asc(rowSeqs);
+  let t = server;
+  if (local.head > server.head) {
+    const is = ticker(local);
+    const later = rows.filter((s) => s > server.head && s <= local.head);
+    t = withTicks({ ...server, head: local.head }, later.filter(is), later.filter((s) => !is(s)));
+  }
+  return small(applyDelta(t, mine), rows, known);
 }

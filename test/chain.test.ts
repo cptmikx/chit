@@ -1185,3 +1185,192 @@ test("foldLog: an open log with junk, replays, stale and competing events folds 
   // no genesis at all: no state
   assert.deepEqual(await foldLog([e[1], e[2], null]), { state: null, accepted: [], skipped: [{ index: 0, code: "bad_seq" }, { index: 1, code: "bad_seq" }, { index: 2, code: "bad_shape" }] });
 });
+
+test("archive: a note archives the group and another reopens it; the first new money reopens it by itself; older hashes never move", async () => {
+  const { g, ana, ben } = await trio();
+  await g.expense(ana, dinner());
+  // never archived: the key is absent (older logs fold to the same state)
+  assert.ok(!("archived" in g.state));
+
+  // the field is part of what is signed; a note without it hashes as before
+  const u = g.next("m2", "assumption", { text: "Archived: the trip is over", archive: "on" });
+  const withField = await signEventWithSeed(u, ben.seed);
+  const without = await signEventWithSeed({ ...u, body: { text: "Archived: the trip is over" } } as UnsignedEvent, ben.seed);
+  assert.ok(canonical(withField).includes('"archive":"on"'));
+  assert.notEqual(await eventHash(withField), await eventHash(without));
+  const plain = await applyEvent(g.state, without);
+  assert.ok(!("archived" in plain) && !("archive" in plain.assumptions.at(-1)!));
+
+  // any member may archive, by passkey or by their assistant's key; balances never move
+  const bal = (await import("../src/core/ledger.ts")).balances(g.state);
+  await g.append(withField);
+  assert.deepEqual(g.state.archived, { seq: withField.seq, actor: "m2", ts: withField.ts });
+  assert.equal(g.state.assumptions.at(-1)!.archive, "on");
+  assert.deepEqual((await import("../src/core/ledger.ts")).balances(g.state), bal);
+
+  // archived twice: refused; a plain note, a join or an invite leave it archived
+  await rejects(trySeed(g, g.next("m1", "assumption", { text: "Archived", archive: "on" }), ana.seed), "duplicate", /archived already/);
+  await g.assumption(ana, { text: "Photos are in the shared album" });
+  assert.ok(g.state.archived);
+
+  // reopened by a note: the key goes away again
+  await g.assumption(ana, { text: "Reopened", archive: "off" });
+  assert.ok(!("archived" in g.state));
+  await rejects(trySeed(g, g.next("m1", "assumption", { text: "Reopened", archive: "off" }), ana.seed), "bad_target", /not archived/);
+
+  // archived again, then an expense, a payment, cash or a void each reopen it by itself
+  const reopeners: Array<() => Promise<unknown>> = [
+    () => g.expense(ben, dinner({ desc: "Late taxi" } as Partial<ExpenseBody>)),
+    () => g.payment(ben, payBack()),
+    () => g.cash(ana, atm()),
+    () => g.voidEntry(ana, g.state.entries.filter((e) => !e.voided).at(-1)!.seq, "logged twice"),
+  ];
+  for (const add of reopeners) {
+    await g.assumption(ana, { text: "Archived: all settled", archive: "on" });
+    assert.ok(g.state.archived);
+    await add();
+    assert.ok(!("archived" in g.state), "the first new money reopens it");
+  }
+  assert.deepEqual(await foldAll(g.events), g.state);
+
+  // refused: anything but "on" or "off"
+  for (const bad of ["yes", "ON", 1, "", ["on"]]) {
+    await rejects(trySeed(g, g.next("m2", "assumption", { text: "x", archive: bad } as never), ben.seed), "bad_shape", /archive/);
+  }
+});
+
+test("archive: a tab is closed, never archived", async () => {
+  const g = await makeGroup({ tab: "Dana" });
+  await rejects(trySeed(g, g.next("m1", "assumption", { text: "Archived", archive: "on" }), g.admin.seed!), "bad_target", /tab is closed/);
+});
+
+// ---------------------------------------------------------------- ways to pay (pay_to) and how a payment was made (via)
+
+const IBAN_DE = "DE89370400440532013000";
+const ADDR_BASE = `0x4b1e${"0".repeat(32)}a07d`;
+const TX_BASE = `0x${"ab".repeat(32)}`;
+const IBAN_GB = "GB82WEST12345698765432";
+
+test("pay_to: passkey only, the actor's own list only; it replaces the whole list; [] clears; changed after the first", async () => {
+  const { g, ana, ben, cy } = await trio();
+  await g.expense(ana, dinner());
+  const before = JSON.stringify(g.state);
+  // never set: not even the key (older logs fold to exactly the state they always did)
+  assert.ok(g.state.members.every((m) => !("pay_to" in m)));
+
+  const first = [
+    { kind: "revolut" as const, handle: "ana" },
+    { kind: "iban" as const, iban: IBAN_DE, name: "Ana Example" },
+  ];
+  // a connector link (session key) can never sign it: it can be shared, and a swapped address takes the money
+  await rejects(trySeed(g, g.next("m1", "pay_to", { ways: first }), ana.seed), "not_authorised", /passkey/);
+  // nor can someone else's passkey; and there is no field to set someone else's list
+  await rejects(applyEvent(g.state, await g.signPasskey(g.next("m1", "pay_to", { ways: first }), ben.passkey)), "not_authorised");
+  await rejects(applyEvent(g.state, await g.signPasskey(g.next("m2", "pay_to", { ways: first, member: "m1" } as never), ben.passkey)), "bad_shape", /unknown key "member"/);
+  // a bad way is refused whole, in plain words
+  await rejects(
+    applyEvent(g.state, await g.signPasskey(g.next("m1", "pay_to", { ways: [{ kind: "iban", iban: "DE89370400440532013001", name: "Ana Example" }] }), ana.passkey)),
+    "bad_shape",
+    /iban: the check digits don't match/,
+  );
+  // clearing a list never set: nothing to clear
+  await rejects(applyEvent(g.state, await g.signPasskey(g.next("m1", "pay_to", { ways: [] }), ana.passkey)), "duplicate", /nothing to clear/);
+
+  const e1 = await g.append(await g.signPasskey(g.next("m1", "pay_to", { ways: first }), ana.passkey));
+  assert.deepEqual(g.state.members[0]!.pay_to, { ways: first, seq: e1.seq, ts: e1.ts });
+  assert.ok(!("changed" in g.state.members[0]!.pay_to!), "a first list is not a change");
+  assert.ok(!("pay_to" in g.state.members[1]!) && !("pay_to" in g.state.members[2]!), "only the actor's own list");
+  // balances, entries and everything else never move
+  const strip = (s: State) => JSON.stringify({ ...s, head: null, members: s.members.map(({ pay_to: _p, ...m }) => m) });
+  assert.equal(strip(g.state), strip(JSON.parse(before) as State));
+
+  // the same list again: refused
+  await rejects(applyEvent(g.state, await g.signPasskey(g.next("m1", "pay_to", { ways: first.map((w) => ({ ...w })) }), ana.passkey)), "duplicate", /already/);
+
+  // a new list replaces the whole list and says it changed
+  const second = [{ kind: "revolut" as const, handle: "ana.new" }, { kind: "crypto" as const, network: "base", token: "USDC", address: ADDR_BASE }];
+  const e2 = await g.append(await g.signPasskey(g.next("m1", "pay_to", { ways: second }), ana.passkey));
+  assert.deepEqual(g.state.members[0]!.pay_to, { ways: second, seq: e2.seq, ts: e2.ts, changed: true });
+
+  // cleared, then set again: still a change (clearing first cannot hide a swap)
+  await g.append(await g.signPasskey(g.next("m1", "pay_to", { ways: [] }), ana.passkey));
+  assert.deepEqual(g.state.members[0]!.pay_to!.ways, []);
+  assert.equal(g.state.members[0]!.pay_to!.changed, true);
+  await g.append(await g.signPasskey(g.next("m1", "pay_to", { ways: first }), ana.passkey));
+  assert.equal(g.state.members[0]!.pay_to!.changed, true);
+
+  // Ben sets his own; Cy is removed, then cannot
+  await g.append(await g.signPasskey(g.next("m2", "pay_to", { ways: [{ kind: "revolut", handle: "ben" }] }), ben.passkey));
+  assert.deepEqual(g.state.members[1]!.pay_to!.ways, [{ kind: "revolut", handle: "ben" }]);
+  await g.removeMember("m3");
+  await rejects(applyEvent(g.state, await g.signPasskey(g.next("m3", "pay_to", { ways: first }), cy.passkey)), "not_authorised", /removed/);
+
+  // void and replaces never target a pay_to
+  await rejects(trySeed(g, g.next("m1", "void", { seq: e1.seq, reason: "no" }), ana.seed), "bad_target");
+  assert.deepEqual(await foldAll(g.events), g.state);
+  assert.deepEqual(await foldAll(JSON.parse(JSON.stringify(g.events))), g.state);
+});
+
+test("pay_to in a tab: either person sets their own list", async () => {
+  const g = await makeGroup({ tab: "Dana" });
+  const dana = await g.join("m2", g.tabInvite!);
+  await g.append(await g.signPasskey(g.next("m2", "pay_to", { ways: [{ kind: "crypto", network: "base", token: "USDC", address: ADDR_BASE }] }), dana.passkey));
+  assert.equal(g.state.members[1]!.pay_to!.ways.length, 1);
+  await g.append(await g.signPasskey(g.next("m1", "pay_to", { ways: [{ kind: "revolut", handle: "ana" }] }), g.admin.passkey));
+  assert.equal(g.state.members[0]!.pay_to!.ways[0]!.kind, "revolut");
+});
+
+test("payment via: kept as signed; it must be one of the payee's ways at that payment; without it a payment hashes as before", async () => {
+  const { g, ana, ben } = await trio();
+  await g.expense(ana, dinner());
+  const base = { kind: "crypto" as const, network: "base", token: "USDC", to: ADDR_BASE, tx: TX_BASE };
+  const u = g.next("m2", "payment", payBack({ via: base }));
+  const withVia = await signEventWithSeed(u, ben.seed);
+  const without = await signEventWithSeed({ ...u, body: payBack() } as UnsignedEvent, ben.seed);
+  assert.notEqual(await eventHash(withVia), await eventHash(without));
+  const plain = await applyEvent(g.state, without);
+  assert.ok(!("via" in plain.entries.at(-1)!.body));
+
+  // Ana lists no ways: a via can't say the money went to one of them
+  await rejects(applyEvent(g.state, withVia), "bad_target", /^Ana lists no ways to be paid/);
+
+  const list1 = await g.append(
+    await g.signPasskey(g.next("m1", "pay_to", { ways: [{ kind: "iban", iban: IBAN_DE, name: "Ana Example" }, { kind: "crypto", network: "base", token: "USDC", address: ADDR_BASE }] }), ana.passkey),
+  );
+  // not on her list: another IBAN, a Revolut tag, the same address on another network
+  for (const via of [{ kind: "iban", to: IBAN_GB }, { kind: "revolut", to: "ana" }, { ...base, network: "ethereum" }]) {
+    await rejects(trySeed(g, g.next("m2", "payment", payBack({ via } as never)), ben.seed), "bad_target", new RegExp(`^Ana doesn't list that way to be paid \\(Ana's list was last set at #${list1.seq}\\): open Pay again$`));
+  }
+  // on her list: kept as signed (an EVM address in any letter case is the same address)
+  const paid = await g.payment(ben, payBack({ via: { ...base, to: ADDR_BASE.toUpperCase().replace("0X", "0x") } }));
+  assert.deepEqual((g.state.entries.at(-1)!.body as PaymentBody).via, { ...base, to: ADDR_BASE.toUpperCase().replace("0X", "0x") });
+  const p = await g.payment(ben, payBack({ amount: 2_000, via: base }));
+  assert.equal(g.state.entries.at(-1)!.kind, "payment");
+
+  // Ana drops the address: new payments to it are refused, by connector or passkey alike
+  const list2 = await g.append(await g.signPasskey(g.next("m1", "pay_to", { ways: [{ kind: "iban", iban: IBAN_DE, name: "Ana Example" }] }), ana.passkey));
+  await rejects(trySeed(g, g.next("m2", "payment", payBack({ via: base })), ben.seed), "bad_target", new RegExp(`list was last set at #${list2.seq}`));
+  await rejects(applyEvent(g.state, await g.signPasskey(g.next("m2", "payment", payBack({ via: base })), ben.passkey)), "bad_target", /open Pay again/);
+  // a correction may keep exactly the via it replaces (the amount was wrong, not the way)
+  const fixed = await g.payment(ben, payBack({ amount: 2_500, via: base, replaces: p.seq }));
+  assert.deepEqual((g.state.entries.at(-1)!.body as PaymentBody).via, base);
+  // but not change it to a way no longer listed (another tx is another via), nor move it to another payee
+  await rejects(trySeed(g, g.next("m2", "payment", payBack({ amount: 2_500, via: { ...base, tx: `0x${"cd".repeat(32)}` }, replaces: fixed.seq })), ben.seed), "bad_target", /doesn't list that way/);
+  await rejects(trySeed(g, g.next("m2", "payment", payBack({ to: "m3", amount: 2_500, via: base, replaces: fixed.seq })), ben.seed), "bad_target", /^Cy lists no ways/);
+  // a correction to a way still listed, or to none, is fine
+  await g.payment(ben, payBack({ amount: 2_500, via: { kind: "iban", to: IBAN_DE }, replaces: fixed.seq }));
+  assert.deepEqual((g.state.entries.at(-1)!.body as PaymentBody).via, { kind: "iban", to: IBAN_DE });
+  await g.payment(ben, payBack({ replaces: paid.seq }));
+  assert.ok(!("via" in g.state.entries.at(-1)!.body));
+
+  // refused before the list is looked at: a bad address, an unknown pair, a tx on a revolut way, the wrong tx format
+  for (const via of [
+    { kind: "crypto", network: "base", token: "USDC", to: "0x123" },
+    { kind: "crypto", network: "base", token: "ETH", to: ADDR_BASE },
+    { kind: "revolut", to: "ana", tx: TX_BASE },
+    { kind: "crypto", network: "base", token: "USDC", to: ADDR_BASE, tx: "abc" },
+  ]) {
+    await rejects(trySeed(g, g.next("m2", "payment", payBack({ via } as never)), ben.seed), "bad_shape", /via/);
+  }
+  assert.deepEqual(await foldAll(g.events), g.state);
+});

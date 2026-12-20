@@ -24,6 +24,7 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { startServer, type Running } from "../src/server/main.ts";
 import { b64u, decryptPush, newVapidPair } from "../src/server/webpush.ts";
+import { readable } from "./readable.ts";
 
 const ROOT = fileURLToPath(new URL("..", import.meta.url));
 const CHROME = process.env.CHROME ?? "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
@@ -112,7 +113,7 @@ class Cdp {
     return new Promise((resolve, reject) => {
       const t = setTimeout(() => {
         this.pending.delete(id);
-        reject(new Error(`${method}: no answer`));
+        reject(new Error(`${method}: no answer ${JSON.stringify(params).slice(0, 300)}`));
       }, 60_000);
       this.pending.set(id, { resolve: (v) => (clearTimeout(t), resolve(v)), reject: (e) => (clearTimeout(t), reject(e)), method });
       this.ws.send(JSON.stringify(sessionId ? { id, method, params, sessionId } : { id, method, params }));
@@ -250,6 +251,17 @@ class Phone {
   }
 }
 
+/** The screen reads well, light and dark (scripts/readable.ts): no glued or overlapping text, enough contrast. */
+async function reads(p: Phone, what: string, scope = "#app"): Promise<void> {
+  for (const dark of [false, true]) {
+    await p.dark(dark);
+    await sleep(250);
+    const r = await p.eval<Json>(readable(scope));
+    check(r.problems.length === 0 && r.texts > 0, `${what} reads well (${dark ? "dark" : "light"})`, r.problems);
+  }
+  await p.dark(false);
+}
+
 async function launchChrome(profileDir: string): Promise<{ proc: ChildProcess; cdp: Cdp; version: string }> {
   const port = await freePort();
   const proc = spawn(
@@ -267,6 +279,10 @@ async function launchChrome(profileDir: string): Promise<{ proc: ChildProcess; c
       "--use-mock-keychain",
       "--password-store=basic",
       "--hide-scrollbars",
+      // several phones side by side: none goes to the background and stops drawing frames
+      "--disable-backgrounding-occluded-windows",
+      "--disable-renderer-backgrounding",
+      "--disable-background-timer-throttling",
       "about:blank",
     ],
     { stdio: ["ignore", "ignore", "pipe"] },
@@ -401,7 +417,8 @@ async function main(): Promise<void> {
 
     // ------------------------------------------------------------ 1. Ana makes the group; the welcome's last card
     const ana = await Phone.open(cdp, "Ana", { stub: stub(anaDev, "push"), ua: ANDROID_UA, passkeys: true });
-    await cdp.send("Browser.grantPermissions", { origin, browserContextId: ana.contextId, permissions: ["notifications"] });
+    // not asked yet, as on a new phone (where it is allowed already, the card turns itself on: step 7b)
+    await cdp.send("Browser.setPermission", { origin, browserContextId: ana.contextId, permission: { name: "notifications" }, setting: "prompt" });
     const g = await step("1. Ana creates a group: the welcome ends with the Notify me card, nothing asked yet", async () => {
       await ana.goto(`${origin}/new#${createKey}`);
       await ana.waitFor("document.querySelector('#g-name') && document.querySelector('#me-name')", "the create form");
@@ -422,6 +439,7 @@ async function main(): Promise<void> {
       check((await ana.eval<number>("window.__subscribes || 0")) === 0, "nothing subscribed and no prompt before a tap");
       const tab = await ana.eval<string>("document.querySelector('.notify-sec')?.dataset.state ?? ''");
       check(tab === "off", "the Group tab has the same card", tab);
+      await reads(ana, "the welcome with the Notify me card");
       await ana.shot(".welcome .notify-card", join(shots, "01-welcome-off-light.png"));
       await ana.dark(true);
       await ana.shot(".welcome .notify-card", join(shots, "02-welcome-off-dark.png"));
@@ -434,19 +452,22 @@ async function main(): Promise<void> {
 
     // ------------------------------------------------------------ 2. one tap: on
     await step("2. Ana taps Notify me: subscribed with the server's key, on in both places", async () => {
+      await cdp!.send("Browser.grantPermissions", { origin, browserContextId: ana.contextId, permissions: ["notifications"] });
       await ana.tap(`document.querySelector('.welcome .notify-card button.btn.primary')`, "Notify me");
       const on = await ana.waitFor<Json>("(() => { const c = document.querySelector('.welcome .notify-card'); return c.dataset.state === 'on' ? c.innerText.replace(/\\s+/g, ' ') : null; })()", "the card to say on");
-      check(/This phone gets everything new in Test trip\./.test(on), "on: says what this phone gets", on);
-      check(/On\. You'll get the next one when someone else adds something\./.test(on), "and confirms in one line", on);
+      check(/This phone gets only what changes your balance in Test trip\./.test(on), "on, with no choice made: what changes your balance; says what this phone gets", on);
+      check(/On\. You'll hear when someone else changes something for you\./.test(on), "and confirms in one line", on);
       check((await ana.eval<number>("window.__subscribes")) === 1, "one subscribe, from the tap");
       check((await ana.eval<string>("localStorage.getItem('__fake_push_key')")) === vapid.publicKey, "subscribed with the server's VAPID public key (from /api/config)");
       check(running!.pusher!.count(g.id) === 1, "the server has one device for the group");
       check((await ana.eval<string>("document.querySelector('.notify-sec').dataset.state")) === "on", "the Group tab's card says on too");
       await ana.shot(".welcome .notify-card", join(shots, "03-welcome-on-light.png"));
+      await reads(ana, "the welcome with notifications on");
     });
 
     // ------------------------------------------------------------ 3. Ben joins and logs a dinner by talking
     const ben = await step("3. Ana invites Ben on the dashboard; Ben joins in his own browser and logs a dinner via his connector link", async () => {
+      await ana.eval("(() => { document.querySelector('.invite-row').open = true; })()");
       await ana.type("#invite-name", "Ben");
       await ana.tap(`[...document.querySelectorAll('.sec button')].find((b) => b.textContent.replace(/\\s+/g, ' ').trim() === 'Invite')`, "Invite");
       const joinLink = await ana.waitFor<string>("[...document.querySelectorAll('.panel.secret')].find((p) => /Join link for Ben/.test(p.innerText))?.querySelector('.linkbox')?.textContent.trim() ?? null", "Ben's join link", 30_000);
@@ -476,8 +497,8 @@ async function main(): Promise<void> {
       check(got.headers["content-encoding"] === "aes128gcm" && /^vapid t=[\w-]+\.[\w-]+\.[\w-]+, k=/.test(String(got.headers.authorization)), "aes128gcm with a VAPID header", got.headers);
       const p = anaDev.read(got.body);
       check(p.title === "Ben added Dinner", "title: Ben added Dinner", p.title);
-      // Ben joined and logged within one quiet window: the join is said in front of the entry
-      check(p.body === "Ben joined · 45.00 USD · Your share: 22.50 USD", "body: Ben joined, the amount and Ana's share", p.body);
+      // Ana gets what changes her balance (the default): Ben joining isn't said
+      check(p.body === "45.00 USD · Your share: 22.50 USD", "body: the amount and Ana's share; not that Ben joined", p.body);
       check(p.url === `/g/${g.id}?entry=${ben.seq}` && p.tag === `chit-${g.id}`, "it opens the group at that entry; tagged by group", p);
       const logged = JSON.stringify(logs);
       check(!logged.includes(anaDev.endpoint) && !logged.includes("Dinner") && logs.some((l) => l.route === "push" && l.service === "test" && l.status === 201), "the server logged the send without endpoint or text", logs.filter((l) => l.route === "push"));
@@ -572,24 +593,39 @@ async function main(): Promise<void> {
       await ana.eval("document.querySelector('.tabs [data-tab=\"group\"]').click()");
       await ana.waitFor("document.querySelector('.notify-sec')?.dataset.state === 'on'", "the Group tab's card on");
       await ana.shot(".notify-sec", join(shots, "05-group-on-light.png"));
+      await reads(ana, "the Group tab with notifications on");
       await ana.dark(true);
       await ana.shot(".notify-sec", join(shots, "06-group-on-dark.png"));
       await ana.dark(false);
-      await ana.tap(`document.querySelector('.notify-sec input[value="balance"]').closest('label')`, "Only what changes my balance");
-      await ana.waitFor("/Saved: only what changes my balance\\./.test(document.querySelector('.notify-sec').innerText)", "Saved");
+      await ana.tap(`document.querySelector('.notify-sec input[value="all"]').closest('label')`, "Everything new");
+      await ana.waitFor("/Saved: everything new\\./.test(document.querySelector('.notify-sec').innerText)", "Saved");
       const check1 = await fetch(`${origin}/api/g/${g.id}/push/check`, { method: "POST", headers: { "x-view-key": g.viewKey, "content-type": "application/json" }, body: JSON.stringify({ endpoint: anaDev.endpoint }) }).then((r) => r.json());
-      check(check1.on === true && check1.mode === "balance", "the server has the new choice", check1);
+      check(check1.on === true && check1.mode === "all", "the server has the new choice", check1);
       await ana.tap(`[...document.querySelectorAll('.notify-sec button')].find((b) => b.textContent.trim() === 'Turn off')`, "Turn off");
       const off = await ana.waitFor<string>("document.querySelector('.notify-sec').dataset.state === 'off' ? document.querySelector('.notify-sec').innerText.replace(/\\s+/g, ' ') : null", "the card off");
       check(/Off\. This phone gets nothing from this group now\./.test(off), "says it is off", off);
       check(running!.pusher!.count(g.id) === 0, "the server has no device for the group");
       check((await ana.eval<number>("window.__unsubscribes || 0")) === 1 && (await ana.eval<string | null>("localStorage.getItem('__fake_push_sub')")) === null, "the browser's subscription is gone (no other group uses it)");
       await ana.shot(".notify-sec", join(shots, "07-group-off-light.png"));
+      await reads(ana, "the Group tab with notifications off");
       // and nothing more arrives
       push!.got.length = 0;
       await ben.client.callTool({ name: "chit_add_expense", arguments: { desc: "Coffee", currency: "USD", total: "6", paid_by: "me", split_equally: ["Ana", "me"], confirmed: true } });
       await sleep(1200);
       check(push!.got.length === 0, "off is off: Ben's coffee sends nothing", push!.got.length);
+    });
+
+    // ------------------------------------------------------------ 7b. on by default where the phone already allows it
+    await step("7b. Turned off by hand stays off; a phone that allows Chit and never chose for this group is on by itself, for what changes the balance", async () => {
+      const state = () => ana.waitFor<string>("document.querySelector('.notify-sec')?.dataset.state || null", "the card's state", 20_000);
+      await ana.goto(`${origin}/g/${g.id}#${g.viewKey}`);
+      check((await state()) === "off" && running!.pusher!.count(g.id) === 0, "off by hand: still off after a reload");
+      check((await ana.eval<number>("[...document.querySelectorAll('.nt-ask')].filter((e) => e.getClientRects().length).length")) === 0, "and History doesn't offer it again");
+      await ana.eval(`localStorage.removeItem('chit:notify:${g.id}')`);
+      await ana.goto(`${origin}/g/${g.id}#${g.viewKey}`);
+      check((await state()) === "on", "never chosen here, notifications allowed, passkey known: on without a tap", await state());
+      const c = await fetch(`${origin}/api/g/${g.id}/push/check`, { method: "POST", headers: { "x-view-key": g.viewKey, "content-type": "application/json" }, body: JSON.stringify({ endpoint: anaDev.endpoint }) }).then((r) => r.json());
+      check(c.on === true && c.mode === "balance" && c.member === "m1", "the server has it: balance only, for Ana", c);
     });
 
     // ------------------------------------------------------------ 8. blocked
@@ -600,6 +636,7 @@ async function main(): Promise<void> {
       const text = await ana.waitFor<string>("document.querySelector('.notify-sec')?.dataset.state === 'blocked' ? document.querySelector('.notify-sec').innerText.replace(/\\s+/g, ' ') : null", "the blocked card");
       check(/Notifications for Chit are blocked on this phone\./.test(text) && /To allow them: tap the icon left of the address › Permissions › Notifications\./.test(text) && /Check again/.test(text), "blocked: says so, how to allow it in Chrome on Android, Check again", text);
       await ana.shot(".notify-sec", join(shots, "08-group-blocked-light.png"));
+      await reads(ana, "the Group tab, blocked");
       await ana.dark(true);
       await ana.shot(".notify-sec", join(shots, "09-group-blocked-dark.png"));
       await ana.dark(false);
@@ -615,6 +652,7 @@ async function main(): Promise<void> {
       check(/On iPhone, notifications come to Chit on your Home Screen\. Add it once:/.test(r.text) && /Copy the group link/.test(r.text), "one line, and the paste-link fallback", r.text);
       check(r.search === "?notify=1" && r.hash === `#${g.viewKey}`, "what the Home Screen keeps: ?notify=1 and the key in the fragment (no member known here)", r);
       await cy.shot(".notify-sec", join(shots, "10-iphone-safari-light.png"));
+      await reads(cy, "the iPhone's Home Screen steps");
       await cy.dark(true);
       await cy.shot(".notify-sec", join(shots, "11-iphone-safari-dark.png"));
       await cy.dark(false);
@@ -636,6 +674,7 @@ async function main(): Promise<void> {
       const seen = await app.waitFor<Json>("(() => { const t = document.querySelector('.notify-sec .nt-title').getBoundingClientRect(); const tabs = document.querySelector('.tabs').getBoundingClientRect(); return t.top >= tabs.bottom - 1 && t.bottom <= innerHeight ? { title: t.top, tabs: tabs.bottom } : null; })()", "the card's heading in view, below the tabs", 5000);
       check(seen, "opened at the card: its heading is on screen, not under the tabs", seen);
       await app.shot(".notify-sec", join(shots, "12-iphone-app-light.png"));
+      await reads(app, "the Home Screen app at the card");
       await app.tap(`document.querySelector('.notify-sec button.btn.primary')`, "Notify me");
       await app.waitFor("document.querySelector('.notify-sec').dataset.state === 'on'", "on");
       const c = await fetch(`${origin}/api/g/${g.id}/push/check`, { method: "POST", headers: { "x-view-key": g.viewKey, "content-type": "application/json" }, body: JSON.stringify({ endpoint: benDev.endpoint }) }).then((x) => x.json());
@@ -644,6 +683,46 @@ async function main(): Promise<void> {
       await app.goto(`${origin}/g/${g.id}?notify=1&as=m2#${g.viewKey}`);
       await app.waitFor("document.querySelector('.notify-sec')?.dataset.state === 'on'", "the card on");
       check((await app.eval<string>("document.getElementById('app').dataset.tab")) !== "group", "no jump to the card when it is on already");
+    });
+
+    await step("10b. On a phone where it's off, History offers it once: Not now hides it for good, Notify me turns it on", async () => {
+      const dev = device(push!.origin, "ben-second");
+      const app = await Phone.open(cdp!, "second phone", { stub: stub(dev, "ios-app"), ua: IPHONE_UA });
+      await cdp!.send("Browser.grantPermissions", { origin, browserContextId: app.contextId, permissions: ["notifications"] });
+      const url = `${origin}/g/${g.id}?as=m2#${g.viewKey}`;
+      const offer = "(() => { const a = document.querySelector('.nt-ask'); return a && a.getClientRects().length ? a.innerText.replace(/\\s+/g, ' ').trim() : null; })()";
+      await app.goto(url);
+      const text = await app.waitFor<string>(offer, "the offer over History", 20_000);
+      check(text === "Know when your balance changes Notify me Not now", "one line and two choices", text);
+      await app.eval("window.scrollTo(0, 0)");
+      await app.shot(".nt-ask", join(shots, "14-ask-light.png"));
+      await reads(app, "History with the offer");
+      // the check sees what the live page showed when notify.css was missing from the server: it must fail then
+      await app.eval("document.querySelector('link[href^=\"/notify.css\"]').disabled = true");
+      await app.eval("document.querySelector('.tabs [data-tab=\"group\"]').click()");
+      const broken = await app.eval<Json>(readable("#app"));
+      check(broken.problems.some((x: string) => /^glued: .*balance\|Entries/.test(x)), "without notify.css the check fails, as the live page did ('balance|Entries' glued)", broken.problems);
+      await app.eval("document.querySelector('link[href^=\"/notify.css\"]').disabled = false");
+      await app.eval("document.querySelector('.tabs [data-tab=\"history\"]').click()");
+      await app.dark(true);
+      await app.shot(".nt-ask", join(shots, "15-ask-dark.png"));
+      await app.dark(false);
+      const onGroup = await app.eval<number>("(() => { document.querySelector('.tabs [data-tab=\"group\"]').click(); return [...document.querySelectorAll('.nt-ask')].filter((e) => e.getClientRects().length).length; })()");
+      check(onGroup === 0, "the offer shows on History only (Group has the full card)", onGroup);
+      await app.eval("document.querySelector('.tabs [data-tab=\"history\"]').click()");
+      await app.tap("[...document.querySelectorAll('.nt-ask button')].find((b) => b.textContent.trim() === 'Not now')", "Not now");
+      check((await app.eval(offer)) === null, "Not now: gone");
+      await app.goto(url);
+      await app.waitFor("document.querySelector('.notify-sec')?.dataset.state === 'off'", "the card");
+      check((await app.eval(offer)) === null, "and not back after a reload; the card under Group still has it");
+      await app.eval(`(() => { const k = 'chit:notify:${g.id}'; const v = JSON.parse(localStorage.getItem(k)); delete v.asked; localStorage.setItem(k, JSON.stringify(v)); })()`);
+      await app.goto(url);
+      await app.waitFor(offer, "the offer again", 20_000);
+      await app.tap("document.querySelector('.nt-ask button.btn.primary')", "Notify me");
+      const said = await app.waitFor<string>("(() => { const a = document.querySelector('.nt-ask'); const t = a.innerText.replace(/\\s+/g, ' ').trim(); return /Notifications are on/.test(t) ? t : null; })()", "the offer to say on");
+      check(/You'll hear when someone else changes something for you/.test(said), "says it is on", said);
+      const c = await fetch(`${origin}/api/g/${g.id}/push/check`, { method: "POST", headers: { "x-view-key": g.viewKey, "content-type": "application/json" }, body: JSON.stringify({ endpoint: dev.endpoint }) }).then((r) => r.json());
+      check(c.on === true && c.mode === "balance", "balance only, with no choice made", c);
     });
 
     // ------------------------------------------------------------ 11. the Claude fold
@@ -655,6 +734,7 @@ async function main(): Promise<void> {
       const t = await ana.eval<string>("document.querySelector('.notify-sec details.nt-claude').innerText.replace(/\\s+/g, ' ')");
       check(/Haiku/.test(t) && /logged_since "24h"/.test(t) && /may notify you even when nothing is new/.test(t), "model Haiku, the prompt, the note", t);
       await ana.shot(".notify-sec details.nt-claude", join(shots, "13-claude-fold-light.png"));
+      await reads(ana, "the Claude fold, open");
     });
 
     const errs = [ana].flatMap((p) => p.errors);

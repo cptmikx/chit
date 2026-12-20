@@ -10,7 +10,9 @@ import type {
   Invite,
   Member,
   MemberId,
+  OpenRequest,
   PasskeyRef,
+  PaymentBody,
   Session,
   SessionGrant,
   SignedEvent,
@@ -22,6 +24,7 @@ import { ChainError } from "./errors.ts";
 import { b64, canonical, eventHash, nameKey, sha256, signingBytes, textProblem, unb64, utf8, webauthnChallenge } from "./codec.ts";
 import { ed25519Verify, isP256Spki, joinMessage, pkhOf, verifyWebAuthn } from "./crypto.ts";
 import { exponentOf, MAX_EVENTS, validateCash, validateExpense, validatePayment } from "./money.ts";
+import { checkWays, viaIsWay } from "./payto.ts";
 
 type Code =
   | "bad_shape"
@@ -39,12 +42,13 @@ function fail(code: Code, message: string): never {
   throw new ChainError(code, message);
 }
 
-const TYPES = ["genesis", "invite", "join", "delegate", "revoke", "remove_member", "expense", "payment", "void", "assumption", "cash", "confirm", "box", "unbox", "close"];
+const TYPES = ["genesis", "invite", "join", "delegate", "revoke", "remove_member", "expense", "payment", "void", "assumption", "cash", "confirm", "box", "unbox", "close", "pay_to"];
 const EVENT_KEYS = ["v", "group", "seq", "prev", "ts", "actor", "type", "body", "sig"];
 /** Signed by the person's passkey, never by a session key: who is in the group and with which key, which session
- * keys and device boxes exist, and confirmations. So whoever holds the store (or a connector link) cannot change
- * membership, or add a key that receives the group's read keys. */
-const PASSKEY_ONLY = new Set(["genesis", "join", "delegate", "invite", "remove_member", "confirm", "box", "close"]);
+ * keys and device boxes exist, confirmations, and where a member takes money (`pay_to`). So whoever holds the store
+ * (or a connector link, which can be shared) cannot change membership, add a key that receives the group's read keys,
+ * or swap the address someone is paid at. */
+const PASSKEY_ONLY = new Set(["genesis", "join", "delegate", "invite", "remove_member", "confirm", "box", "close", "pay_to"]);
 /** Live device boxes one member may have at a time (bounds the size of a key rotation). */
 const MAX_LIVE_BOXES = 16;
 const MEMBER_RE = /^m[1-9][0-9]*$/;
@@ -290,7 +294,7 @@ function checkBody(type: string, body: unknown, ts: string): void {
       return;
     }
     case "assumption": {
-      const o = fields(body, ["text"], ["together", "said_by", "main_currency"], "assumption");
+      const o = fields(body, ["text"], ["together", "said_by", "main_currency", "archive", "request"], "assumption");
       freeText(o.text, 1, 1000, "text"); // the group's general signed note, not only about money
       if (o.together !== undefined) {
         if (!Array.isArray(o.together)) fail("bad_shape", "together must be a list of parties");
@@ -301,6 +305,16 @@ function checkBody(type: string, body: unknown, ts: string): void {
       }
       if (o.said_by !== undefined) memberId(o.said_by, "said_by");
       if (o.main_currency !== undefined) mainCurrencyCode(o.main_currency);
+      if (o.archive !== undefined && o.archive !== "on" && o.archive !== "off") fail("bad_shape", `archive must be "on" or "off", got ${q(o.archive)}`);
+      if (o.request !== undefined) {
+        const r = fields(o.request, ["from"], ["cancel"], "request");
+        memberId(r.from, "request.from");
+        if (r.cancel !== undefined && r.cancel !== "yes") fail("bad_shape", `request.cancel must be "yes", got ${q(r.cancel)}`);
+        // a request is a note of its own: nothing it says may hide a change of parties, currency or archive
+        if (o.together !== undefined || o.main_currency !== undefined || o.archive !== undefined) {
+          fail("bad_shape", "a payment request is a note of its own: no together, main_currency or archive with it");
+        }
+      }
       return;
     }
     case "expense":
@@ -327,6 +341,12 @@ function checkBody(type: string, body: unknown, ts: string): void {
     case "unbox": {
       const o = fields(body, ["key"], [], "unbox");
       bytes(o.key, "key", 32);
+      return;
+    }
+    case "pay_to": {
+      // no member field: a pay_to is only ever the actor's own list
+      const o = fields(body, ["ways"], [], "pay_to");
+      checkWays(o.ways);
       return;
     }
     default:
@@ -440,6 +460,11 @@ function anyMember(state: State, id: MemberId, what: string): Member {
   return m;
 }
 
+/** The same person, or two people who settle as one (a party in force). */
+function sameSide(state: State, a: MemberId, b: MemberId): boolean {
+  return a === b || state.together.some((p) => p.includes(a) && p.includes(b));
+}
+
 function liveMember(state: State, id: MemberId, what: string): Member {
   const m = anyMember(state, id, what);
   if (m.removed_seq !== null) fail("unknown_member", `${what}: ${id} (${m.name}) was removed`);
@@ -453,6 +478,29 @@ function namedIn(b: { paid: Array<{ m: MemberId }>; owed: Array<{ m: MemberId }>
   for (const s of b.owed) out.add(s.m);
   for (const it of b.items ?? []) for (const m of it.for) out.add(m);
   return out;
+}
+
+/**
+ * A payment's via names one of the payee's own signed ways, as their list stands at this payment: otherwise anyone
+ * could write "Ben paid Ana" to an address Ana never listed, and History (and a chain lookup) would take a transfer
+ * there as Ben paying Ana. A correction to the same payee may keep exactly the via of the payment it replaces, so a
+ * payment stays correctable after the payee changed their list. Older logs carry no via: nothing to check.
+ */
+function viaListed(state: State, b: PaymentBody): void {
+  const via = b.via!;
+  if (b.replaces !== undefined) {
+    const old = state.entries.find((x) => x.seq === b.replaces);
+    if (old?.kind === "payment" && old.body.to === b.to && old.body.via && canonical(old.body.via) === canonical(via)) return;
+  }
+  const payee = state.members.find((m) => m.id === b.to)!;
+  const list = payee.pay_to;
+  if (list?.ways.some((w) => viaIsWay(via, w))) return;
+  fail(
+    "bad_target",
+    list?.ways.length
+      ? `${payee.name} doesn't list that way to be paid (${payee.name}'s list was last set at #${list.seq}): open Pay again`
+      : `${payee.name} lists no ways to be paid: a payment can only say it went to one of them`,
+  );
 }
 
 /**
@@ -732,6 +780,7 @@ export async function applyEvent(state: State | null, input: SignedEvent): Promi
       checkSaidBy(state, e, b.said_by, b.replaces === undefined ? undefined : state.entries.find((x) => x.seq === b.replaces)?.body.said_by);
       const entry: Entry = { seq: e.seq, hash, ts: e.ts, actor: e.actor, kind: "payment", body: b, voided: null };
       next.entries = [...amend(state, b.replaces, "payment", e), entry];
+      if (b.via) viaListed(state, b);
       break;
     }
 
@@ -801,6 +850,19 @@ export async function applyEvent(state: State | null, input: SignedEvent): Promi
       next.closed = { seq: e.seq, actor: e.actor, ts: e.ts };
       break;
 
+    case "pay_to": {
+      // passkey-only (checkSig); the actor is joined and not removed (above). It replaces the actor's own whole list:
+      // nobody sets anyone else's (the one exception to "anyone can update anything": a wrong address takes money)
+      const was = actor.pay_to;
+      if (canonical(e.body.ways) === canonical(was?.ways ?? [])) {
+        fail("duplicate", was ? `these are already ${actor.name}'s ways to be paid (#${was.seq})` : `${actor.name} has no ways to be paid yet: nothing to clear`);
+      }
+      const ways = e.body.ways.map((w) => ({ ...w }));
+      // a first list is not a change; replacing (or clearing) one the member had set is, so the others are told
+      next.members = replaceWhere(state.members, (m) => m.id === e.actor, (m) => ({ ...m, pay_to: { ways, seq: e.seq, ts: e.ts, ...(was ? { changed: true as const } : {}) } }));
+      break;
+    }
+
     case "assumption": {
       const b = e.body;
       checkSaidBy(state, e, b.said_by, undefined);
@@ -824,11 +886,63 @@ export async function applyEvent(state: State | null, input: SignedEvent): Promi
         rec.main_currency = b.main_currency;
         next.mainCurrency = b.main_currency;
       }
+      if (b.archive !== undefined) {
+        if (state.tab) fail("bad_target", "a tab is closed, not archived");
+        if (b.archive === "on" && state.archived) fail("duplicate", `this group is archived already (#${state.archived.seq})`);
+        if (b.archive === "off" && !state.archived) fail("bad_target", "this group is not archived");
+        rec.archive = b.archive;
+        if (b.archive === "on") next.archived = { seq: e.seq, actor: e.actor, ts: e.ts };
+        else delete next.archived;
+      }
+      if (b.request !== undefined) {
+        // who asks: the one who said it (a shared account), else the signer; who is asked: a member, with their party
+        const by = b.said_by ?? e.actor;
+        const from = b.request.from;
+        const asked = liveMember(state, from, "request.from");
+        if (sameSide(state, by, from)) fail("bad_target", from === by ? "nobody can ask themselves to pay" : `${asked.name} settles as one with you`);
+        const open = state.requests ?? [];
+        // one open request per pair of sides: asking again is a reminder that takes the old one's place
+        const between = (r: OpenRequest) => sameSide(state, r.by, by) && sameSide(state, r.from, from);
+        if (b.request.cancel === "yes") {
+          if (!open.some(between)) fail("bad_target", `there is no open request to ${asked.name} to withdraw`);
+          next.requests = open.filter((r) => !between(r));
+        } else {
+          next.requests = [...open.filter((r) => !between(r)), { seq: e.seq, by, from, ts: e.ts }];
+        }
+        rec.request = { ...b.request };
+      }
       next.assumptions = [...state.assumptions, rec];
       break;
     }
   }
+  // the first new money after an archive reopens the group by itself: archiving never stands in anybody's way
+  if (next.archived && (e.type === "expense" || e.type === "payment" || e.type === "cash" || e.type === "void")) delete next.archived;
+  if (next.requests?.length) {
+    // a new payment from the asked side to the asking side answers a request (any amount: the asker can ask again);
+    // a correction or an import of an older payment does not
+    if (e.type === "payment" && e.body.replaces === undefined && e.body.imported === undefined) {
+      const p = e.body;
+      next.requests = next.requests.filter((r) => !(sameSide(next, r.from, p.from) && sameSide(next, r.by, p.to)));
+    }
+    // a removed person is neither asked nor asking any more
+    if (e.type === "remove_member") next.requests = next.requests.filter((r) => r.by !== e.body.member && r.from !== e.body.member);
+    // who settles as one changed: still one request per pair of sides (the newest), none within one side
+    if (next.together !== state.together) next.requests = tidyRequests(next, next.requests);
+  }
   return next;
+}
+
+/** The open requests under the parties now in force: the newest per pair of sides, none between two people who now
+ * settle as one. Order kept (oldest first). */
+function tidyRequests(state: State, list: OpenRequest[]): OpenRequest[] {
+  const kept: OpenRequest[] = [];
+  for (let i = list.length - 1; i >= 0; i--) {
+    const r = list[i]!;
+    if (sameSide(state, r.by, r.from)) continue;
+    if (kept.some((k) => sameSide(state, k.by, r.by) && sameSide(state, k.from, r.from))) continue;
+    kept.unshift(r);
+  }
+  return kept;
 }
 
 /** state.entries with the replaced entry (if any) voided by e; checks it is a live entry of the same kind. */

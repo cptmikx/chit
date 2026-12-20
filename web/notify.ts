@@ -7,7 +7,7 @@
 // (homeScreenPath); else one passkey check here ("This is me").
 import type { State } from "../src/core/types.ts";
 import { button, copyButton, h, icon, replaceKids, runBusy, setStatus, stamp, statusLine } from "./dom.ts";
-import { MODE_TEXT, cardState, claudePrompt, homeScreenPath, isIOS, readStart, type CardState, type NotifyMode, type StartAsk } from "./notify-logic.ts";
+import { DEFAULT_MODE, MODE_TEXT, autoOn, cardState, claudePrompt, homeScreenPath, isIOS, readStart, type CardState, type NotifyMode, type StartAsk } from "./notify-logic.ts";
 import { passkeyErrorMessage, passkeyProblem, pickPasskey } from "./passkey.ts";
 import { loadGroup, saveGroup } from "./store.ts";
 import { otherOf } from "./tab-view.ts";
@@ -21,6 +21,8 @@ interface Kept {
   mode?: NotifyMode;
   /** ?notify=1 was acted on once: later starts from the same Home Screen address don't jump to the card */
   shown?: boolean;
+  /** "Not now" on the offer over History: not offered again for this group on this phone */
+  asked?: boolean;
 }
 
 const KEPT = "chit:notify:";
@@ -111,6 +113,8 @@ function registration(): Promise<ServiceWorkerRegistration | null> {
 /** per group: what the server says about this device */
 const status = new Map<string, { on: boolean; mode: NotifyMode; member: string | null }>();
 
+const ON_LINE = "On. You'll hear when someone else changes something for you.";
+
 function changed(): void {
   window.dispatchEvent(new Event(CHANGED));
 }
@@ -170,10 +174,11 @@ async function turnOff(group: string, viewKey: string, r: ServiceWorkerRegistrat
   const sub = r ? await r.pushManager.getSubscription() : null;
   const endpoint = sub?.endpoint ?? kept(group).endpoint;
   if (endpoint) await pushCall(group, viewKey, "DELETE", "", { endpoint });
-  keep(group, {}, ["endpoint"]);
+  // a choice with no address = turned off by hand: never on again by itself (autoOn)
+  keep(group, { mode: kept(group).mode ?? DEFAULT_MODE, asked: true }, ["endpoint"]);
   // the browser's subscription is shared by every group on this device: drop it only when none uses it
   if (sub && !othersOn(sub.endpoint, group)) await sub.unsubscribe().catch(() => false);
-  status.set(group, { on: false, mode: status.get(group)?.mode ?? "all", member: null });
+  status.set(group, { on: false, mode: status.get(group)?.mode ?? DEFAULT_MODE, member: null });
 }
 
 /** What the server has for this device; re-registers a subscription the server lost (410 cleanup, a rotated address). */
@@ -182,25 +187,25 @@ async function check(group: string, viewKey: string, key: string): Promise<void>
   const sub = r ? await r.pushManager.getSubscription().catch(() => null) : null;
   const k = kept(group);
   if (!sub) {
-    status.set(group, { on: false, mode: k.mode ?? "all", member: null });
+    status.set(group, { on: false, mode: k.mode ?? DEFAULT_MODE, member: null });
     return;
   }
   const s = await pushCall(group, viewKey, "POST", "/check", { endpoint: sub.endpoint }).catch(() => null);
   if (s && s.on === true) {
-    status.set(group, { on: true, mode: s.mode === "balance" ? "balance" : "all", member: typeof s.member === "string" ? s.member : null });
+    status.set(group, { on: true, mode: s.mode === "all" ? "all" : "balance", member: typeof s.member === "string" ? s.member : null });
     if (k.endpoint !== sub.endpoint) keep(group, { endpoint: sub.endpoint });
     return;
   }
   // on here, but not on the server (the address changed, or the server dropped it): quietly on again
   if (s && k.endpoint && k.member && Notification.permission === "granted" && r) {
     try {
-      await turnOn(group, viewKey, k.member, k.mode ?? "all", key, r);
+      await turnOn(group, viewKey, k.member, k.mode ?? DEFAULT_MODE, key, r);
       return;
     } catch {
       /* stays off; the card says so */
     }
   }
-  status.set(group, { on: false, mode: k.mode ?? "all", member: null });
+  status.set(group, { on: false, mode: k.mode ?? DEFAULT_MODE, member: null });
 }
 
 // a tapped notification while the page is open: the service worker posts where to go
@@ -288,8 +293,9 @@ export interface NotifyCardOpts {
   groupName?: string;
   /** the person's own name, for the welcome (it has no folded state yet; the member is the one this phone just made) */
   myName?: string;
-  /** "group": a section of the Group tab (heading h3); "welcome": the welcome's last card */
-  place: "group" | "welcome";
+  /** "group": a section of the Group tab (heading h3); "welcome": the welcome's last card; "ask": one quiet offer over
+   * History on a phone, until it is on or "Not now" */
+  place: "group" | "welcome" | "ask";
   /** after "This is me" here linked a passkey */
   onMe?: () => void;
   /** open an entry (a tapped notification) */
@@ -309,12 +315,12 @@ function nameIn(st: State | null, member: string, mine?: string): string {
 }
 
 export function notifyCard(o: NotifyCardOpts): HTMLElement {
-  const el = h("section", { class: o.place === "group" ? "sec sub notify-sec" : "card notify-card", attrs: { "aria-labelledby": `notify-t-${o.place}`, hidden: "" } });
+  const el = h("section", { class: o.place === "group" ? "sec sub notify-sec" : o.place === "ask" ? "card nt-ask" : "card notify-card", attrs: { "aria-labelledby": `notify-t-${o.place}`, hidden: "" } });
   const body = h("div", "nt-body");
   const st = statusLine();
   let key: string | null = null;
   let ready = false;
-  let mode: NotifyMode = kept(o.group).mode ?? "all";
+  let mode: NotifyMode = kept(o.group).mode ?? DEFAULT_MODE;
 
   /** who this phone reads as, and whether a passkey said so */
   const who = (): { member: string; sure: boolean } | null => {
@@ -340,7 +346,7 @@ export function notifyCard(o: NotifyCardOpts): HTMLElement {
       "fieldset",
       "fs nt-modes",
       h("legend", "sr", "What to be told about"),
-      ...(["all", "balance"] as const).map((m) => {
+      ...(["balance", "all"] as const).map((m) => {
         const input = h("input", { attrs: { type: "radio", name: `nt-mode-${o.place}`, value: m } });
         input.checked = mode === m;
         input.addEventListener("change", () => {
@@ -351,6 +357,74 @@ export function notifyCard(o: NotifyCardOpts): HTMLElement {
     );
 
   const lede = () => h("p", "nt-lede", `A short note on this phone when someone else adds, changes or deletes something ${where()}. Nothing when nothing happens.`);
+
+  /** asks the phone, subscribes and tells the server: for a phone that knows who it reads for */
+  const notifyButton = (member: string, cls = "btn primary"): HTMLButtonElement => {
+    const go = button("Notify me", cls, undefined);
+    go.prepend(bell());
+    go.addEventListener("click", () => {
+      // the phone's prompt must come from this tap: subscribe first, no other waiting before it
+      const r = reg;
+      const k = key;
+      void runBusy(go, st, async (step) => {
+        if (!k) throw new Error("Notifications are off on this server.");
+        const sw = r ?? (await registration());
+        if (!sw) throw new Error("This page isn't ready for notifications yet. Reload it and try again.");
+        step("Waiting for your phone's answer…");
+        await turnOn(o.group, o.viewKey, member, mode, k, sw);
+        setStatus(st, "ok", ON_LINE);
+        changed();
+      }, (err) => {
+        if (Notification.permission === "denied") {
+          queueMicrotask(render);
+          return "Notifications are blocked for Chit on this phone.";
+        }
+        if (Notification.permission === "default") return "Nothing changed: the phone's question was closed. Tap Notify me to try again.";
+        return describe(err);
+      });
+    });
+    return go;
+  };
+
+  /** the same one tap where this phone doesn't know the reader yet: one passkey check in the middle */
+  const meButton = (): HTMLButtonElement => {
+    const me = button("Notify me", "btn primary", undefined);
+    me.prepend(bell());
+    me.addEventListener("click", () => {
+      void runBusy(me, st, async (step) => {
+        const problem = passkeyProblem();
+        if (problem) throw new Error(problem);
+        // the phone's own question first (it must come from this tap), then who this is, then on: one tap for all three
+        step("Waiting for your phone's answer…");
+        const answer = await Notification.requestPermission();
+        if (answer === "denied") {
+          queueMicrotask(render);
+          throw new Error("Notifications are blocked for Chit on this phone.");
+        }
+        if (answer !== "granted") throw new Error("Nothing changed: the phone's question was closed. Tap Notify me to try again.");
+        step("Pick your Chit passkey…");
+        let cred: string;
+        try {
+          cred = await pickPasskey();
+        } catch (err) {
+          throw new Error(passkeyErrorMessage(err, "looking for your passkey"));
+        }
+        const m = o.state()?.members.find((x) => x.passkey?.cred === cred && x.removed_seq === null);
+        if (!m) throw new Error("That passkey isn't a member of this group. Pick the one named after you and this group.");
+        saveGroup(o.group, { view_key: o.viewKey, me: { member: m.id, cred } });
+        keep(o.group, { member: m.id }, ["guessed"]);
+        const sw = reg ?? (await registration());
+        if (key && sw) {
+          step("Turning on…");
+          await turnOn(o.group, o.viewKey, m.id, mode, key, sw);
+          setStatus(st, "ok", ON_LINE);
+        }
+        o.onMe?.();
+        changed();
+      }, describe);
+    });
+    return me;
+  };
 
   const render = () => {
     if (!ready) return;
@@ -371,6 +445,21 @@ export function notifyCard(o: NotifyCardOpts): HTMLElement {
     el.dataset.state = state;
     if (state === "hidden") return;
     if (state === "on" && on) mode = on.mode;
+    if (o.place === "ask") {
+      const phone = matchMedia("(pointer: coarse)").matches;
+      const offer = phone && !kept(o.group).asked && (state === "off" || state === "need-me" || (state === "ios-home" && w !== null));
+      // just turned on from here: the line that says so stays until the page is next opened
+      const said = state === "on" && st.classList.contains("ok");
+      el.hidden = !offer && !said;
+      if (el.hidden) return;
+      const t = h("p", { class: "nt-ask-t", attrs: { id: "notify-t-ask" } }, bell(), h("span", null, said ? "Notifications are on" : "Know when your balance changes"));
+      if (said) return replaceKids(el, t, st);
+      const later = h("button", { class: "linkish small", attrs: { type: "button" }, onclick: () => (keep(o.group, { asked: true }), changed()) }, "Not now");
+      const yes = state === "ios-home" ? button("Show me how", "btn primary") : state === "off" ? notifyButton(w!.member) : meButton();
+      if (state === "ios-home") yes.addEventListener("click", () => (o.toGroup?.(), document.querySelector(".notify-sec")?.scrollIntoView({ block: "start" })));
+      replaceKids(el, t, h("div", "nt-ask-row", yes, later), st);
+      return;
+    }
     const head = h(
       "h3",
       { class: "nt-title", attrs: { id: `notify-t-${o.place}` } },
@@ -415,55 +504,13 @@ export function notifyCard(o: NotifyCardOpts): HTMLElement {
         h("div", "row gap nt-actions", off),
       );
     } else if (state === "off" && w) {
-      const go = button("Notify me", "btn primary big", undefined);
-      go.prepend(bell());
-      go.addEventListener("click", () => {
-        // the phone's prompt must come from this tap: subscribe first, no other waiting before it
-        const r = reg;
-        const k = key;
-        void runBusy(go, st, async (step) => {
-          if (!k) throw new Error("Notifications are off on this server.");
-          const sw = r ?? (await registration());
-          if (!sw) throw new Error("This page isn't ready for notifications yet. Reload it and try again.");
-          step("Waiting for your phone's answer…");
-          await turnOn(o.group, o.viewKey, w.member, mode, k, sw);
-          changed();
-          setStatus(st, "ok", "On. You'll get the next one when someone else adds something.");
-        }, (err) => {
-          if (Notification.permission === "denied") {
-            queueMicrotask(render);
-            return "Notifications are blocked for Chit on this phone.";
-          }
-          if (Notification.permission === "default") return "Nothing changed: the phone's question was closed. Tap Notify me to try again.";
-          return describe(err);
-        });
-      });
+      const go = notifyButton(w.member, "btn primary big");
       const notYou = w.sure
         ? null
         : h("button", { class: "linkish small", attrs: { type: "button" }, onclick: () => (keep(o.group, {}, ["member", "guessed"]), changed()) }, `Not ${nameIn(o.state(), w.member, o.myName)}?`);
       parts.push(lede(), choices((m) => ((mode = m), keep(o.group, { mode: m }))), go, h("p", "hint nt-who", `For ${nameIn(o.state(), w.member, o.myName)}, on this phone only. `, notYou));
     } else if (state === "need-me") {
-      const me = button("This is me: use my passkey", "btn primary", "key");
-      me.addEventListener("click", () => {
-        void runBusy(me, st, async (step) => {
-          const problem = passkeyProblem();
-          if (problem) throw new Error(problem);
-          step("Pick your Chit passkey…");
-          let cred: string;
-          try {
-            cred = await pickPasskey();
-          } catch (err) {
-            throw new Error(passkeyErrorMessage(err, "looking for your passkey"));
-          }
-          const m = o.state()?.members.find((x) => x.passkey?.cred === cred && x.removed_seq === null);
-          if (!m) throw new Error("That passkey isn't a member of this group. Pick the one named after you and this group.");
-          saveGroup(o.group, { view_key: o.viewKey, me: { member: m.id, cred } });
-          keep(o.group, { member: m.id }, ["guessed"]);
-          o.onMe?.();
-          changed();
-        }, describe);
-      });
-      parts.push(lede(), h("p", "nt-step", "First, show which member you are: one passkey check, once on this phone."), me);
+      parts.push(lede(), choices((m) => ((mode = m), keep(o.group, { mode: m }))), meButton(), h("p", "hint", "Asks for your passkey once, to know which member you are."));
     } else if (state === "blocked") {
       const again = button("Check again", "btn");
       again.addEventListener("click", () => {
@@ -505,8 +552,14 @@ export function notifyCard(o: NotifyCardOpts): HTMLElement {
       await registration();
       await check(o.group, o.viewKey, key).catch(() => undefined);
     }
+    // already allowed on this phone (another group's card asked): on from the start, unless it was turned off here
+    const w = who();
+    if (o.place === "group" && key && w && reg && pushable && autoOn({ permission: Notification.permission, on: status.get(o.group)?.on === true, sure: w.sure, chose: kept(o.group).mode !== undefined })) {
+      await turnOn(o.group, o.viewKey, w.member, DEFAULT_MODE, key, reg).catch(() => undefined);
+    }
     ready = true;
     render();
+    if (o.place === "group") changed();
     // allowed or blocked in the settings while the page is open: show it without a reload
     if (key && pushable) {
       void navigator.permissions

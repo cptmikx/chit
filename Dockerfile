@@ -15,7 +15,7 @@ WORKDIR /app
 COPY --from=build /app/package.json ./
 COPY --from=build /app/node_modules ./node_modules
 COPY --from=build /app/src ./src
-COPY --from=build /app/web/index.html /app/web/app.css /app/web/icon.svg /app/web/apple-touch-icon.png /app/web/icon-512.png /app/web/manifest.webmanifest /app/web/sw.js ./web/
+COPY --from=build /app/web/index.html /app/web/app.css /app/web/icon.svg /app/web/apple-touch-icon.png /app/web/icon-512.png /app/web/manifest.webmanifest /app/web/sw.js /app/web/notify.css ./web/
 COPY --from=build /app/web/dist ./web/dist
 COPY --chmod=755 docker/entrypoint.sh /usr/local/bin/entrypoint.sh
 # Starts as root only to hand the Fly volume (/data) to the node user, then runs the server as node (uid 1000).

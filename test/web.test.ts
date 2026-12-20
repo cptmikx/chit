@@ -256,9 +256,9 @@ test("the page's rate request: only the day travels (no cookies, no referrer), a
 // ---------------------------------------------------------------- ticking off History (web/ticks.ts): private, on this phone
 
 /** History rows as the dashboard shows them: by each row's own day, newest first; within a day, newest logged first. */
-type HRow = { seq: number; day: string; actor?: string; passkey?: boolean; change?: { seq: number; actor: string; passkey: boolean } };
+type HRow = { seq: number; day: string; actor?: string; passkey?: boolean };
 const shown = (rows: HRow[]) => rows.slice().sort((a, b) => (a.day < b.day ? 1 : a.day > b.day ? -1 : b.seq - a.seq));
-const asTickRows = (rows: HRow[]) => rows.map((r) => ({ seq: r.seq, actor: r.actor ?? "m2", passkey: r.passkey ?? false, change: r.change ?? null }));
+const asTickRows = (rows: HRow[]) => rows.map((r) => ({ seq: r.seq, actor: r.actor ?? "m2", passkey: r.passkey ?? false }));
 
 /** Tap the tick of the row with `seq`, the way the dashboard does: the line, the targets, then compact. */
 async function tapTick(t: import("../web/ticks.ts").Ticks, rows: HRow[], seq: number) {
@@ -324,7 +324,7 @@ test("ticks: a backdated entry logged later shows un-ticked where it sits, is co
   assert.deepEqual(low.next, { upTo: 10, holes: [9], extra: [], head: 10 });
 });
 
-test("ticks: a ticked entry voided or replaced later by someone else (or by my assistant) comes back; by my own passkey it stays", async () => {
+test("ticks: what I ticked stays ticked, whoever voids or replaces it later; the replacement is a new row, so news", async () => {
   const { reconcile, ticker, tickAll } = await import("../web/ticks.ts");
   const rows: HRow[] = [
     { seq: 2, day: "2026-12-01", actor: "m1" },
@@ -334,21 +334,21 @@ test("ticks: a ticked entry voided or replaced later by someone else (or by my a
   ];
   let t = tickAll({ upTo: 0, holes: [], extra: [], head: 5 }, 5);
   // #6: Ben replaces #3 (an amendment: the new entry #6 voids #3); #7: Ana's passkey voids #2; #8: Ana's assistant voids #4
-  rows[1]!.change = { seq: 6, actor: "m2", passkey: false };
   rows.push({ seq: 6, day: "2026-12-02", actor: "m2" });
-  rows[0]!.change = { seq: 7, actor: "m1", passkey: true };
-  rows[2]!.change = { seq: 8, actor: "m1", passkey: false };
   t = reconcile(t, asTickRows(rows), "m1", 8);
   const is = ticker(t);
-  assert.equal(is(3), false, "replaced by Ben: back, un-ticked");
+  assert.deepEqual([2, 3, 4, 5].map(is), [true, true, true, true], "nothing I ticked comes back");
   assert.equal(is(6), false, "the replacement itself is new");
-  assert.equal(is(2), true, "voided with my own passkey: I know");
-  assert.equal(is(4), false, "voided by my assistant: assistants mishear, so it comes back");
-  assert.equal(is(5), true);
-  // seen again later: the same void does not re-open it twice
-  const again = reconcile(tickAll(t, 8), asTickRows(rows), "m1", 9);
-  assert.equal(ticker(again)(3), true);
-  // a change to something not yet ticked leaves it as it was
+  // however the record grows, a ticked row never un-ticks
+  let grown = t;
+  for (let head = 9; head < 40; head++) {
+    rows.push({ seq: head, day: "2026-12-01", actor: head % 3 ? "m2" : "m1", passkey: head % 6 === 0 });
+    const before = ticker(grown);
+    const was = rows.filter((r) => before(r.seq)).map((r) => r.seq);
+    grown = reconcile(grown, asTickRows(rows), "m1", head);
+    assert.deepEqual(was.filter((s) => !ticker(grown)(s)), [], `at #${head}`);
+  }
+  // a row not yet ticked stays as it was
   const fresh = reconcile({ upTo: 1, holes: [], extra: [], head: 5 }, asTickRows(rows), "m1", 8);
   assert.equal(ticker(fresh)(3), false);
 });
@@ -394,14 +394,14 @@ test("ticks: first run and upgrades start from the old 'seen' mark or the passke
   assert.deepEqual(startTicks({ seen: null, sealed: 9, head: 20 }), { upTo: 9, holes: [], extra: [], head: 9 });
   assert.deepEqual(startTicks({ seen: null, sealed: null, head: 20 }), { upTo: 20, holes: [], extra: [], head: 20 }, "neither: everything so far ticked");
   assert.deepEqual(startTicks({ seen: 999, sealed: null, head: 20 }).upTo, 20, "a mark beyond the record never ticks rows to come");
-  // from the old mark on, it is news: my own passkey rows ticked, a later void by Ben re-opens an old row
+  // from the old mark on, it is news; my own passkey rows are ticked
   const rows: HRow[] = [
-    { seq: 5, day: "2026-12-01", change: { seq: 18, actor: "m2", passkey: false } },
+    { seq: 5, day: "2026-12-01" },
     { seq: 14, day: "2026-12-05", actor: "m1", passkey: true },
     { seq: 16, day: "2026-12-06" },
   ];
   const t = reconcile(startTicks({ seen: 12, sealed: 3, head: 20 }), asTickRows(rows), "m1", 20);
-  assert.deepEqual([5, 14, 16].map(ticker(t)), [false, true, false]);
+  assert.deepEqual([5, 14, 16].map(ticker(t)), [true, true, false]);
 });
 
 test("ticks: storage that is missing, garbled or out of shape reads as nothing (the page starts afresh)", async () => {
@@ -431,17 +431,69 @@ test("ticks: storage that is missing, garbled or out of shape reads as nothing (
   assert.deepEqual(parseTicks(JSON.stringify({ v: 1, upTo: 7, holes: [5, 9, 5, 2], extra: [3, 12, 8], head: 10 })), { upTo: 7, holes: [2, 5], extra: [8], head: 10 });
 });
 
-test("ticks: compaction keeps the state small and, when it must give up, only ever un-ticks", async () => {
-  const { compact, ticker, withTicks, MAX_EXCEPTIONS } = await import("../web/ticks.ts");
-  const seqs = Array.from({ length: 2000 }, (_, i) => i + 1);
-  // every other row ticked: far too scattered to keep row by row
-  const scattered = withTicks({ upTo: 0, holes: [], extra: [], head: 2000 }, seqs.filter((s) => s % 2 === 0 || s <= 30));
-  const small = compact(scattered, seqs);
-  assert.ok(small.holes.length + small.extra.length <= MAX_EXCEPTIONS);
-  assert.deepEqual(small, { upTo: 30, holes: [], extra: [], head: 2000 }, "the stretch from the start that is all ticked");
-  for (const s of seqs) if (ticker(small)(s)) assert.ok(ticker(scattered)(s), `#${s} was not ticked before`);
+test("ticks: compaction never loses a tick, however scattered they are; what it gives up, past any real record, is old news", async () => {
+  const { compact, parseTicks, ticker, ticksText, withTicks, MAX_EXCEPTIONS } = await import("../web/ticks.ts");
+  // every other row ticked, the first not: nothing to squeeze
+  const every2nd = (n: number) => {
+    const seqs = Array.from({ length: n }, (_, i) => i + 1);
+    const scattered = withTicks({ upTo: 0, holes: [], extra: [], head: n }, seqs.filter((s) => s % 2 === 0));
+    const small = compact(scattered, seqs);
+    assert.ok(small.holes.length + small.extra.length <= MAX_EXCEPTIONS);
+    const back = ticker(parseTicks(ticksText(small))!);
+    return { seqs, is: ticker(scattered), back };
+  };
+  const real = every2nd(5000);
+  assert.ok(real.seqs.every((s) => real.back(s) === real.is(s)), "exactly as they were");
+  const huge = every2nd(2 * MAX_EXCEPTIONS + 1000);
+  assert.ok(huge.seqs.every((s) => !huge.is(s) || huge.back(s)), "every tick is kept");
+  assert.ok(huge.seqs.filter((s) => !huge.back(s)).every((s) => s > 1000), "only the oldest un-ticked rows count as seen");
   // seqs that are not History rows (voids, joins, links) never become exceptions
   assert.deepEqual(compact({ upTo: 0, holes: [], extra: [2, 4, 6], head: 7 }, [2, 4, 6]), { upTo: 7, holes: [], extra: [], head: 7 });
+});
+
+test("ticks: they belong to the person who made or brought them; the next one signed in on this browser starts clean", async () => {
+  const { dropOthersTicks, forgetGroup, loadGroup, saveGroup } = await import("../web/store.ts");
+  const { TICK_KEY, TICK_SYNC_KEY } = await import("../web/ticks.ts");
+  const mem = new Map<string, string>();
+  const stub = {
+    getItem: (k: string) => mem.get(k) ?? null,
+    setItem: (k: string, v: string) => void mem.set(k, String(v)),
+    removeItem: (k: string) => void mem.delete(k),
+    key: (i: number) => [...mem.keys()][i] ?? null,
+    get length() {
+      return mem.size;
+    },
+  };
+  Object.defineProperty(globalThis, "localStorage", { value: stub, configurable: true });
+  const fill = (g: string, patch: object) => {
+    mem.clear();
+    saveGroup(g, { view_key: "v", ...patch });
+    mem.set(TICK_KEY + g, "ticks");
+    mem.set(TICK_SYNC_KEY + g, "agreed");
+  };
+  const ticksHere = (g: string) => [TICK_KEY, TICK_SYNC_KEY].filter((k) => mem.has(k + g)).length;
+  const link = { token: "t", member: "m1", cred: "ana" };
+  try {
+    // made by hand; only brought from the server; linked by a build that noted neither down
+    for (const anas of [{ ticked_by: "m1" }, { ticks_of: "m1" }, { tick_link: link }]) {
+      fill("g", { me: { member: "m1", cred: "ana" }, tick_link: link, ...anas });
+      assert.equal(dropOthersTicks("g", "m1"), false, "hers stay hers");
+      assert.equal(ticksHere("g"), 2);
+      assert.equal(dropOthersTicks("g", "m2"), true, "Ben never sees them");
+      assert.equal(ticksHere("g"), 0);
+      const left = loadGroup("g")!;
+      assert.deepEqual([left.tick_link, left.ticked_by, left.ticks_of], [undefined, undefined, undefined]);
+    }
+    // a visitor's, before anyone said who they are: their browser, theirs
+    fill("g", { ticked_by: "" });
+    assert.equal(dropOthersTicks("g", "m2"), false);
+    assert.equal(ticksHere("g"), 2);
+    // a record taken off this browser takes its ticks along
+    forgetGroup("g");
+    assert.equal(ticksHere("g"), 0);
+  } finally {
+    Reflect.deleteProperty(globalThis, "localStorage");
+  }
 });
 
 test("ticks: the 'seen up to here' line and what one tap ticks", async () => {
@@ -484,12 +536,11 @@ test("ticks: Undo after new records came in keeps what reconcile made of them", 
   const rows: HRow[] = [1, 2, 3, 4].map((seq) => ({ seq, day: `2026-12-0${seq}` }));
   const t0 = reconcile(startTicks({ seen: 0, sealed: null, head: 0 }), asTickRows(rows), "m1", 4);
   const tap = await tapTick(t0, rows, 4); // all four
-  // then: Ben voids row 2 (it comes back), I add row 6 with my passkey (ticked at once), Ben adds row 7 (news)
-  rows[1] = { ...rows[1]!, change: { seq: 5, actor: "m2", passkey: false } };
+  // then: Ben voids row 2 at #5 (it stays ticked), I add row 6 with my passkey (ticked at once), Ben adds row 7 (news)
   rows.push({ seq: 6, day: "2026-12-06", actor: "m1", passkey: true }, { seq: 7, day: "2026-12-07" });
   const now = reconcile(tap.next, asTickRows(rows), "m1", 7);
   const is0 = ticker(now);
-  assert.deepEqual([1, 2, 3, 4, 6, 7].map(is0), [true, false, true, true, true, false]);
+  assert.deepEqual([1, 2, 3, 4, 6, 7].map(is0), [true, true, true, true, true, false]);
   // Undo the tap: rows 1..4 un-ticked; my own row 6 stays ticked, Ben's 7 stays as it was
   const is = ticker(undoTicks(now, tap.on));
   assert.deepEqual([1, 2, 3, 4, 6, 7].map(is), [false, false, false, false, true, false]);

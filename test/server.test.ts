@@ -22,6 +22,7 @@ import { confirmToken } from "../src/server/mcp.ts";
 import { tokenBody } from "../src/server/build.ts";
 import { Store } from "../src/server/store.ts";
 import type { Market, RateTable } from "../src/server/rates.ts";
+import { FakeBase, h as txHash } from "./fake-base.ts";
 
 const ORIGIN = "http://localhost:5173";
 const RP_ID = "localhost";
@@ -100,7 +101,7 @@ interface Env {
 }
 
 async function boot(
-  options: Partial<Pick<StartOptions, "writesPerHour" | "restWritesPerHour" | "groupsPerHour" | "webRoot" | "dbPath" | "saidByWrites" | "linkReuse" | "mainCurrencyWrites" | "rates" | "market" | "autoRate" | "marketFetch" | "rateBudgetMs">> & {
+  options: Partial<Pick<StartOptions, "writesPerHour" | "restWritesPerHour" | "groupsPerHour" | "webRoot" | "dbPath" | "saidByWrites" | "linkReuse" | "mainCurrencyWrites" | "archiveWrites" | "requestWrites" | "payToWrites" | "rates" | "market" | "autoRate" | "marketFetch" | "rateBudgetMs" | "chainLookup" | "chain">> & {
     createKey?: string;
     t?: number;
   } = {},
@@ -117,12 +118,17 @@ async function boot(
     saidByWrites: options.saidByWrites ?? true,
     linkReuse: options.linkReuse ?? true,
     mainCurrencyWrites: options.mainCurrencyWrites ?? true,
+    archiveWrites: options.archiveWrites ?? true,
+    requestWrites: options.requestWrites ?? true,
+    payToWrites: options.payToWrites ?? true,
     // a test's market table stands for every day up to today (each entry's own day then finds one), unless the test
     // brings a market of its own
     ...(options.market ? { market: options.market } : options.rates ? { market: everyDay(options.rates, () => clock.t) } : {}),
     ...(options.marketFetch ? { marketFetch: options.marketFetch } : {}),
     ...(options.rateBudgetMs !== undefined ? { rateBudgetMs: options.rateBudgetMs } : {}),
     ...(options.autoRate ? { autoRate: true } : {}),
+    ...(options.chainLookup ? { chainLookup: true } : {}),
+    ...(options.chain ? { chain: options.chain } : {}),
     ...(options.createKey !== undefined ? { createKey: options.createKey } : { createKey: CREATE_KEY }),
     ...(options.writesPerHour ? { writesPerHour: options.writesPerHour } : {}),
     ...(options.restWritesPerHour ? { restWritesPerHour: options.restWritesPerHour } : {}),
@@ -343,6 +349,7 @@ test("a group over REST, then every MCP tool through the connector link", async 
     "chit_note",
     "chit_record",
     "chit_record_payment",
+    "chit_request_payment",
     "chit_void",
   ]);
   assert.match(ana.getInstructions() ?? "", /^Chit: /);
@@ -1041,7 +1048,7 @@ test("group creation: CREATE_KEY, origin, view hash, time, id", async (t) => {
 
 test("static files: html with security headers, icons, 404 for a missing bundle", async (t) => {
   const web = mkdtempSync(join(scratch, "web-"));
-  writeFileSync(join(web, "index.html"), "<!doctype html><title>Chit</title>");
+  writeFileSync(join(web, "index.html"), '<!doctype html><title>Chit</title><link rel="stylesheet" href="/app.css"><link rel="stylesheet" href="/notify.css"><script type="module" src="/app.js"></script>');
   writeFileSync(join(web, "app.css"), "body{}");
   writeFileSync(join(web, "icon.svg"), '<svg xmlns="http://www.w3.org/2000/svg"/>');
   writeFileSync(join(web, "icon-512.png"), new Uint8Array([0x89, 0x50, 0x4e, 0x47]));
@@ -1067,6 +1074,21 @@ test("static files: html with security headers, icons, 404 for a missing bundle"
   assert.equal(fav.status, 302);
   assert.equal(fav.headers.get("location"), "/icon.svg");
   assert.equal((await fetch(`${env.url}/app.css`)).status, 200);
+  // the page names its script and styles with this build's fingerprint: kept for good under that name, checked otherwise
+  const html = await (await fetch(`${env.url}/g/abc123`)).text();
+  const v = /href="\/app\.css\?v=([A-Za-z0-9_-]{12})"/.exec(html)?.[1];
+  assert.ok(v, html);
+  assert.ok(html.includes(`href="/notify.css?v=${v}"`) && html.includes(`src="/app.js?v=${v}"`), html);
+  const named = await fetch(`${env.url}/app.css?v=${v}`);
+  assert.equal(named.headers.get("cache-control"), "public, max-age=31536000, immutable");
+  assert.equal(named.headers.get("x-chit-build"), v);
+  const other = await fetch(`${env.url}/app.css?v=AAAAAAAAAAAA`);
+  assert.equal(other.headers.get("cache-control"), "no-cache", "another build's name: checked every time, never kept for good");
+  assert.equal(other.headers.get("x-chit-build"), v);
+  assert.equal((await fetch(`${env.url}/app.css`)).headers.get("cache-control"), "no-cache");
+  writeFileSync(join(web, "app.css"), "body{color:red}");
+  const v2 = /href="\/app\.css\?v=([A-Za-z0-9_-]{12})"/.exec(await (await fetch(`${env.url}/`)).text())?.[1];
+  assert.ok(v2 && v2 !== v, "a changed file is a new build");
   assert.equal((await fetch(`${env.url}/app.js`)).status, 404);
   assert.equal((await fetch(`${env.url}/nope`)).status, 404);
   assert.equal((await fetch(`${env.url}/`, { method: "POST" })).status, 405);
@@ -2686,7 +2708,7 @@ test("review A: reusing a link needs a proof made from its seed for exactly this
 });
 
 test("review C: with LINK_REUSE off a key stays in one group, exactly as before, and the dashboard is told", async (t) => {
-  const env = await boot({ linkReuse: false, saidByWrites: false, mainCurrencyWrites: false });
+  const env = await boot({ linkReuse: false, saidByWrites: false, mainCurrencyWrites: false, archiveWrites: false, requestWrites: false, payToWrites: false });
   t.after(() => env.running.close());
   const trip = await createGroup(env, "Patagonia");
   const benTrip = await inviteAndJoin(env, trip, "Ben");
@@ -2702,7 +2724,7 @@ test("review C: with LINK_REUSE off a key stays in one group, exactly as before,
   assert.deepEqual(cfg.body, { said_by: false, link_reuse: false, main_currency: false, auto_rate: false, market: false });
   const on = await boot();
   t.after(() => on.running.close());
-  assert.deepEqual((await api(on, "/api/config")).body, { said_by: true, link_reuse: true, main_currency: true, auto_rate: false, market: false });
+  assert.deepEqual((await api(on, "/api/config")).body, { said_by: true, link_reuse: true, main_currency: true, archive: true, request: true, pay_to: true, auto_rate: false, market: false });
 });
 
 test("review C: with SAID_BY_WRITES off the tools don't take said_by, don't ask who is typing, and older said_by entries still show", async (t) => {
@@ -3098,7 +3120,7 @@ test("main currency: chit_note records the group's choice; chit_group says who c
   // the assistant is told: the group's choice, saved only when the person says so; chit_note takes it
   assert.match(
     link.getInstructions() ?? "",
-    /\n- The main currency \(what totals are shown in\) is the group's choice: when the person says which currency they want totals in from now on, save it with chit_note main_currency \(text in their words\); never set or change it on your own\./,
+    /\n- The main currency \(what totals are shown in\) is the group's choice: when the person says which currency they want totals in from now on, save it with chit_note main_currency \(text = one neutral line, like 'Totals in USD from now on'\); never set or change it on your own\./,
   );
   const noteTool = (await link.listTools()).tools.find((x) => x.name === "chit_note")!;
   assert.match(JSON.stringify(noteTool.inputSchema), /"main_currency"/);
@@ -3976,4 +3998,613 @@ test("corroboration never rewrites a record: an entry pinned from a day's table 
   // the fix is the person's: a correction with a real rate (SELF_HOST.md says how to find such entries)
   const fixed = await call(link, "chit_add_expense", { replaces: bus.data.seq, fx: [{ to: "USD", rate: "0.001", source: "the bank's app" }], confirmed: true });
   assert.deepEqual(fixed.data.entry.fx, [{ to: "USD", rate: "0.001", source: "the bank's app" }]);
+});
+
+test("a note never quotes the chat: signed without it, whatever the assistant sends", async (t) => {
+  const env = await boot();
+  t.after(() => env.running.close());
+  const g = await createGroup(env);
+  const ana = await connect(env, g.anaSeed);
+  t.after(() => ana.close());
+  assert.match(ana.getInstructions() ?? "", /Never quote the person/);
+  assert.doesNotMatch(ana.getInstructions() ?? "", /in their words/);
+  const add = async (desc: string, note: string) => {
+    const r: any = await ana.callTool({ name: "chit_add_expense", arguments: { desc, currency: "USD", total: "10", paid_by: "me", split_equally: ["me"], note, confirmed: true } });
+    assert.equal(r.structuredContent?.status, "recorded", r.content?.[0]?.text);
+    return r;
+  };
+  const r = await add("Groceries", 'Her words: "log it, I only had almonds" (photo), then "split the bag". Split by who had what.');
+  assert.doesNotMatch(JSON.stringify(r), /almonds/);
+  assert.equal(r.structuredContent.entry.note, "Split by who had what.");
+  const only = await add("Taxi", 'Her words: "log it"');
+  assert.equal(only.structuredContent.entry.note, undefined);
+  const note: any = await ana.callTool({ name: "chit_note", arguments: { text: 'Her words: "fuel by car from now on". Fuel is split by car from now on.', confirmed: true } });
+  assert.match(note.content[0].text, /note "Fuel is split by car from now on\."/);
+  const seq = r.structuredContent.entry.seq;
+  const change = { changes: [{ type: "expense", replaces: seq, total: "12" }], reason: 'Her words: "it was twelve". Total corrected from the receipt.' };
+  const pre: any = await ana.callTool({ name: "chit_amend", arguments: change });
+  const done: any = await ana.callTool({ name: "chit_amend", arguments: { ...change, confirmed: true, confirm_token: pre.structuredContent.confirm_token } });
+  assert.match(JSON.stringify(done), /entry.s note\): Total corrected from the receipt\./);
+  const rec: any = await ana.callTool({ name: "chit_record", arguments: {} });
+  assert.match(JSON.stringify(rec), /Total corrected from the receipt/);
+  assert.doesNotMatch(JSON.stringify(rec), /almonds|log it|fuel by car from now on\\"|it was twelve/, "not in the signed record either");
+});
+
+// ---------------------------------------------------------------- archiving
+
+test("archive: chit_note archives when asked; chit_group says so; the next expense reopens it and says so; the passkey route archives too; off, nothing writes it and it is still read", async (t) => {
+  const on = await boot({ t: Date.parse("2026-12-20T18:00:00Z") });
+  let onOpen = true;
+  t.after(() => (onOpen ? on.running.close() : undefined));
+  const g = await createGroup(on, "Patagonia");
+  const ben = await inviteAndJoin(on, g, "Ben");
+  const link = await connect(on, ben.seed);
+  t.after(() => link.close());
+
+  // the assistant is told: only when asked, never suggested; chit_note takes archive
+  assert.match(link.getInstructions() ?? "", /\n- Archiving: when the person says the group is over and asks to archive it .* Only when the person asks: never on your own, and never suggest it\./);
+  const noteTool = (await link.listTools()).tools.find((x) => x.name === "chit_note")!;
+  assert.match(JSON.stringify(noteTool.inputSchema), /"archive"/);
+  assert.equal((await api(on, "/api/config")).body.archive, true);
+
+  await call(link, "chit_add_expense", { desc: "Dinner", currency: "USD", total: "40", paid_by: "me", split_equally: ["me", "Ana"], confirmed: true });
+  await call(link, "chit_record_payment", { from: "Ana", to: "me", amount: "20", currency: "USD", confirmed: true });
+
+  const preview = await call(link, "chit_note", { text: "Archived: the trip is over", archive: true });
+  assert.equal(preview.data.status, "preview");
+  assert.equal(preview.data.body.archive, "on");
+  assert.match(preview.text, /\nPatagonia is archived: it moves under Archived on everyone's home page\. Nothing is removed; the next expense, payment, cash or void reopens it\.\n/);
+  const saved = await call(link, "chit_note", { text: "Archived: the trip is over", archive: true, confirmed: true });
+  assert.equal(saved.data.status, "recorded", saved.text);
+  const seq = saved.data.seq as number;
+  let grp = await call(link, "chit_group");
+  assert.match(grp.text, new RegExp(`^Archived: 20 Dec by Ben \\(note #${seq}\\): the group is over\\. Reading and writing still work; the next expense, payment, cash or void reopens it\\.$`, "m"));
+  // again: refused, nothing written
+  const before = await head(on, g);
+  await fails(link, "chit_note", { text: "Archived", archive: true, confirmed: true }, /Patagonia is archived already \(note #\d+\)\. Nothing was written\./);
+  assert.deepEqual(await head(on, g), before);
+
+  // a late expense: the preview says it reopens the group; saved, the answer says so once
+  const late = { desc: "Forgotten taxi", currency: "USD", total: "10", paid_by: "me", split_equally: ["me", "Ana"] };
+  const p = await call(link, "chit_add_expense", late);
+  assert.match(p.text, /\nSaving this reopens Patagonia: it was archived on 20 Dec\.\n/);
+  const done = await call(link, "chit_add_expense", { ...late, confirmed: true });
+  assert.match(done.text, /\nThis reopens Patagonia: it was archived on 20 Dec\.(\n|$)/);
+  grp = await call(link, "chit_group");
+  assert.doesNotMatch(grp.text, /^Archived:/m);
+  const after = await call(link, "chit_add_expense", { ...late, desc: "Another taxi", confirmed: true });
+  assert.doesNotMatch(after.text, /reopens/, "said once, by the write that reopened it");
+
+  // the passkey route (the dashboard's Archive) takes it while the switch is on
+  const archive = await g.ana.sign(await next(on, g, "m1", { type: "assumption", body: { text: "Archived: all settled", archive: "on" } } as any));
+  const res = await postEvent(on, g, archive);
+  assert.equal(res.status, 200, JSON.stringify(res.body));
+  await link.close();
+  onOpen = false;
+  await on.running.close();
+
+  // off: nothing writes it (an older server could not read it), the tool and the bullet are gone, it is still read
+  const off = await boot({ dbPath: on.db, t: on.clock.t, archiveWrites: false });
+  t.after(() => off.running.close());
+  const again = await connect(off, ben.seed);
+  t.after(() => again.close());
+  assert.doesNotMatch(again.getInstructions() ?? "", /Archiving/);
+  assert.doesNotMatch(JSON.stringify((await again.listTools()).tools.find((x) => x.name === "chit_note")!.inputSchema), /"archive"/);
+  assert.equal((await api(off, "/api/config")).body.archive, undefined);
+  assert.match((await call(again, "chit_group")).text, /^Archived: 20 Dec by Ana \(note #\d+\)/m);
+  const h = await head(off, g);
+  const reopen = await g.ana.sign(await next(off, g, "m1", { type: "assumption", body: { text: "Reopened", archive: "off" } } as any));
+  const refused = await postEvent(off, g, reopen);
+  assert.equal(refused.status, 400);
+  assert.match(JSON.stringify(refused.body), /archiving is not switched on/);
+  assert.deepEqual(await head(off, g), h);
+});
+
+test("archive: on a link in two groups, the default skips the archived one while another is open, and the list marks it", async () => {
+  const env = await boot();
+  try {
+    const trip = await createGroup(env, "Patagonia");
+    const benTrip = await inviteAndJoin(env, trip, "Ben");
+    const flat = await createGroup(env, "Flat");
+    const benFlat = await inviteAndJoin(env, flat, "Ben");
+    const res = await reuseLink(env, flat, benFlat.passkey, "m2", benTrip.seed);
+    assert.equal(res.status, 200, JSON.stringify(res.body));
+    const ben = await connect(env, benTrip.seed);
+    await call(ben, "chit_add_expense", { group: "Flat", desc: "Rent", currency: "EUR", total: "900", split_equally: ["me", "Ana"], confirmed: true });
+    env.clock.t += 60_000;
+    assert.equal((await call(ben, "chit_group")).data.default_group.name, "Flat");
+    await call(ben, "chit_note", { group: "Flat", text: "Archived: moved out", archive: true, confirmed: true });
+    const grp = await call(ben, "chit_group");
+    assert.equal(grp.data.default_group.name, "Patagonia");
+    assert.match(grp.text, /\n {2}Flat \(archived \d{4}-\d\d-\d\d\) · you are Ben/);
+    assert.match(grp.text, /\nDefault: Patagonia \(the group this link was first added to; archived groups are skipped\)\./);
+    await ben.close();
+  } finally {
+    await env.running.close();
+  }
+});
+
+// ---------------------------------------------------------------- ways to pay (PAY_TO_WRITES)
+
+const IBAN_DE = "DE89370400440532013000";
+const ADDR_BASE = `0x4b1e${"0".repeat(32)}a07d`;
+const TX_BASE = `0x${"ab".repeat(32)}`;
+const ANA_WAYS = [
+  { kind: "revolut", handle: "ana" },
+  { kind: "iban", iban: IBAN_DE, name: "Ana Example" },
+  { kind: "crypto", network: "base", token: "USDC", address: ADDR_BASE },
+];
+
+test("ways to pay: set by the person's own passkey only; chit_group gives them in full, chit_balances says who takes what; via on payments", async (t) => {
+  const env = await boot({ t: Date.parse("2026-12-20T18:00:00Z") });
+  t.after(() => env.running.close());
+  const g = await createGroup(env, "Patagonia");
+  const ben = await inviteAndJoin(env, g, "Ben");
+  const link = await connect(env, ben.seed);
+  t.after(() => link.close());
+  const anaLink = await connect(env, g.anaSeed);
+  t.after(() => anaLink.close());
+
+  // the assistant is told how to pay someone; no tool sets anyone's ways
+  assert.match(link.getInstructions() ?? "", /\n- "How do I pay Ana\?": give Ana's ways to be paid exactly as chit_group lists them \(the full address or IBAN, never shortened or changed by a character\).*Nobody's ways can be set through this connector: each person adds their own on the dashboard's Group tab, with their passkey\./);
+  const tools = (await link.listTools()).tools;
+  assert.ok(!tools.some((x) => /pay_to|ways/.test(x.name) || JSON.stringify(x.inputSchema).includes('"ways"')), "no tool takes a list of ways");
+  assert.match(JSON.stringify(tools.find((x) => x.name === "chit_record_payment")!.inputSchema), /"usdc-base"/);
+  assert.equal((await api(env, "/api/config")).body.pay_to, true);
+
+  // nobody listed: nothing in chit_group, and a via is refused plainly
+  await call(link, "chit_add_expense", { desc: "Dinner", currency: "EUR", total: "40", paid_by: "Ana", split_equally: ["me", "Ana"], confirmed: true });
+  assert.doesNotMatch((await call(link, "chit_group")).text, /Ways to pay/);
+  await fails(link, "chit_record_payment", { to: "Ana", amount: "20", currency: "EUR", via: "iban", confirmed: true }, /Ana has no ways to be paid listed: leave via out \(Ana adds them on the dashboard's Group tab, with their passkey\)\./);
+
+  // a connector key can never sign it, through any route: the REST route takes passkeys only, and the fold refuses it
+  const bySeed = await signEventWithSeed(await next(env, g, "m1", { type: "pay_to", body: { ways: ANA_WAYS } } as any), g.anaSeed);
+  const refused = await postEvent(env, g, bySeed);
+  assert.equal(refused.status, 400);
+  assert.equal(refused.body.code, "not_authorised");
+  // Ana's passkey sets her own list
+  const h0 = await head(env, g);
+  const set = await postEvent(env, g, await g.ana.sign(await next(env, g, "m1", { type: "pay_to", body: { ways: ANA_WAYS } } as any)));
+  assert.equal(set.status, 200, JSON.stringify(set.body));
+  // and only her own: Ben's passkey cannot sign as Ana
+  const asAna = await postEvent(env, g, await ben.passkey.sign(await next(env, g, "m1", { type: "pay_to", body: { ways: [] } } as any)));
+  assert.equal(asAna.status, 400);
+
+  let grp = await call(link, "chit_group");
+  assert.match(
+    grp.text,
+    new RegExp(
+      "\\nWays to pay \\(each person's own list, signed by their passkey; give them exactly as here, never shortened\\):\\n" +
+        `  Ana \\(set 20 Dec, signed by Ana's passkey\\): Revolut @ana · IBAN DE89 3704 0044 0532 0130 00 \\(Ana Example\\) · USDC on Base ${ADDR_BASE}\\n`,
+    ),
+  );
+  assert.deepEqual(grp.data.ways_to_pay, [
+    {
+      member: "m1",
+      name: "Ana",
+      set_seq: h0.seq + 1,
+      set_at: "2026-12-20T18:00:00.000Z",
+      signed_by: "passkey",
+      ways: [
+        { kind: "revolut", handle: "ana", via: "revolut", label: "Revolut" },
+        { kind: "iban", iban: IBAN_DE, name: "Ana Example", via: "iban", label: "IBAN" },
+        { kind: "crypto", network: "base", token: "USDC", address: ADDR_BASE, via: "usdc-base", label: "USDC on Base" },
+      ],
+    },
+  ]);
+  const bal = await call(link, "chit_balances");
+  assert.match(bal.text, /\n {2}Settle: Ben owes Ana 20\.00 EUR\nAna takes: Revolut, IBAN, USDC on Base \(chit_group has the details\)\n\(\+ = the group owes them/);
+  // Ana's own assistant reads the same line (she is the one to be paid)
+  assert.match((await call(anaLink, "chit_balances")).text, /Ana takes: Revolut, IBAN, USDC on Base/);
+
+  // a payment by IBAN: the address is copied from Ana's list as it is now
+  const byBank = await call(link, "chit_record_payment", { to: "Ana", amount: "20", currency: "EUR", via: "iban", note: "Paid by bank transfer", confirmed: true });
+  assert.equal(byBank.data.status, "recorded", byBank.text);
+  assert.match(byBank.text, new RegExp(`^Saved #\\d+: Ben paid Ana 20\\.00 EUR · via IBAN to DE89 3704 0044 0532 0130 00`, "m"));
+  let hist = await call(link, "chit_history", { limit: 1 });
+  assert.deepEqual(hist.data.entries[0].via, { kind: "iban", to: IBAN_DE });
+  assert.equal(hist.data.entries[0].via_label, "IBAN");
+  assert.match(hist.text, /payment Ben → Ana 20\.00 EUR · via IBAN to DE89 3704 0044 0532 0130 00 · /);
+  // a way Ana does not take: refused, saying what she takes
+  await fails(link, "chit_record_payment", { to: "Ana", amount: "5", currency: "EUR", via: "usdc-solana", confirmed: true }, /Ana takes no USDC on Solana: Ana takes Revolut, IBAN, USDC on Base\. Ask which way it went, or leave via out\./);
+  await fails(link, "chit_record_payment", { to: "Ana", amount: "5", currency: "EUR", via: "revolut", tx: TX_BASE, confirmed: true }, /tx goes only with a crypto via/);
+  await fails(link, "chit_record_payment", { to: "Ana", amount: "5", currency: "EUR", via: "usdc-base", tx: "https://basescan.org/address/x", confirmed: true }, /tx: that is not a transaction on Base/);
+  // USDC on Base with the link to the transaction: the hash is kept
+  const onChain = await call(link, "chit_record_payment", { to: "Ana", amount: "5", currency: "EUR", via: "usdc-base", tx: `https://basescan.org/tx/${TX_BASE}`, note: "Paid in USDC on Base", confirmed: true });
+  const chainSeq = onChain.data.seq as number;
+  hist = await call(link, "chit_history", { limit: 1 });
+  assert.deepEqual(hist.data.entries[0].via, { kind: "crypto", network: "base", token: "USDC", to: ADDR_BASE, tx: TX_BASE });
+  assert.match(hist.text, new RegExp(`via USDC on Base to ${ADDR_BASE} · tx ${TX_BASE}`));
+  // the seam for a chain lookup: the live crypto payments with their via; what a lookup finds shows on the line
+  const { cryptoPayments } = await import("../src/server/payto.ts");
+  const { entryLine } = await import("../src/server/format.ts");
+  const fold = async () => foldAll((await api(env, `/api/g/${g.id}/events?after=0`, { headers: { "x-view-key": g.viewKey } })).body.events as SignedEvent[]);
+  let folded = await fold();
+  assert.deepEqual(cryptoPayments(g.id, folded), [
+    { group: g.id, seq: chainSeq, from: "m2", to: "m1", amount: 500, currency: "EUR", ts: folded.entries.find((e) => e.seq === chainSeq)!.ts, via: { kind: "crypto", network: "base", token: "USDC", to: ADDR_BASE, tx: TX_BASE } },
+  ]);
+  const entry = folded.entries.find((e) => e.seq === chainSeq)!;
+  assert.match(entryLine(folded, entry, (n) => (n === chainSeq ? "found on Base · not final yet" : undefined)), / · on chain: found on Base · not final yet/);
+  assert.doesNotMatch(entryLine(folded, entry), /on chain/);
+  // a correction keeps it; "" removes it
+  await call(link, "chit_record_payment", { replaces: chainSeq, amount: "6", confirmed: true, allow_duplicate: true });
+  hist = await call(link, "chit_history", { limit: 1 });
+  assert.equal(hist.data.entries[0].amount, 600);
+  assert.equal(hist.data.entries[0].via.tx, TX_BASE);
+  await call(link, "chit_record_payment", { replaces: hist.data.entries[0].seq, via: "", confirmed: true, allow_duplicate: true });
+  hist = await call(link, "chit_history", { limit: 1 });
+  assert.equal(hist.data.entries[0].via, undefined);
+
+  // the seam lists only what still counts: none left (the one with a tx was replaced, then its via removed)
+  folded = await fold();
+  assert.deepEqual(cryptoPayments(g.id, folded), []);
+  const firstCrypto = folded.entries.find((e) => e.seq === chainSeq)!;
+  assert.ok(firstCrypto.voided, "the corrected one no longer counts");
+  // one more by USDC on Base, before Ana changes her list (it is corrected after the change, below)
+  const toBase = await call(link, "chit_record_payment", { to: "Ana", amount: "3", currency: "EUR", via: "usdc-base", confirmed: true });
+  const baseSeq = toBase.data.seq as number;
+
+  // Ana changes her list a day later: chit_group says so for 14 days, then just "set"
+  env.clock.t += DAY;
+  const changed = await postEvent(env, g, await g.ana.sign(await next(env, g, "m1", { type: "pay_to", body: { ways: [{ kind: "revolut", handle: "ana.new" }, ANA_WAYS[1]] } } as any)));
+  assert.equal(changed.status, 200, JSON.stringify(changed.body));
+  grp = await call(link, "chit_group");
+  assert.match(grp.text, /\n {2}Ana \(changed 21 Dec, signed by Ana's passkey; check with Ana before sending\): Revolut @ana\.new · IBAN DE89/);
+  assert.equal(grp.data.ways_to_pay[0].changed_lately, true);
+  // the via the server fills always comes from the list as it is now: the new tag, never the old one; a way she
+  // dropped is refused before anything is signed
+  await call(link, "chit_record_payment", { to: "Ana", amount: "2", currency: "EUR", via: "revolut", confirmed: true });
+  hist = await call(link, "chit_history", { limit: 1 });
+  assert.deepEqual(hist.data.entries[0].via, { kind: "revolut", to: "ana.new" });
+  await fails(link, "chit_record_payment", { to: "Ana", amount: "2", currency: "EUR", via: "usdc-base", confirmed: true, allow_duplicate: true }, /Ana takes no USDC on Base: Ana takes Revolut, IBAN\./);
+  // a payment signed elsewhere with the old tag: the fold refuses it (her list changed since)
+  const stale = await postEvent(env, g, await ben.passkey.sign(await next(env, g, "m2", { type: "payment", body: { from: "m2", to: "m1", currency: "EUR", amount: 100, date: "2026-12-21", via: { kind: "revolut", to: "ana" } } } as any)));
+  assert.equal(stale.status, 400);
+  assert.equal(stale.body.code, "bad_target");
+  assert.match(stale.body.error, /Ana doesn't list that way to be paid \(Ana's list was last set at #\d+\): open Pay again/);
+  // the payment to her old address stays correctable: its via is kept exactly as signed (left out, or the same kind)
+  const keptRes = await call(link, "chit_record_payment", { replaces: baseSeq, amount: "4", confirmed: true, allow_duplicate: true });
+  assert.match(keptRes.text, /How it was paid is kept as signed \(USDC on Base 0x4b1e…a07d\), though Ana no longer lists it\./);
+  hist = await call(link, "chit_history", { limit: 1 });
+  assert.deepEqual(hist.data.entries[0].via, { kind: "crypto", network: "base", token: "USDC", to: ADDR_BASE });
+  const kept = hist.data.entries[0].seq as number;
+  await call(link, "chit_record_payment", { replaces: kept, amount: "3", via: "usdc-base", confirmed: true, allow_duplicate: true });
+  hist = await call(link, "chit_history", { limit: 1 });
+  assert.deepEqual(hist.data.entries[0].via, { kind: "crypto", network: "base", token: "USDC", to: ADDR_BASE });
+  // but a tx can't be added to a way she no longer lists
+  await fails(
+    link,
+    "chit_record_payment",
+    { replaces: hist.data.entries[0].seq, tx: TX_BASE, confirmed: true, allow_duplicate: true },
+    /Ana doesn't list 0x4b1e…a07d for USDC on Base any more: a correction can keep how it was paid as it was, not change its tx\. Leave tx out, or pick one of Ana's ways now with via\./,
+  );
+  // the same list again: refused as a duplicate
+  const same = await postEvent(env, g, await g.ana.sign(await next(env, g, "m1", { type: "pay_to", body: { ways: [{ kind: "revolut", handle: "ana.new" }, ANA_WAYS[1]] } } as any)));
+  assert.equal(same.status, 400);
+  assert.equal(same.body.code, "duplicate");
+  env.clock.t += 15 * DAY;
+  grp = await call(link, "chit_group");
+  assert.match(grp.text, /\n {2}Ana \(set 21 Dec 2026, signed by Ana's passkey\): Revolut @ana\.new/);
+  assert.equal(grp.data.ways_to_pay[0].changed_lately, undefined);
+  // an older via still reads as it was paid, though the list changed since
+  hist = await call(link, "chit_history", { limit: 10 });
+  assert.ok(hist.data.entries.some((e: any) => e.via?.kind === "iban"));
+});
+
+test("ways to pay: two of one kind (two IBANs): chit_record_payment never picks one silently; via_to chooses", async (t) => {
+  const env = await boot({ t: Date.parse("2026-12-20T18:00:00Z") });
+  t.after(() => env.running.close());
+  const g = await createGroup(env, "Patagonia");
+  const ben = await inviteAndJoin(env, g, "Ben");
+  const link = await connect(env, ben.seed);
+  t.after(() => link.close());
+  const ways = [
+    { kind: "iban", iban: IBAN_DE, name: "Ana Example" },
+    { kind: "iban", iban: "GB82WEST12345698765432", name: "Ana E." },
+    { kind: "revolut", handle: "ana" },
+  ];
+  assert.equal((await postEvent(env, g, await g.ana.sign(await next(env, g, "m1", { type: "pay_to", body: { ways } } as any)))).status, 200);
+  await call(link, "chit_add_expense", { desc: "Dinner", currency: "EUR", total: "40", paid_by: "Ana", split_equally: ["me", "Ana"], confirmed: true });
+  assert.match(JSON.stringify((await link.listTools()).tools.find((x) => x.name === "chit_record_payment")!.inputSchema), /"via_to"/);
+
+  const pay = (over: object) => ({ to: "Ana", amount: "5", currency: "EUR", via: "iban", confirmed: true, allow_duplicate: true, ...over });
+  await fails(link, "chit_record_payment", pay({}), /Ana lists two IBANs: …3000 \(Ana Example\), …5432 \(Ana E\.\)\. Which one\? Pass via_to\./);
+  await fails(link, "chit_record_payment", pay({ via_to: "9999" }), /via_to: Ana lists no IBAN like "9999"\. Ana lists two IBANs: …3000 \(Ana Example\), …5432 \(Ana E\.\)\./);
+  // fewer than 4 characters never pick
+  await fails(link, "chit_record_payment", pay({ via_to: "32", amount: "6" }), /lists no IBAN like "32"/);
+  await fails(link, "chit_record_payment", pay({ via: undefined, via_to: "5432" }), /via_to goes with via/);
+  // its end, as said (any spacing, the … copied along), or the whole IBAN in groups
+  await call(link, "chit_record_payment", pay({ via_to: "…5432" }));
+  let hist = await call(link, "chit_history", { limit: 1 });
+  assert.deepEqual(hist.data.entries[0].via, { kind: "iban", to: "GB82WEST12345698765432" });
+  await call(link, "chit_record_payment", pay({ amount: "7", via_to: "de89 3704 0044 0532 0130 00" }));
+  hist = await call(link, "chit_history", { limit: 1 });
+  assert.deepEqual(hist.data.entries[0].via, { kind: "iban", to: IBAN_DE });
+  // one way of that kind: via alone does it; a via_to that is not it is refused (never a wrong account)
+  await call(link, "chit_record_payment", pay({ amount: "8", via: "revolut" }));
+  hist = await call(link, "chit_history", { limit: 1 });
+  assert.deepEqual(hist.data.entries[0].via, { kind: "revolut", to: "ana" });
+  await fails(link, "chit_record_payment", pay({ amount: "9", via: "revolut", via_to: "@ben" }), /via_to: Ana lists no Revolut like "@ben"\. Ana's Revolut: @ana\./);
+  await call(link, "chit_record_payment", pay({ amount: "9", via: "revolut", via_to: "revolut.me/ANA" }));
+});
+
+test("ways to pay with PAY_TO_WRITES off: nothing writes a list or a via, the tools and the bullet are gone, what is stored still reads", async (t) => {
+  const on = await boot({ t: Date.parse("2026-12-20T18:00:00Z") });
+  let onOpen = true;
+  t.after(() => (onOpen ? on.running.close() : undefined));
+  const g = await createGroup(on, "Patagonia");
+  const ben = await inviteAndJoin(on, g, "Ben");
+  assert.equal((await postEvent(on, g, await g.ana.sign(await next(on, g, "m1", { type: "pay_to", body: { ways: ANA_WAYS } } as any)))).status, 200);
+  const link = await connect(on, ben.seed);
+  await call(link, "chit_add_expense", { desc: "Dinner", currency: "EUR", total: "40", paid_by: "Ana", split_equally: ["me", "Ana"], confirmed: true });
+  await call(link, "chit_record_payment", { to: "Ana", amount: "10", currency: "EUR", via: "revolut", confirmed: true });
+  await link.close();
+  onOpen = false;
+  await on.running.close();
+
+  const off = await boot({ dbPath: on.db, t: on.clock.t, payToWrites: false });
+  t.after(() => off.running.close());
+  const again = await connect(off, ben.seed);
+  t.after(() => again.close());
+  assert.doesNotMatch(again.getInstructions() ?? "", /How do I pay/);
+  assert.doesNotMatch(JSON.stringify((await again.listTools()).tools.find((x) => x.name === "chit_record_payment")!.inputSchema), /"via"|"tx"/);
+  assert.equal((await api(off, "/api/config")).body.pay_to, undefined);
+  // read always: the list and the payment's via
+  const grp = await call(again, "chit_group");
+  assert.match(grp.text, /\n {2}Ana \(set 20 Dec, signed by Ana's passkey\): Revolut @ana · /);
+  assert.match((await call(again, "chit_balances")).text, /Ana takes: Revolut, IBAN, USDC on Base/);
+  assert.match((await call(again, "chit_history", { limit: 1 })).text, /via Revolut to @ana/);
+  // written: refused on the passkey route, for a list and for a payment that says how it was paid
+  const h = await head(off, g);
+  const list = await postEvent(off, g, await g.ana.sign(await next(off, g, "m1", { type: "pay_to", body: { ways: [] } } as any)));
+  assert.equal(list.status, 400);
+  assert.match(JSON.stringify(list.body), /ways to pay are not switched on/);
+  const pay = await postEvent(off, g, await g.ana.sign(await next(off, g, "m1", { type: "payment", body: { from: "m1", to: "m2", currency: "EUR", amount: 100, date: "2026-12-20", via: { kind: "revolut", to: "ben" } } } as any)));
+  assert.equal(pay.status, 400);
+  assert.match(JSON.stringify(pay.body), /via\) is not switched on/);
+  assert.deepEqual(await head(off, g), h);
+  // a correction of a payment that carried one: saved, without it, and says so
+  const seq = (await call(again, "chit_history", { limit: 1 })).data.entries[0].seq as number;
+  const fixed = await call(again, "chit_record_payment", { replaces: seq, amount: "11", confirmed: true });
+  assert.match(fixed.text, /How it was paid is not kept: that is not switched on on this server\./);
+  assert.equal((await call(again, "chit_history", { limit: 1 })).data.entries[0].via, undefined);
+});
+
+// ---------------------------------------------------------------- payments found on chain (CHAIN_LOOKUP)
+
+const BEN_BASE = "0x0000000000000000000000000000000000000b0b";
+const BEN_WAYS = [{ kind: "crypto", network: "base", token: "USDC", address: BEN_BASE }];
+
+test("payments found on chain (CHAIN_LOOKUP): looked up when recorded; the page's route, the assistant's lines and chit_check_payment say what was found, with the link", async (t) => {
+  let env!: Env;
+  const node = new FakeBase({
+    get t() {
+      return env.clock.t;
+    },
+  });
+  env = await boot({ t: Date.parse("2026-12-20T18:00:00Z"), chainLookup: true, chain: { fetch: node.fetch, pace: false, retryDelayMs: 0, timeoutMs: 1000 } });
+  t.after(() => env.running.close());
+  assert.equal((await api(env, "/api/config")).body.chain_lookup, true);
+  const g = await createGroup(env, "Patagonia");
+  const ben = await inviteAndJoin(env, g, "Ben");
+  assert.equal((await postEvent(env, g, await g.ana.sign(await next(env, g, "m1", { type: "pay_to", body: { ways: ANA_WAYS } } as any)))).status, 200);
+  assert.equal((await postEvent(env, g, await ben.passkey.sign(await next(env, g, "m2", { type: "pay_to", body: { ways: BEN_WAYS } } as any)))).status, 200);
+  const link = await connect(env, ben.seed);
+  t.after(() => link.close());
+  assert.match(link.getInstructions() ?? "", /\n- A friend says they paid in crypto, or the person asks for the transaction: chit_check_payment gives what the server found on chain and the link; never invent one\./);
+  assert.ok((await link.listTools()).tools.some((x) => x.name === "chit_check_payment"));
+
+  // Ben pays Ana 30 USD in USDC on Base; the transfer is two minutes old on the node
+  await call(link, "chit_add_expense", { desc: "Boat", currency: "USD", total: "60", paid_by: "Ana", split_equally: ["me", "Ana"], confirmed: true });
+  node.mined(txHash(0xa1), node.at(env.clock.t - 120_000), "30.00", ADDR_BASE, BEN_BASE);
+  const paid = await call(link, "chit_record_payment", { to: "Ana", amount: "30", currency: "USD", via: "usdc-base", confirmed: true });
+  const seq = paid.data.seq as number;
+  await new Promise((r) => setTimeout(r, 10));
+  await env.running.chain!.idle();
+  assert.ok(node.calls.includes("eth_getLogs"), "looked up when it was recorded");
+
+  // the page: behind the view key
+  assert.equal((await api(env, `/api/g/${g.id}/onchain`)).status, 401);
+  assert.equal((await api(env, `/api/g/${g.id}/onchain`, { headers: { "x-view-key": "wrong-key-wrong-key" } })).status, 401);
+  const url = `https://basescan.org/tx/${txHash(0xa1)}`;
+  const page = await api(env, `/api/g/${g.id}/onchain`, { headers: { "x-view-key": g.viewKey } });
+  assert.equal(page.status, 200);
+  assert.deepEqual(page.body, {
+    checks: [
+      {
+        seq,
+        state: "seen",
+        network: "base",
+        token: "USDC",
+        tx: txHash(0xa1),
+        url,
+        expected: "30.00",
+        amount: "30.00",
+        from: BEN_BASE,
+        at: new Date((node.time(node.at(env.clock.t - 120_000))) * 1000).toISOString(),
+        confirmations: 61,
+        match: "exact",
+        checked_at: new Date(env.clock.t).toISOString(),
+        paid_at: new Date(env.clock.t).toISOString(),
+        done: false,
+        proven: true,
+      },
+    ],
+  });
+
+  // the assistant: on the payment's line, with the full link
+  const line = `on chain: seen on Base, not final (61 confirmations): 30.00 USDC from 0x0000…0b0b · ${url}`;
+  const hist = await call(link, "chit_history", { limit: 2 });
+  assert.ok(hist.text.includes(line), hist.text);
+  assert.equal(hist.data.entries[0].on_chain.state, "seen");
+  assert.equal(hist.data.entries[1].on_chain, undefined, "the expense has none");
+  assert.ok((await call(link, "chit_group")).text.includes(line));
+  // asked again at once: answered from the row, no node
+  const before = node.calls.length;
+  const soon = await call(link, "chit_check_payment", { entry: seq });
+  assert.match(soon.text, /\nLooked up just now; a payment is looked up at most once every 30 s, so this is that answer\.\n/);
+  assert.equal(soon.data.looked, false);
+  assert.equal(node.calls.length, before, "no node asked");
+
+  // the block is final a minute later: chit_check_payment looks now
+  env.clock.t += 60_000;
+  node.head += 30;
+  node.finalized = node.head;
+  const checked = await call(link, "chit_check_payment", { entry: seq });
+  assert.equal(checked.data.status, "final");
+  assert.match(checked.text, /^#\d+ Ben → Ana 30\.00 USD via USDC on Base to 0x4b1e0+a07d\nOn chain: final on Base: 30\.00 USDC from 0x0000…0b0b · https:\/\/basescan\.org\/tx\/0x0+a1\nIn a block at 2026-12-20 17:58:00 UTC\.\nTransaction: https:\/\/basescan\.org\/tx\/0x0+a1\nFound by the server on a public node, not part of the signed record\.\n/);
+  // final: never looked up again
+  const n0 = node.calls.length;
+  env.clock.t += 120_000;
+  const settled = await call(link, "chit_check_payment", { entry: seq });
+  assert.match(settled.text, /\nNot looked up again: that answer is final \(looked 2 min ago\)\.\n/);
+  assert.equal(node.calls.length, n0);
+  // only crypto payments
+  await fails(link, "chit_check_payment", { entry: seq - 1 }, /is not a payment here/);
+  const cash = await call(link, "chit_record_payment", { to: "Ana", amount: "1", currency: "USD", confirmed: true });
+  await fails(link, "chit_check_payment", { entry: cash.data.seq }, /doesn't say it was paid in crypto \(no crypto via\), so there is nothing to look up on chain/);
+});
+
+test("CHAIN_LOOKUP off: no lookup and no network call ever (a fetch that throws), no route, no tool, no bullet; what an earlier run stored is left alone", async (t) => {
+  let env!: Env;
+  const node = new FakeBase({
+    get t() {
+      return env.clock.t;
+    },
+  });
+  env = await boot({ t: Date.parse("2026-12-20T18:00:00Z"), chainLookup: true, chain: { fetch: node.fetch, pace: false, retryDelayMs: 0, timeoutMs: 1000 } });
+  let open = true;
+  t.after(() => (open ? env.running.close() : undefined));
+  const g = await createGroup(env, "Patagonia");
+  const ben = await inviteAndJoin(env, g, "Ben");
+  assert.equal((await postEvent(env, g, await g.ana.sign(await next(env, g, "m1", { type: "pay_to", body: { ways: ANA_WAYS } } as any)))).status, 200);
+  const link = await connect(env, ben.seed);
+  await call(link, "chit_record_payment", { to: "Ana", amount: "30", currency: "USD", via: "usdc-base", confirmed: true });
+  await new Promise((r) => setTimeout(r, 10));
+  await env.running.chain!.idle();
+  await link.close();
+  open = false;
+  await env.running.close();
+
+  let calls = 0;
+  const throwing = (async () => {
+    calls++;
+    throw new Error("no network call with CHAIN_LOOKUP off");
+  }) as typeof fetch;
+  const off = await boot({ dbPath: env.db, t: env.clock.t + 60_000, chain: { fetch: throwing } });
+  t.after(() => off.running.close());
+  assert.equal(off.running.chain, undefined);
+  assert.equal((await api(off, "/api/config")).body.chain_lookup, undefined);
+  assert.equal((await api(off, `/api/g/${g.id}/onchain`, { headers: { "x-view-key": g.viewKey } })).status, 404);
+  const again = await connect(off, ben.seed);
+  t.after(() => again.close());
+  assert.doesNotMatch(again.getInstructions() ?? "", /chit_check_payment/);
+  assert.ok(!(await again.listTools()).tools.some((x) => x.name === "chit_check_payment"));
+  await call(again, "chit_record_payment", { to: "Ana", amount: "5", currency: "USD", via: "usdc-base", confirmed: true });
+  await new Promise((r) => setTimeout(r, 30));
+  const hist = await call(again, "chit_history", { limit: 5 });
+  assert.doesNotMatch(hist.text, /on chain/);
+  assert.equal(calls, 0, "nothing reached the network");
+});
+
+test("payment requests: asked through Claude, told to the asked side first with the ways in full; a reminder, a payment answers it; withdrawn; off, nothing writes one and it is still read", async (t) => {
+  const on = await boot({ t: Date.parse("2026-12-20T18:00:00Z") });
+  let onOpen = true;
+  t.after(() => (onOpen ? on.running.close() : undefined));
+  const g = await createGroup(on, "Patagonia");
+  const ben = await inviteAndJoin(on, g, "Ben");
+  const cy = await inviteAndJoin(on, g, "Cy");
+  const ana = await connect(on, g.anaSeed);
+  const benLink = await connect(on, ben.seed);
+  t.after(() => ana.close());
+  t.after(() => benLink.close());
+  assert.equal((await postEvent(on, g, await g.ana.sign(await next(on, g, "m1", { type: "pay_to", body: { ways: ANA_WAYS } } as any)))).status, 200);
+
+  // the assistant is told how, and that the asked side hears it first; the tool is there
+  const rules = ana.getInstructions() ?? "";
+  assert.match(rules, /\n- "I want Dana to pay", "ask Ben to settle up", "remind Cy": chit_request_payment with from = that person/);
+  assert.match(rules, /When chit_group or chit_balances shows "ASKED TO PAY" for the person, tell them first, before anything else/);
+  assert.ok((await ana.listTools()).tools.some((x) => x.name === "chit_request_payment"));
+  assert.equal((await api(on, "/api/config")).body.request, true);
+
+  await call(ana, "chit_add_expense", { desc: "Dinner", currency: "USD", total: "60", paid_by: "me", split_equally: ["me", "Ben", "Cy"], confirmed: true });
+  const asked = await call(ana, "chit_request_payment", { from: "Ben", confirmed: true });
+  assert.equal(asked.data.status, "recorded", asked.text);
+  const seq = asked.data.seq as number;
+  assert.ok(asked.text.startsWith(`Saved #${seq}: Ana asks Ben to settle up\nBen owes you 20.00 USD now. They are told on their phone (if they turned notifications on) and by their assistant, with your ways to be paid.\n`), asked.text);
+  assert.deepEqual(asked.data.body.request, { from: "m2" });
+  assert.deepEqual(asked.data.owed, [{ amount: 2000, currency: "USD", formatted: "20.00 USD" }]);
+
+  // Ben's assistant: first thing in chit_group and chit_balances, with Ana's ways in full; not among the notes
+  const grp = await call(benLink, "chit_group");
+  assert.match(grp.text, new RegExp(`\\nASKED TO PAY: Ana asked you to pay them back on 20 Dec \\(#${seq}\\)\\. It is 20\\.00 USD now \\(Settle up\\)\\. Tell the person this first\\.\\n`));
+  assert.match(grp.text, /\n {2}Ana's ways to be paid \(signed by Ana's passkey; give them exactly as here\): Revolut @ana · IBAN DE89 /);
+  assert.match(grp.text, new RegExp(ADDR_BASE));
+  assert.match(grp.text, /\nNotes: none yet\./, "a request is no agreement to follow");
+  assert.equal(grp.data.requests.to_me[0].seq, seq);
+  assert.equal(grp.data.requests.to_me[0].owed[0].formatted, "20.00 USD");
+  assert.equal(grp.data.requests.to_me[0].ways.length, 3);
+  assert.match((await call(benLink, "chit_balances")).text, /\nASKED TO PAY: Ana asked you to pay them back/);
+  // Cy is not asked; Ana sees hers
+  const cyLink = await connect(on, cy.seed);
+  t.after(() => cyLink.close());
+  assert.doesNotMatch((await call(cyLink, "chit_group")).text, /ASKED TO PAY|Asked:/);
+  assert.match((await call(ana, "chit_group")).text, new RegExp(`\\nAsked: Ana asked Ben to pay on 20 Dec \\(#${seq}\\): 20\\.00 USD now\\. A payment from them answers it\\.`));
+
+  // a reminder minutes later is a double send; later it takes the old one's place
+  const h = await head(on, g);
+  await fails(ana, "chit_request_payment", { from: "Ben", confirmed: true }, /Ben was asked .* and told then\. Nothing was written\./);
+  assert.deepEqual(await head(on, g), h);
+  on.clock.t += 11 * 60_000;
+  const remind = await call(ana, "chit_request_payment", { from: "Ben", confirmed: true });
+  assert.match(remind.text, new RegExp(`It takes the place of the request of 20 Dec \\(#${seq}\\)\\.`));
+  assert.equal((await call(benLink, "chit_group")).data.requests.to_me.length, 1);
+
+  // Ben pays: answered, gone for both
+  await call(benLink, "chit_record_payment", { from: "me", to: "Ana", amount: "20", currency: "USD", confirmed: true });
+  assert.doesNotMatch((await call(benLink, "chit_group")).text, /ASKED TO PAY/);
+  assert.doesNotMatch((await call(ana, "chit_group")).text, /\nAsked:/);
+
+  // withdrawn; withdrawing what is not open, or asking yourself: refused, nothing written
+  await call(ana, "chit_request_payment", { from: "Cy", confirmed: true });
+  const off1 = await call(ana, "chit_request_payment", { from: "Cy", cancel: true, confirmed: true });
+  assert.match(off1.text, /^Saved #\d+: Ana withdrew the request to Cy\nThe request to Cy is withdrawn\.\n/);
+  const h2 = await head(on, g);
+  await fails(ana, "chit_request_payment", { from: "Cy", cancel: true, confirmed: true }, /There is no open request to Cy\. Nothing was written\./);
+  await fails(ana, "chit_request_payment", { from: "me", confirmed: true }, /Nobody can ask themselves to pay\. Nothing was written\./);
+  // on a shared account, "me" is who is speaking: Ben can't ask himself through Ana's link
+  await fails(ana, "chit_request_payment", { from: "me", said_by: "Ben", confirmed: true }, /Nobody can ask themselves to pay\. Nothing was written\./);
+  assert.deepEqual(await head(on, g), h2);
+  // a preview, then the request it would replace is answered: the old token saves nothing, a new preview is given
+  await call(ana, "chit_add_expense", { desc: "Taxi", currency: "USD", total: "30", paid_by: "me", split_equally: ["me", "Cy"], confirmed: true });
+  await call(ana, "chit_request_payment", { from: "Cy", confirmed: true });
+  on.clock.t += 11 * 60_000;
+  const remindCy = await call(ana, "chit_request_payment", { from: "Cy" });
+  assert.match(remindCy.text, /It takes the place of the request of/);
+  assert.equal(remindCy.data.status, "preview");
+  await call(cyLink, "chit_record_payment", { from: "me", to: "Ana", amount: "5", currency: "USD", confirmed: true });
+  const before2 = await head(on, g);
+  await fails(ana, "chit_request_payment", { from: "Cy", confirmed: true, confirm_token: remindCy.data.confirm_token }, /^Not recorded: something changed since the preview\. Nothing was written\. The new preview:/);
+  assert.deepEqual(await head(on, g), before2);
+  // a request left open for the switch-off check below
+  on.clock.t += 60_000;
+  const open = await call(ana, "chit_request_payment", { from: "Cy", confirmed: true });
+  await cyLink.close();
+  onOpen = false;
+  await on.running.close();
+
+  // off: no tool, no bullets, the REST route refuses a request; one already made is still read
+  const off = await boot({ dbPath: on.db, t: on.clock.t, requestWrites: false });
+  t.after(() => off.running.close());
+  const cyAgain = await connect(off, cy.seed);
+  t.after(() => cyAgain.close());
+  assert.doesNotMatch(cyAgain.getInstructions() ?? "", /chit_request_payment|ASKED TO PAY/);
+  assert.ok(!(await cyAgain.listTools()).tools.some((x) => x.name === "chit_request_payment"));
+  assert.equal((await api(off, "/api/config")).body.request, undefined);
+  assert.match((await call(cyAgain, "chit_group")).text, new RegExp(`\\nASKED TO PAY: Ana asked you to pay them back on 20 Dec \\(#${open.data.seq}\\)`));
+  const before = await head(off, g);
+  const res = await postEvent(off, g, await g.ana.sign(await next(off, g, "m1", { type: "assumption", body: { text: "Ana asks Ben", request: { from: "m2" } } } as any)));
+  assert.equal(res.status, 400);
+  assert.match(JSON.stringify(res.body), /payment requests are not switched on/);
+  assert.deepEqual(await head(off, g), before);
 });

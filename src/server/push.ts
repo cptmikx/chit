@@ -29,10 +29,14 @@
  *   deadline, and a start tries every waiting row once. A send the push service took is never sent again, except when
  *   the machine stopped between its answer and our note of it. Sent more than LATE_MS after it was logged, a message
  *   says the day it was logged.
+ * - A payment found on chain (CHAIN_LOOKUP, onchain.ts): one outbox row per device of the payee (`kind` "chain", the
+ *   payment's seq), its words built at send time from what the lookup stored (chainText); nothing of it is kept here.
+ *   An older server reading such a row sends it as the payment itself ("Ben paid you").
  * - Logs: one line per send with the service's name ("apple", "fcm", ...), the status and the time. Never an endpoint,
  *   a key or a message's text.
  */
 import { DatabaseSync } from "node:sqlite";
+import { openRequests, sameSide, type Owed } from "../core/requests.ts";
 import type { MemberId, SignedEvent, State } from "../core/types.ts";
 import { WriteLimiter } from "./limits.ts";
 import { messageFor, placeName, type NotifyMode } from "./push-text.ts";
@@ -115,11 +119,11 @@ export class PushError extends Error {
   }
 }
 
-/** Event types a notification can be about (the rest: invites, links, confirmations, boxes, never). */
+/** Event types a notification can be about (the rest: invites, links, confirmations, boxes, ways to be paid, never). */
 const NOTABLE = new Set(["expense", "payment", "void", "cash", "assumption", "join", "remove_member", "close"]);
 const MEMBER_ID = /^m[1-9][0-9]{0,5}$/;
 const MODES = new Set<NotifyMode>(["all", "balance"]);
-const OUT_COLS = "id, sub_id, group_id, from_seq, to_seq, created_at, attempts";
+const OUT_COLS = "id, sub_id, group_id, from_seq, to_seq, created_at, attempts, kind";
 
 interface SubRow {
   id: number;
@@ -139,6 +143,8 @@ interface OutRow {
   to_seq: number;
   created_at: number;
   attempts: number;
+  /** null: what the group logged from from_seq to to_seq; "chain": the payment from_seq was found on chain */
+  kind: string | null;
 }
 
 type Timer = ReturnType<typeof setTimeout>;
@@ -234,6 +240,11 @@ export class Pusher {
   private stopping = false;
   /** the push file is closed */
   private closed = false;
+  /** CHAIN_LOOKUP: the words for a payment found on chain (onchain.ts foundMessage), read at send time */
+  chainText: ((group: string, seq: number, state: State) => { title: string; body: string } | null) | undefined;
+  /** what a payment request stands for at send time (core/requests.ts owedNow at the market's rates); absent: the
+   * request is told without a figure */
+  owedOn: ((state: State, from: MemberId, to: MemberId) => Promise<Owed>) | undefined;
 
   constructor(o: PusherOptions) {
     this.vapid = new Vapid(vapidKeys(o.privateKey), o.publicOrigin);
@@ -281,6 +292,9 @@ export class Pusher {
           next_at INTEGER NOT NULL
         );
       `);
+      // a message about a payment found on chain (CHAIN_LOOKUP): added to a file an older server made
+      const cols = this.db.prepare("PRAGMA table_info(push_outbox)").all() as Array<{ name: string }>;
+      if (!cols.some((c) => c.name === "kind")) this.db.exec("ALTER TABLE push_outbox ADD COLUMN kind TEXT");
       for (const r of this.db.prepare("SELECT DISTINCT group_id FROM push_subs").all() as Array<{ group_id: string }>) this.subscribed.add(r.group_id);
     } catch (error) {
       this.db.close();
@@ -446,6 +460,29 @@ export class Pusher {
     return { windows: this.windows.size, outbox: n((this.db.prepare("SELECT COUNT(*) AS c FROM push_outbox").get() as { c: number }).c) };
   }
 
+  /**
+   * CHAIN_LOOKUP: the payment `seq` was found on chain; one message to each device of the payee (a payment to them
+   * moves their balance, so both choices take it). Whether any row was made; a busy push file drops it.
+   */
+  chainFound(group: string, seq: number, payee: MemberId): boolean {
+    if (this.stopping || this.closed || !this.subscribed.has(group)) return false;
+    let made = 0;
+    try {
+      this.tx(() => {
+        const subs = this.db.prepare("SELECT id FROM push_subs WHERE group_id = ? AND member = ?").all(group, payee) as Array<{ id: number }>;
+        const add = this.db.prepare("INSERT INTO push_outbox (sub_id, group_id, from_seq, to_seq, created_at, attempts, next_at, kind) VALUES (?, ?, ?, ?, ?, 0, ?, 'chain')");
+        for (const sub of subs) {
+          add.run(n(sub.id), group, seq, seq, this.now(), this.now());
+          made++;
+        }
+      });
+    } catch {
+      return false;
+    }
+    if (made) this.kick();
+    return made > 0;
+  }
+
   // ---------------------------------------------------------------- bursts
 
   /** The append hook, inside the write: memory and timers only. Everything else runs after the write returned. */
@@ -600,11 +637,41 @@ export class Pusher {
     }
     if (this.closed) return;
     if (!live(state, sub.member)) return this.dropSub(sub);
-    const events = this.eventsIn(sub.group_id, n(row.from_seq), n(row.to_seq));
     const several = n((this.db.prepare("SELECT COUNT(*) AS c FROM push_subs WHERE endpoint = ?").get(sub.endpoint) as { c: number }).c) > 1;
-    // long after it was logged (the machine slept, the service was down): say the day, so it isn't taken for now
-    const late = this.now() - n(row.created_at) >= LATE_MS ? loggedDay(events[0], n(row.created_at)) : undefined;
-    const msg = messageFor(state, events, sub.member, sub.mode === "balance" ? "balance" : "all", { groupName: several, ...(late ? { logged: late } : {}) });
+    let msg: { title: string; body: string; open: number | null; n: number } | null;
+    if (row.kind === "chain") {
+      // a payment found on chain: the words from what the lookup found, as it is now
+      const found = this.chainText?.(sub.group_id, n(row.from_seq), state) ?? null;
+      const where = several ? ` · ${placeName(state, sub.member).slice(0, 48)}` : "";
+      msg = found ? { title: found.title, body: `${found.body}${where}`, open: n(row.from_seq), n: 1 } : null;
+    } else {
+      const events = this.eventsIn(sub.group_id, n(row.from_seq), n(row.to_seq));
+      // long after it was logged (the machine slept, the service was down): say the day, so it isn't taken for now
+      const late = this.now() - n(row.created_at) >= LATE_MS ? loggedDay(events[0], n(row.created_at)) : undefined;
+      // a payment request to this reader's side: its figure as Settle up shows it now (a view; never stored)
+      const owed = new Map<number, Owed>();
+      for (const e of events) {
+        if (e.type !== "assumption" || !e.body.request || e.body.request.cancel || !this.owedOn) continue;
+        if (!sameSide(state, e.body.request.from, sub.member) || !openRequests(state).some((o) => o.seq === e.seq)) continue;
+        try {
+          owed.set(e.seq, await this.owedOn(state, e.body.request.from, e.body.said_by ?? e.actor));
+        } catch {
+          // the request is still told, without the figure
+        }
+      }
+      if (this.closed) return;
+      if (owed.size) {
+        // the rates took a while: the record as it is now decides whether the ask still stands (paid meanwhile: not told)
+        try {
+          state = await this.store.state(sub.group_id);
+        } catch {
+          return this.forget(id);
+        }
+        if (this.closed) return;
+        if (!live(state, sub.member)) return this.dropSub(sub);
+      }
+      msg = messageFor(state, events, sub.member, sub.mode === "balance" ? "balance" : "all", { groupName: several, owed, ...(late ? { logged: late } : {}) });
+    }
     if (!msg) return this.forget(id); // nothing for this reader: no message at all
     const payload = {
       v: 1,

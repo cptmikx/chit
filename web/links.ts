@@ -6,8 +6,9 @@ export type Route =
   | { kind: "new"; createKey: string }
   | { kind: "group"; group: string; viewKey: string }
   | { kind: "join"; group: string; viewKey: string; member: string; inviteSeed: string }
-  /** /tab#with=Dana: start a tab (two people, no group) with one friend; `with` may be "" */
-  | { kind: "tab"; with: string; from?: string }
+  /** /tab#with=Dana: start a tab (two people, no group) with one friend; `with` may be "". `link`: the connector link
+   * that asked (chit_start_tab), by its public key */
+  | { kind: "tab"; with: string; from?: string; link?: string }
   | { kind: "broken"; message: string }
   | { kind: "notfound" };
 
@@ -33,8 +34,9 @@ export function parseRoute(pathname: string, hash: string): Route {
     const raw = hash.startsWith("#") ? hash.slice(1) : hash;
     const w = /(?:^|&)with=([^&]*)/.exec(raw);
     const f = /(?:^|&)from=([^&]*)/.exec(raw);
+    const l = /(?:^|&)link=([A-Za-z0-9_-]{43})(?:&|$)/.exec(raw);
     const from = f ? decode(f[1]!) : "";
-    return { kind: "tab", with: w ? decode(w[1]!).replace(/\s+/g, " ").trim().slice(0, 80) : "", ...(GROUP_RE.test(from) ? { from } : {}) };
+    return { kind: "tab", with: w ? decode(w[1]!).replace(/\s+/g, " ").trim().slice(0, 80) : "", ...(GROUP_RE.test(from) ? { from } : {}), ...(l ? { link: l[1]! } : {}) };
   }
 
   let m = /^\/g\/([^/]+)$/.exec(path);

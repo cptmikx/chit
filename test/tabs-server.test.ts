@@ -12,10 +12,12 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { foldAll } from "../src/core/chain.ts";
 import { b64, sha256, utf8, webauthnChallenge } from "../src/core/codec.ts";
-import { ed25519PublicKey, ed25519Sign, joinMessage, lowS, pkhOf } from "../src/core/crypto.ts";
+import { ed25519PublicKey, ed25519Sign, joinMessage, linkReuseMessage, lowS, pkhOf } from "../src/core/crypto.ts";
 import type { B64, SignedEvent, SigWebAuthn, UnsignedEvent } from "../src/core/types.ts";
 import { startServer, type Running, type StartOptions } from "../src/server/main.ts";
 import { instructionsFor } from "../src/server/mcp.ts";
+import { HaveTabError, Store } from "../src/server/store.ts";
+import { ChainError } from "../src/core/errors.ts";
 
 const ORIGIN = "http://localhost:5173";
 const RP_ID = "localhost";
@@ -70,11 +72,14 @@ class SoftPasskey {
     return { cred: this.cred, spki: this.spki };
   }
   async sign(e: UnsignedEvent): Promise<SignedEvent> {
-    const clientData = utf8(JSON.stringify({ type: "webauthn.get", challenge: await webauthnChallenge(e), origin: ORIGIN, crossOrigin: false }));
+    return { ...e, sig: await this.answer(await webauthnChallenge(e)) } as SignedEvent;
+  }
+  /** A bare assertion over a server's challenge ("this device is mine"). */
+  async answer(challenge: string): Promise<SigWebAuthn> {
+    const clientData = utf8(JSON.stringify({ type: "webauthn.get", challenge, origin: ORIGIN, crossOrigin: false }));
     const authData = concat(await sha256(utf8(RP_ID)), new Uint8Array([0x05, 0, 0, 0, 1]));
     const signed = new Uint8Array(await crypto.subtle.sign({ name: "ECDSA", hash: "SHA-256" }, this.key, concat(authData, await sha256(clientData))));
-    const sig: SigWebAuthn = { alg: "webauthn", cred: this.cred, auth_data: b64(authData), client_data: b64(clientData), sig: b64(lowS(der(signed))) };
-    return { ...e, sig } as SignedEvent;
+    return { alg: "webauthn", cred: this.cred, auth_data: b64(authData), client_data: b64(clientData), sig: b64(lowS(der(signed))) };
   }
 }
 
@@ -89,7 +94,7 @@ interface Env {
   db: string;
 }
 
-type BootOptions = Partial<Pick<StartOptions, "dbPath" | "tabWrites" | "memberTabs" | "tabCaps" | "groupsPerHour">> & { t?: number };
+type BootOptions = Partial<Pick<StartOptions, "dbPath" | "tabWrites" | "memberTabs" | "tabCaps" | "groupsPerHour" | "tickSync">> & { t?: number };
 
 /** Every older switch on (as server.test.ts boots); the tab switches as given, off by default. */
 async function boot(options: BootOptions = {}): Promise<Env> {
@@ -106,6 +111,7 @@ async function boot(options: BootOptions = {}): Promise<Env> {
     mainCurrencyWrites: true,
     ...(options.tabWrites ? { tabWrites: true } : {}),
     ...(options.memberTabs ? { memberTabs: true } : {}),
+    ...(options.tickSync ? { tickSync: true } : {}),
     ...(options.tabCaps ? { tabCaps: options.tabCaps } : {}),
     ...(options.groupsPerHour ? { groupsPerHour: options.groupsPerHour } : {}),
     createKey: CREATE_KEY,
@@ -186,9 +192,17 @@ async function group(env: Env, name: string, admin = "Ana", passkey?: SoftPasske
 }
 
 /** A tab, started by a person with their own passkey (MEMBER_TABS): no key, no code. */
-async function startTab(env: Env, passkey: SoftPasskey, other: string, me = "Ana", headers: Record<string, string> = {}) {
-  const { ledger, event } = await genesisEvent(env, { name: `${me} and ${other}`, admin: me, passkey, seed: null, tab: other });
-  const res = await api(env, "/api/groups", { method: "POST", headers, json: { event, view_key: ledger.viewKey } });
+async function startTab(
+  env: Env,
+  passkey: SoftPasskey,
+  other: string,
+  me = "Ana",
+  headers: Record<string, string> = {},
+  o: { claude?: { seed: Uint8Array; expiresInMs?: number }; once?: boolean } = {},
+) {
+  const session = o.claude ? { key: await pub(o.claude.seed), label: "Claude connector", expires: new Date(env.clock.t + (o.claude.expiresInMs ?? 20 * DAY)).toISOString() } : undefined;
+  const { ledger, event } = await genesisEvent(env, { name: `${me} and ${other}`, admin: me, passkey, seed: null, tab: other, ...(session ? { extra: { session } } : {}) });
+  const res = await api(env, "/api/groups", { method: "POST", headers, json: { event, view_key: ledger.viewKey, ...(o.once ? { once: true } : {}) } });
   return { res, ledger, event };
 }
 
@@ -537,6 +551,239 @@ test("link coverage by passkey: the same pkh brings its live link into a tab; an
   assert.equal((await cover(env, cyTab.ledger, "m1", shortSeed, DAY)).body.code, "not_authorised");
 });
 
+test("a tab started with the Claude link the person already uses: one signature, and that link works in it at once, by name, with no reconnect; another person's, a revoked, an expired or a longer one is refused and nothing is made", async (t) => {
+  const env = await boot({ tabWrites: true, memberTabs: true });
+  t.after(() => env.running.close());
+  const { ana, trip } = await anaInAGroup(env);
+  const anaSeed = trip.seeds.m1!;
+  // the assistant is connected before the tab exists: one session throughout
+  const client = await connect(env, anaSeed);
+  t.after(() => client.close());
+  const before = await raw(client, "chit_group", { group: "Dana" });
+  assert.equal(before.isError, true);
+  assert.match(before.text, /is not one of this link's ledgers.*chit_start_tab/s);
+
+  const groups = () => {
+    const db = new DatabaseSync(env.db, { readOnly: true });
+    try {
+      return Number((db.prepare("SELECT COUNT(*) AS n FROM groups").get() as { n: number }).n);
+    } finally {
+      db.close();
+    }
+  };
+  const n0 = groups();
+  // runs longer than in the group (30 days there)
+  const longer = await startTab(env, ana, "Dana", "Ana", {}, { claude: { seed: anaSeed, expiresInMs: 31 * DAY } });
+  assert.equal(longer.res.status, 400);
+  assert.equal(longer.res.body.code, "bad_time");
+  // Ben's link, in a tab Ana starts
+  const bens = await startTab(env, ana, "Dana", "Ana", {}, { claude: { seed: trip.seeds.m2! } });
+  assert.equal(bens.res.status, 400);
+  assert.equal(bens.res.body.code, "not_authorised");
+  assert.equal(groups(), n0, "nothing was made");
+
+  const ok = await startTab(env, ana, "Dana", "Ana", {}, { claude: { seed: anaSeed } });
+  assert.equal(ok.res.status, 201, JSON.stringify(ok.res.body));
+  const list = await call(client, "chit_group");
+  assert.match(list.text, /This link is in 2 ledgers/);
+  const g = await call(client, "chit_group", { group: "Dana" });
+  assert.match(g.text, /just you and Dana/);
+  const done = await call(client, "chit_add_expense", { group: "Dana", desc: "Lunch", total: "24", currency: "EUR", paid_by: "me", split_equally: ["me", "Dana"], confirmed: true });
+  assert.equal(done.data.status, "recorded");
+  // the other ledger is untouched, and Ben's link sees no tab
+  assert.equal((await head(env, trip)).seq, 3);
+  const bc = await connect(env, trip.seeds.m2!);
+  t.after(() => bc.close());
+  assert.doesNotMatch((await call(bc, "chit_group")).text, /Dana/);
+
+  // revoked in the group: it can't come into a new tab
+  const cy = await SoftPasskey.create();
+  const club = await group(env, "Club", "Cy", cy);
+  const short = newSeed();
+  assert.equal((await act(env, club, "m1", { type: "delegate", body: { key: await pub(short), label: "Claude connector", expires: new Date(env.clock.t + 60_000).toISOString() } })).status, 200);
+  assert.equal((await act(env, club, "m1", { type: "revoke", body: { key: await pub(club.seeds.m1!) } })).status, 200);
+  const revoked = await startTab(env, cy, "Dana", "Cy", {}, { claude: { seed: club.seeds.m1! } });
+  assert.equal(revoked.res.body.code, "not_authorised");
+  env.clock.t += 120_000;
+  const expired = await startTab(env, cy, "Dana", "Cy", {}, { claude: { seed: short } });
+  assert.equal(expired.res.body.code, "not_authorised");
+  // an ordinary group's genesis gets no such allowance: a key in use elsewhere is refused as before
+  const { ledger, event } = await genesisEvent(env, { name: "Flat", passkey: ana, seed: anaSeed });
+  const flat = await api(env, "/api/groups", { method: "POST", headers: { "x-create-key": CREATE_KEY }, json: { event, view_key: ledger.viewKey } });
+  assert.equal(flat.status, 400);
+  assert.equal(flat.body.code, "duplicate");
+});
+
+test("a person's tabs on every device: a device proved with their passkey gets all of theirs, open and closed, with their links; nobody else's, and never a group; no token, a wrong one or the switch off: nothing", async (t) => {
+  const env = await boot({ tabWrites: true, memberTabs: true, tickSync: true });
+  t.after(() => env.running.close());
+  const { ana, trip } = await anaInAGroup(env);
+  const prove = async (l: Ledger, pk: SoftPasskey): Promise<string> => {
+    const ch = await api(env, `/api/g/${l.id}/ticks/challenge`, { method: "POST", headers: { "x-view-key": l.viewKey } });
+    const link = await api(env, `/api/g/${l.id}/ticks/link`, { method: "POST", headers: { "x-view-key": l.viewKey }, json: { challenge: ch.body.challenge, sig: await pk.answer(ch.body.challenge) } });
+    assert.equal(link.status, 201, JSON.stringify(link.body));
+    return link.body.token;
+  };
+  const mine = (l: Ledger, token?: string) => api(env, `/api/g/${l.id}/my-tabs`, { headers: { "x-view-key": l.viewKey, ...(token ? { "x-tick-token": token } : {}) } });
+
+  const phone = await prove(trip, ana);
+  assert.deepEqual((await mine(trip, phone)).body, { member: "m1", tabs: [] });
+  // started elsewhere afterwards: the same token sees it
+  const { ledger: dana } = await startTab(env, ana, "Dana");
+  dana.keys.m1 = ana;
+  const { ledger: cy } = await startTab(env, ana, "Cy");
+  cy.keys.m1 = ana;
+  assert.equal((await act(env, cy, "m1", { type: "close", body: {} })).status, 200);
+  const got = await mine(trip, phone);
+  assert.equal(got.status, 200);
+  assert.deepEqual(got.body, {
+    member: "m1",
+    tabs: [
+      { group: dana.id, view_key: dana.viewKey, member: "m1", name: "Ana and Dana", with: "Dana", closed: false },
+      { group: cy.id, view_key: cy.viewKey, member: "m1", name: "Ana and Cy", with: "Cy", closed: true },
+    ],
+  });
+  // Ben, in the same group: his own list, with none of Ana's
+  const ben = await prove(trip, trip.keys.m2!);
+  assert.deepEqual((await mine(trip, ben)).body, { member: "m2", tabs: [] });
+  // Dana, once she joined, sees it from her side; only invited: not hers yet
+  const dk = (await joinTab(env, dana, "m2", dana.invite!, { seed: null })).passkey;
+  const fromDana = await prove(dana, dk);
+  assert.deepEqual((await mine(dana, fromDana)).body.tabs.map((x: any) => [x.member, x.with]), [["m2", "Ana"]]);
+
+  assert.equal((await mine(trip)).status, 401, "no token");
+  assert.equal((await mine(trip, "x".repeat(43))).status, 401, "a made-up one");
+  assert.deepEqual((await mine(dana, phone)).body, got.body, "the same person in another record of theirs: the same list");
+  assert.equal((await mine(dana, ben)).status, 401, "Ben isn't in Ana's tab with Dana");
+  assert.equal((await api(env, `/api/g/${trip.id}/my-tabs`, { headers: { "x-tick-token": phone } })).status, 401, "no view key");
+  // removed from the group: the device's proof there ends
+  assert.equal((await act(env, trip, "m1", { type: "remove_member", body: { member: "m2" } })).status, 200);
+  assert.equal((await mine(trip, ben)).status, 401);
+  // never in the log: a view key or a token
+  const logged = JSON.stringify(env.logs);
+  for (const secret of [dana.viewKey, cy.viewKey, phone]) assert.equal(logged.includes(secret), false);
+
+  for (const o of [{ tabWrites: true, memberTabs: true }, { tabWrites: true, tickSync: true }]) {
+    const off = await boot(o);
+    t.after(() => off.running.close());
+    const x = await anaInAGroup(off);
+    assert.equal((await api(off, `/api/g/${x.trip.id}/my-tabs`, { headers: { "x-view-key": x.trip.viewKey } })).status, 404);
+  }
+});
+
+test("one tab per friend, unless they say otherwise: a start the page marks `once` is refused with the open one's link, to its own person only; nothing is made and no start is used up", async (t) => {
+  const env = await boot({ tabWrites: true, memberTabs: true, tabCaps: { perPerson: 3, total: 20, server: 60, windowMs: DAY } });
+  t.after(() => env.running.close());
+  const { ana, trip } = await anaInAGroup(env);
+  const { ledger: first } = await startTab(env, ana, "Dana", "Ana", {}, { once: true });
+  first.keys.m1 = ana;
+  for (let i = 0; i < 4; i++) {
+    const again = await startTab(env, ana, "dana", "Ana", {}, { once: true });
+    assert.equal(again.res.status, 409);
+    assert.equal(again.res.body.code, "have_tab");
+    assert.deepEqual(again.res.body.tabs, [{ group: first.id, view_key: first.viewKey, member: "m1", name: "Ana and Dana", with: "Dana", closed: false }]);
+  }
+  // Ben keeps one with a Dana too: his own, and he hears nothing of Ana's
+  assert.equal((await startTab(env, trip.keys.m2!, "Dana", "Ben", {}, { once: true })).res.status, 201);
+  // another friend; a second Dana on purpose (no `once`); after a close
+  assert.equal((await startTab(env, ana, "Cy", "Ana", {}, { once: true })).res.status, 201);
+  const second = await startTab(env, ana, "Dana");
+  assert.equal(second.res.status, 201, "the cap of 3 was not touched by the refusals");
+  assert.equal((await startTab(env, ana, "Eve", "Ana", {}, { once: true })).res.status, 429);
+});
+
+test("at the same moment: a start on another device, or a revoke, that lands between a tab start's checks and its commit counts", async (t) => {
+  const clock = { t: Date.parse("2026-12-16T12:00:00.000Z") };
+  const store = Store.open(dbPath(), { memberTabs: true });
+  t.after(() => store.close());
+  const fake = { clock } as unknown as Env;
+  const at = new Date(clock.t).toISOString();
+  const caps = { perPerson: 50, total: 50, server: 50, windowMs: DAY };
+  const ana = await SoftPasskey.create();
+  const trip = await genesisEvent(fake, { name: "Trip", passkey: ana });
+  const tripState = await store.createGroup(trip.event, trip.ledger.viewKey, at);
+  const seed = trip.ledger.seeds.m1!;
+  const start = async (other: string, claude = false) => {
+    const session = claude ? { session: { key: await pub(seed), label: "Claude connector", expires: new Date(clock.t + DAY).toISOString() } } : {};
+    return genesisEvent(fake, { name: `Ana and ${other}`, passkey: ana, seed: null, tab: other, extra: session });
+  };
+  const create = (g: Awaited<ReturnType<typeof start>>) => store.createGroup(g.event, g.ledger.viewKey, at, undefined, { at: clock.t, caps, once: true });
+  /** Runs `meanwhile` once, right after the checks' last look at the records and before the commit. */
+  const between = (meanwhile: () => Promise<unknown>) => {
+    const real = store.tabsOf.bind(store);
+    store.tabsOf = async (pkh) => {
+      store.tabsOf = real;
+      const seen = await real(pkh);
+      await meanwhile();
+      return seen;
+    };
+  };
+
+  // another device starts one with the same friend
+  const [first, second] = [await start("Dana"), await start("Dana")];
+  between(() => create(second));
+  await assert.rejects(create(first), (e: unknown) => e instanceof HaveTabError && e.tabs.length === 1 && e.tabs[0]!.group === second.ledger.id);
+  assert.equal(store.groupExists(first.ledger.id), false, "nothing was made");
+
+  // the tab brings a new link; someone else's record takes that very key first
+  const fresh = newSeed();
+  const eve = await genesisEvent(fake, { name: "Ana and Eve", passkey: ana, seed: null, tab: "Eve", extra: { session: { key: await pub(fresh), label: "Claude connector", expires: new Date(clock.t + DAY).toISOString() } } });
+  const bens = await genesisEvent(fake, { name: "Club", admin: "Ben", seed: fresh });
+  between(() => store.createGroup(bens.event, bens.ledger.viewKey, at));
+  await assert.rejects(create(eve), (e: unknown) => e instanceof ChainError && e.code === "not_authorised");
+  assert.equal(store.groupExists(eve.ledger.id), false, "nothing was made");
+
+  // the link is revoked in its only other record
+  const withLink = await start("Cy", true);
+  const revoke = await ana.sign({ v: 1, group: trip.ledger.id, seq: 2, prev: tripState.head.hash, ts: at, actor: "m1", type: "revoke", body: { key: await pub(seed) } } as UnsignedEvent);
+  between(() => store.append(trip.ledger.id, async () => revoke));
+  await assert.rejects(create(withLink), (e: unknown) => e instanceof ChainError && e.code === "not_authorised");
+  assert.equal(store.groupExists(withLink.ledger.id), false, "nothing was made");
+  assert.equal(store.tabStarts(await pkhOf(ana.spki), 0).total, 1, "only the one start counted");
+});
+
+test("at the same moment, a link brought into a group with its own proof: revoked meanwhile, or taken by another record meanwhile with a proof nobody checked, it is refused", async (t) => {
+  const store = Store.open(dbPath(), { memberTabs: true });
+  t.after(() => store.close());
+  const clock = { t: Date.parse("2026-12-16T12:00:00.000Z") };
+  const fake = { clock } as unknown as Env;
+  const at = new Date(clock.t).toISOString();
+  const ana = await SoftPasskey.create();
+  const trip = await genesisEvent(fake, { name: "Trip", passkey: ana });
+  const tripState = await store.createGroup(trip.event, trip.ledger.viewKey, at);
+  const flat = await genesisEvent(fake, { name: "Flat", passkey: ana, seed: null });
+  const flatState = await store.createGroup(flat.event, flat.ledger.viewKey, at);
+  const bring = async (seed: Uint8Array) => {
+    const key = await pub(seed);
+    const event = await ana.sign({ v: 1, group: flat.ledger.id, seq: 2, prev: flatState.head.hash, ts: at, actor: "m1", type: "delegate", body: { key, label: "Claude connector", expires: new Date(clock.t + DAY).toISOString() } } as UnsignedEvent);
+    return { event, proof: b64(await ed25519Sign(seed, linkReuseMessage(key, flat.ledger.id, "m1", at))) };
+  };
+  const after = (meanwhile: () => Promise<unknown>) => {
+    const s = store as any;
+    const real = s.checkSessionKeys.bind(store);
+    s.checkSessionKeys = async (...a: unknown[]) => {
+      s.checkSessionKeys = real;
+      const r = await real(...a);
+      await meanwhile();
+      return r;
+    };
+  };
+  const refused = (code: string) => (e: unknown) => e instanceof ChainError && e.code === code;
+
+  // a key in no other record yet, with a proof that is not one: Ben's group takes the key first
+  const fresh = newSeed();
+  const club = await genesisEvent(fake, { name: "Club", admin: "Ben", seed: fresh });
+  const unchecked = await bring(fresh);
+  after(() => store.createGroup(club.event, club.ledger.viewKey, at));
+  await assert.rejects(store.append(flat.ledger.id, async () => unchecked.event, { linkProof: b64(new Uint8Array(64)) }), refused("duplicate"));
+
+  const mine = await bring(trip.ledger.seeds.m1!);
+  const revoke = await ana.sign({ v: 1, group: trip.ledger.id, seq: 2, prev: tripState.head.hash, ts: at, actor: "m1", type: "revoke", body: { key: await pub(trip.ledger.seeds.m1!) } } as UnsignedEvent);
+  after(() => store.append(trip.ledger.id, async () => revoke));
+  await assert.rejects(store.append(flat.ledger.id, async () => mine.event, { linkProof: mine.proof }), refused("not_authorised"));
+  assert.equal((await store.state(flat.ledger.id)).head.seq, 1, "nothing was added");
+});
+
 test("link coverage needs TAB_WRITES: with it off the same delegate is refused as any reused key", async (t) => {
   const path = dbPath();
   let env = await boot({ dbPath: path, tabWrites: true, memberTabs: true });
@@ -673,9 +920,17 @@ test("chit_start_tab: only with both switches; a link for this person; 'already'
   assert.ok(start, "offered");
   assert.equal("group" in ((start.inputSchema as any).properties ?? {}), false, "not per ledger");
   const res = await call(client, "chit_start_tab", { with: "Dana" });
-  assert.equal(res.data.url, `${ORIGIN}/tab#with=Dana`);
-  assert.match(res.text, /^No tab with Dana yet\. One Face ID: http:\/\/localhost:5173\/tab#with=Dana\n/);
-  assert.equal((await call(client, "chit_start_tab", { with: "Dana Cy" })).data.url, `${ORIGIN}/tab#with=Dana%20Cy`);
+  // the link names the connector that asked by its public key: the page brings exactly that one in; never its seed
+  const key = await pub(trip.seeds.m1!);
+  assert.equal(res.data.url, `${ORIGIN}/tab#with=Dana&link=${key}`);
+  assert.ok(res.text.startsWith(`This link is in no tab with Dana yet. One Face ID: ${ORIGIN}/tab#with=Dana&link=${key}\n`), res.text);
+  assert.equal(JSON.stringify(res).includes(b64(trip.seeds.m1!)), false);
+  assert.equal((await call(client, "chit_start_tab", { with: "Dana Cy" })).data.url, `${ORIGIN}/tab#with=Dana%20Cy&link=${key}`);
+  // a tab of hers this link isn't in: not told (whoever shares the account would learn of it), only how to let it in
+  await startTab(env, ana, "Cy");
+  const hidden = await call(client, "chit_start_tab", { with: "Cy" });
+  assert.equal(hidden.data.status, "link");
+  assert.equal(hidden.text.replaceAll("Cy", "Dana").replace(/\s+/g, " "), res.text.replace(/\s+/g, " "), "the same words whether one exists or not");
 
   // after the tab exists and the link covers it: "already", about this link's own tab only
   const { ledger: tab } = await startTab(env, ana, "Dana");

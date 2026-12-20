@@ -12,11 +12,19 @@
   "bugs": {
     "url": "https://github.com/cptmikx/chit/issues"
   },
-  "keywords": ["expenses", "split-bills", "mcp", "passkeys", "ledger"],
+  "keywords": [
+    "expenses",
+    "split-bills",
+    "mcp",
+    "passkeys",
+    "ledger"
+  ],
   "type": "module",
-  "engines": { "node": ">=24" },
+  "engines": {
+    "node": ">=24"
+  },
   "scripts": {
-    "start": "node src/server/main.ts",
+    "start": "node --env-file-if-exists=.env --disable-warning=ExperimentalWarning src/server/main.ts",
     "build:web": "esbuild web/app.ts --bundle --format=esm --target=es2022 --minify --outfile=web/dist/app.js",
     "typecheck": "tsc --noEmit",
     "test": "node --test \"test/**/*.test.ts\"",
@@ -24,7 +32,7 @@
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.20.0",
-    "zod": "^3.25.0"
+    "zod": "^4.6.7"
   },
   "devDependencies": {
     "@types/node": "^24.0.0",

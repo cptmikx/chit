@@ -4,7 +4,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { balances } from "../src/core/ledger.ts";
 import { parseRoute, tabUrl } from "../web/links.ts";
-import { SPLIT4, carryOver, freshIds, missingCarry, myShare, otherOf, split4, split4Label, standingText, tabMemo, tabName, waitingFor } from "../web/tab-view.ts";
+import { SPLIT4, carryOver, choiceOf, emptyHere, freshIds, missingCarry, myShare, otherOf, split4, split4Label, standingText, tabMemo, tabName, waitingFor } from "../web/tab-view.ts";
 import { makeGroup } from "./helpers.ts";
 
 const G = "AbCdEfGhIjKlMnOpQrStUv";
@@ -15,6 +15,9 @@ test("/tab: with= and from= from the fragment only; a bad from is dropped; tabUr
   assert.deepEqual(parseRoute("/tab/", "#with=Dana%20Cy"), { kind: "tab", with: "Dana Cy" });
   assert.deepEqual(parseRoute("/tab", `#with=Dana&from=${G}`), { kind: "tab", with: "Dana", from: G });
   assert.deepEqual(parseRoute("/tab", "#with=Dana&from=../x"), { kind: "tab", with: "Dana" });
+  const key = "8mpTxu4vVwOsJvC0SI5oaKhyIoNfn0PP4-Omay9lUDM";
+  assert.deepEqual(parseRoute("/tab", `#with=Dana%20Cy&link=${key}`), { kind: "tab", with: "Dana Cy", link: key }, "the assistant's link, by its public key");
+  assert.deepEqual(parseRoute("/tab", `#with=Dana&link=${key}x`), { kind: "tab", with: "Dana" }, "not a key: dropped");
   assert.deepEqual(parseRoute("/tab", "#with=%E0%A4%A"), { kind: "tab", with: "%E0%A4%A" }, "a broken escape stays as typed");
   assert.equal(parseRoute("/tab", `#with=${"x".repeat(200)}`).kind, "tab");
   assert.equal((parseRoute("/tab", `#with=${"x".repeat(200)}`) as { with: string }).with.length, 80);
@@ -22,6 +25,23 @@ test("/tab: with= and from= from the fragment only; a bad from is dropped; tabUr
   assert.equal(tabUrl("https://chit.example", ""), "https://chit.example/tab");
   assert.equal(tabUrl("https://chit.example", "Dana", G), `https://chit.example/tab#with=Dana&from=${G}`);
   assert.deepEqual(parseRoute("/tab", tabUrl("", "Dana", G).slice("/tab".length)), { kind: "tab", with: "Dana", from: G });
+});
+
+test("a tab the server no longer has leaves the list only when nothing here knows of an entry in it", () => {
+  assert.equal(emptyHere([1, 1, undefined, null]), true);
+  assert.equal(emptyHere([undefined, 0]), true);
+  assert.equal(emptyHere([1, 1, 12]), false, "the copy shows the start only, but this phone noted #12");
+  assert.equal(emptyHere([2]), false);
+});
+
+test("a group down to two people: the choice says what the ordinary form said, and each choice comes back as itself", () => {
+  for (const c of SPLIT4) {
+    const s = split4(c, "m1", "m2", 100);
+    assert.equal(choiceOf(s.paid[0]!.m, s.owed.map((x) => x.m), "m1", "m2"), c);
+  }
+  assert.equal(choiceOf("m1", [], "m1", "m2"), "me-even", "nobody picked");
+  assert.equal(choiceOf("m1", ["m1"], "m1", "m2"), "me-even", "paid for oneself: none of the four, so the plain one, on screen");
+  assert.equal(choiceOf("m3", ["m1", "m2"], "m1", "m2"), "me-even", "the payer left");
 });
 
 test("four choices: the words, the shares, and the same entry from both sides", () => {

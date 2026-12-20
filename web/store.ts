@@ -1,4 +1,6 @@
 // What this phone remembers per group (localStorage). Never a session seed or an invite seed.
+import type { RangeId, Slice } from "./stats.ts";
+import { TICK_KEY, TICK_SYNC_KEY } from "./ticks.ts";
 
 export interface GroupStore {
   view_key: string;
@@ -6,6 +8,31 @@ export interface GroupStore {
   name?: string;
   /** the member whose passkey is on this phone */
   me?: { member: string; cred: string };
+  /** this device's tick sync link (TICK_SYNC): its token, for the member and passkey that made it (any other person
+   * signed in here never uses it); never shown, only sent to this server */
+  tick_link?: { token: string; member: string; cred: string };
+  /** this device's proof that it is the person's, got for their tabs ("Find my tabs", web/mytabs.ts): a token like
+   * tick_link's, which the dashboard uses for their ticks too (borrowLink) */
+  tabs_link?: { token: string; member: string; cred: string };
+  /** the tick_link token the server no longer takes for tabs: "Find my tabs" gets a new one */
+  tabs_dead?: string;
+  /** the passkey this record no longer takes as a proof (its person left): "Find my tabs" goes through another one */
+  tabs_not?: string;
+  /** the passkey last unlinked here by hand ("Not you?"): never linked to this record again but by its person's own tap */
+  unlinked?: string;
+  /** this tab came from the person's other devices (never opened here by link): it goes when they are unlinked here */
+  synced?: boolean;
+  /** the person said no to Claude in this tab on this device: Settings still offers it, the top of the page doesn't */
+  claude_no?: boolean;
+  /** who ticked something off here by hand (a member id; "" for a visitor): their own ticks, worth keeping when this
+   * device links for that member */
+  ticked_by?: string;
+  /** the ticks here began as this device's own guess (startTicks), nothing the person did: never sent as theirs until
+   * they tick here (`ticked_by`) */
+  ticks_guess?: boolean;
+  /** whose ticks the ones here are since they came from the server (a member id): another person signed in here never
+   * sees them, whether or not anyone ticked by hand */
+  ticks_of?: string;
   /** the last head this phone saw and checked, for the fork check */
   head?: { seq: number; hash: string };
   /** the group fingerprint (who is in, with which key) this phone last saw, and the head seq it saw it at: when the
@@ -18,6 +45,8 @@ export interface GroupStore {
   summary?: { text: string; seq: number };
   /** hidden from home by hand, at this head seq: a newer entry brings it back */
   hidden?: number;
+  /** a group archived (the note's seq), as last seen on its page: home lists it under Archived. Absent while open. */
+  archived?: number;
 }
 
 const PREFIX = "chit:g:";
@@ -43,15 +72,74 @@ export function saveGroup(group: string, patch: Partial<GroupStore> & { view_key
   }
 }
 
-export function forgetMe(group: string): void {
+/** This device's tick sync ended (the member left, or their passkey changed): forget its link. `all`: also who
+ * ticked here (an explicit "Not you? Unlink": the next person starts clean). */
+export function forgetTickLink(group: string, all = false): void {
   try {
     const cur = loadGroup(group);
     if (!cur) return;
-    delete cur.me;
+    delete cur.tick_link;
+    if (all) {
+      delete cur.ticked_by;
+      delete cur.ticks_guess;
+      delete cur.ticks_of;
+    }
     localStorage.setItem(PREFIX + group, JSON.stringify(cur));
   } catch {
     // ignore
   }
+}
+
+/** The ticks kept here, and what they were last agreed as with the server. */
+export function dropTicks(group: string): void {
+  try {
+    localStorage.removeItem(TICK_KEY + group);
+    localStorage.removeItem(TICK_SYNC_KEY + group);
+  } catch {
+    // nothing kept
+  }
+}
+
+/** `member` is the person here now: ticks another member made or brought here go (they are private), and their link.
+ * A visitor's (nobody had said who they are) stay: it is their browser. Whether there were any. */
+export function dropOthersTicks(group: string, member: string): boolean {
+  const g = loadGroup(group);
+  const by = g?.ticked_by || g?.ticks_of || g?.tick_link?.member;
+  if (!by || by === member) return false;
+  forgetTickLink(group, true);
+  dropTicks(group);
+  return true;
+}
+
+/** The person is no longer known here in this record: their proof goes, and the tabs that came over with it. */
+export function forgetMe(group: string): void {
+  try {
+    const cur = loadGroup(group);
+    if (!cur) return;
+    const cred = cur.me?.cred;
+    delete cur.me;
+    if (cred) cur.unlinked = cred;
+    delete cur.summary; // where they stood
+    delete cur.tabs_link;
+    delete cur.tabs_dead;
+    delete cur.tabs_not;
+    localStorage.setItem(PREFIX + group, JSON.stringify(cur));
+    dropHomeStats(cred);
+    for (const g of listAll()) if (cred && g.group !== group && g.store.synced && g.store.me?.cred === cred) forgetGroup(g.group);
+  } catch {
+    // ignore
+  }
+}
+
+/** This browser no longer lists a record (its own copy of the entries, if any, stays in the browser's database). Its
+ * ticks go too: with who made them forgotten, the next person here could be shown them. */
+export function forgetGroup(group: string): void {
+  try {
+    localStorage.removeItem(PREFIX + group);
+  } catch {
+    // ignore
+  }
+  dropTicks(group);
 }
 
 // ---------------------------------------------------------------- connector links this phone made
@@ -240,4 +328,58 @@ export function keepDay(m: KeptMarket, now: number = Date.now()): void {
   } catch {
     // private mode or full: the next load asks the server again
   }
+}
+
+// ---------------------------------------------------------------- the start page's numbers (web/stats.ts, this device)
+
+export const HOME_STATS = "chit:home-stats";
+/** Raised when a slice is worked out differently: what an older page kept is then not drawn. */
+const HOME_STATS_V = 1;
+
+export interface HomeStatsKept {
+  /** the currency the slices are in */
+  cur?: string;
+  /** the one chosen by hand, from the moment it is */
+  choice?: string;
+  range?: RangeId;
+  /** passkeys the person said are all theirs ("Both are me") */
+  same?: string[];
+  /** by ledger id: the passkeys of its members, different people all of them */
+  records?: Record<string, string[]>;
+  /** by ledger id: what the page drew last, so it draws at once next time */
+  slices: Record<string, Slice>;
+}
+
+const isCur = (v: unknown): v is string => typeof v === "string" && /^[A-Z]{3}$/.test(v);
+
+export function loadHomeStats(): HomeStatsKept {
+  try {
+    const v = JSON.parse(localStorage.getItem(HOME_STATS) ?? "null") as (Partial<HomeStatsKept> & { v?: unknown }) | null;
+    if (!v || typeof v !== "object") return { slices: {} };
+    const own = {
+      ...(isCur(v.cur) ? { cur: v.cur } : {}),
+      ...(isCur(v.choice) ? { choice: v.choice } : {}),
+      ...(v.range === "30d" || v.range === "12m" || v.range === "all" ? { range: v.range } : {}),
+      ...(Array.isArray(v.same) && v.same.every((c) => typeof c === "string") ? { same: v.same } : {}),
+      ...(v.records && typeof v.records === "object" && Object.values(v.records).every(Array.isArray) ? { records: v.records } : {}),
+    };
+    return { ...own, slices: v.v === HOME_STATS_V && v.slices && typeof v.slices === "object" && !Array.isArray(v.slices) ? v.slices : {} };
+  } catch {
+    return { slices: {} };
+  }
+}
+
+export function saveHomeStats(k: HomeStatsKept): void {
+  try {
+    localStorage.setItem(HOME_STATS, JSON.stringify({ v: HOME_STATS_V, ...k }));
+  } catch {
+    // private mode or full: worked out again next time
+  }
+}
+
+/** The person behind this passkey is no longer known in some record here: none of their numbers stay. */
+function dropHomeStats(cred: string | undefined): void {
+  const { same, ...k } = loadHomeStats();
+  const left = same?.filter((c) => c !== cred) ?? [];
+  saveHomeStats({ ...k, ...(left.length > 1 ? { same: left } : {}), slices: Object.fromEntries(Object.entries(k.slices).filter(([, s]) => s.cred !== cred)) });
 }
