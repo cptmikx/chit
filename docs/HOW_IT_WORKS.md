@@ -612,11 +612,11 @@ HTTP routes:
 | `GET /health` | none | `{ok: true}` |
 | `POST /api/groups` | `x-create-key` or `x-create-code` | `{event: genesis, view_key}`; checks origin, `view_hash`, a fresh `ts`, the id format |
 | `POST/GET /api/create-codes` | `x-create-key` | make or list single-use codes for friends to start a group |
-| `GET /api/g/<group>/events?after=N` | `x-view-key` | `{events, head, more}`, 500 a page |
+| `GET /api/g/<group>/events?after=N` | `x-view-key` | `{events, head, more}`, 500 or about 1 MB a page |
 | `POST /api/g/<group>/events` | `x-view-key` | one passkey-signed event (`link_proof` for link reuse); connector-signed events must go through the connector |
 | `GET /api/rates`, `GET /api/rates?day=YYYY-MM-DD`, `GET /api/config` | none | the latest market table, or that day's (or 404); the feature switches, `auto_rate` and `market` |
 | `POST /api/link-info` | Bearer seed | `{label, expires}` of a link, only with `LINK_REUSE` |
-| `/api/g/<group>/push`, `/ticks`, `/my-tabs`, `/onchain`, `/continued` | `x-view-key` (ticks and my-tabs: a device token too) | notifications, synced ticks, a person's tabs, payments found on chain, a closed tab started fresh ([DESIGN.md](DESIGN.md)) |
+| `/api/g/<group>/push`, `/ticks`, `/my-tabs`, `/onchain`, `/continued` | `x-view-key` (ticks and my-tabs: a device token too; a new device for notifications: the person's own proof) | notifications, synced ticks, a person's tabs, payments found on chain, a closed tab started fresh ([DESIGN.md](DESIGN.md)) |
 | `/mcp/<seed>` or `/mcp` + Bearer | the seed | the connector |
 
 Secrets are compared as `sha256` digests with `timingSafeEqual`. Logs carry a route name, status and timing, never a
@@ -627,14 +627,17 @@ Limits (`src/server/limits.ts`, `src/core/chain.ts`, `src/core/money.ts`):
 | what | limit |
 |---|---|
 | one event | 16,384 canonical characters, nested 16 deep |
-| one group | 50,000 events |
+| one group | 50,000 events in the fold; this server stops at 49,900 or 32 MB, one member at half of either |
+| connector links | 10 working ones per member and group |
 | one amount | 1e11 minor units |
 | one expense | 100 items, 50 payers or sharers, 8 rates, 16 cash lots per rate; through the connector 60 items, 30 sharers, 20 payers |
 | text | description 1..200, note up to 1000, kind 1..60, place 1..120, rate source 1..120 |
 | request body | 64 KB REST, 512 KB MCP, 60 s to arrive |
-| connector writes | 120 per hour, per group and link |
-| imports | 500 entries each, 3 per hour |
-| amends | 100 changes each, 5 per hour |
+| connector writes | 120 per hour, per group and member |
+| imports | 500 entries each, 3 per hour, per group and member |
+| amends | 100 changes each, 5 per hour, per group and member |
+| import and amend calls | 40 per hour, per group and member, previews included |
+| one MCP request | 10 messages, about 1 MB of answers; 4 at once per person |
 | passkey writes | 60 per hour, per group and member |
 | new groups | 20 per hour, server-wide |
 | clock skew | 10 minutes for a passkey event or a genesis |

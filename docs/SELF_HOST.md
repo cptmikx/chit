@@ -197,9 +197,18 @@ link stops working; what was logged for them stays.
 
 | what | at most |
 |---|---|
-| a group | 50,000 events, for good: then start a new one and carry the balances over |
+| a group | 49,900 entries or 32 MB stored (50,000 ordinary entries are about 30 MB), one person at most half of either; then it stays readable and takes no new entries: start a new one and carry the balances over. Revoking a link, removing someone and closing a tab still work |
+| connector links | 10 working ones per person in a group: revoke one to make another |
 | one expense through the assistant | 30 people, 60 receipt lines, 20 payers |
-| writes | 120 an hour per assistant link and group; 60 an hour by hand per person and group |
-| an import | 500 entries, 3 imports an hour |
-| corrections in one go | 100, 5 times an hour |
+| writes | 120 an hour per person and group through the assistant, all their links together; 60 an hour by hand per person and group |
+| an import | 500 entries, 3 imports an hour per person and group |
+| corrections in one go | 100, 5 times an hour per person and group |
+| import and correction calls, previews too | 40 an hour per person and group |
+| one page of the record | 500 entries or about 1 MB (`/events`), 200 or about 256 KB (`chit_record`); the rest follows on the next page |
+| one assistant request | 10 calls, about 1 MB of answers; 4 requests of one person at a time, 20 more wait |
+| notifications | 10 phones per person and 60 per group; 30 changes an hour per person and group |
 | new groups and tabs | 20 an hour on the whole server |
+
+Limits are in `src/server/limits.ts`. They fit a machine with 256 MB (`--max-old-space-size=160`): the server keeps
+about 48 MB of records ready in memory and reads the others again when they are asked for. A record over 64 MB (only one
+made before these limits) is still shown and downloaded on the dashboard, but the server doesn't add to it.

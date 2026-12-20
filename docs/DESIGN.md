@@ -204,10 +204,11 @@ browser normalises before posting), so one signature has one encoding and one ev
   invite, a seal, joining) is posted with `link: true`, and once the record took it as new the answer brings the
   device's token (`grant`): that signature is over this very place in the record, so one read from the record and sent
   again is refused (409) and gives nothing. **Or by one passkey check** ("Same on all my devices" on top of History,
-  "This is me"): the server makes a one-time challenge (its time, 8 random bytes and an HMAC under a key made at boot;
-  good for 5 minutes, answered once), the passkey signs it (a WebAuthn assertion, checked against that member's passkey
-  in the record, for this site), and the device gets a token of its own (stored hashed; at most 12 per member, the
-  least used goes; failed links count against 300 an hour per group, a link that works gives its slot back). A token
+  "This is me"): the server makes a one-time nonce (its time, 8 random bytes and an HMAC under a key made at boot;
+  good for 5 minutes, answered once), the passkey signs the challenge the page makes from it ("Passkey proofs" below;
+  a WebAuthn assertion, checked against that member's passkey in the record, for this site), and the device gets a token
+  of its own (stored hashed; at most 12 per member, the least used goes; 60 an hour per member, and only a good answer
+  counts or uses the nonce up, so nobody with the group's link can keep another from linking). A token
   stands for the person, not for one group: the server takes it in every record where that same passkey is a joined
   member, by the key itself (`pkh`), never by its credential id (a record's own people write that id, so anyone could
   name someone else's). So the page uses a proof it has from another record, or from "Find my tabs", here too
@@ -551,6 +552,30 @@ database migrates in place and no stored row changes).
 Folded `State` cached in memory per group; an append = `applyEvent(cached, event)` then INSERT, inside one per-group
 async mutex. On boot, fold lazily on first use.
 
+**What one person can use up.** A record is kept for good and folded in memory, so its size is a limit of the server
+(`src/server/limits.ts`), not of the fold: a phone accepts any record the fold accepts.
+
+- *Room.* A group takes entries up to 49,900 events and 32 MB stored, one member at most half of either, and at most 10
+  working connector links per member (`Store.checkRoom`, 400 `full`). `revoke`, `remove_member` and `close` always find
+  room (100 places are kept free for them). A record past a limit stays readable.
+- *Memory.* Folded states are kept up to 48 MB of stored JSON (a state takes about 1.3 times its JSON), the least
+  recently used go first, larger records are folded one at a time, and room is made before a fold. What decides rights
+  (members, links, closed) is kept for every group folded so far (`Store.rights`), so a check inside a transaction never
+  meets a dropped group. A record over 64 MB is not folded: `GET /events` still serves it.
+- *Answers.* Pages go by bytes as well as by count, `GET /events` is written out event by event as fast as the client
+  reads, and a client that takes nothing for a minute is cut off; when more than 24 MB wait for slow readers, those
+  waiting longest are. An MCP request holds at most 10 messages, run one after another until about 1 MB is answered; a
+  person has 4 requests at work at once.
+- *Slots.* The hourly limits count per group and member, not per link. A slot is taken in the transaction that writes,
+  after every check, so a refused request never holds one.
+
+**Passkey proofs** (`src/server/proof.ts`). Outside the record a passkey proves two things: that a device is the
+person's (ticks, their tabs) and that a phone may get their notifications. The server sends a nonce; the page signs
+`sha256(canonical(["chit-proof/v1", "device" | "notify", group, nonce]))`, which it works out itself, and the server
+compares with the same. So the server never chooses the bytes a passkey signs: an entry's challenge is the hash of a JSON
+object, this one of a JSON array. A page from before this signed the nonce as it came: it is told to reload (400
+`reload`).
+
 **One connector link in several groups** (`LINK_REUSE`). A session key may be granted in more than one group, one
 `delegate` per group, each signed there by the person's own passkey. A key another group already holds is refused
 (`duplicate`) unless the `delegate` comes with `link_proof` = the link's own ed25519 signature over
@@ -579,13 +604,13 @@ HTTP:
 | `GET /health` | none | `{ok:true}` |
 | `GET /api/rates` | none | the latest market rates (USD-based); 404 when the server has none (`MARKET_RATES=off`, or the fetch failed and there is no earlier table) |
 | `GET /api/rates?day=YYYY-MM-DD` | none | that day's market rates (USD-based): views at each entry's own day, the page's automatic rate; a past day kept for good (corroborated: the body's `checked` says by what) `cache-control: public, max-age=31536000, immutable`, today's or one not corroborated yet one hour; 404 for a future day, one with no table, or `MARKET_RATES=off`; 400 for a bad day |
-| `POST /api/groups` | header `x-create-key`, or `x-create-code` (an unused create code, used up by this) | body `{event: genesis, view_key}`; checks `origin === PUBLIC_ORIGIN`, sha256(view_key) = `view_hash`, ts within 10 min of now, group id unused (`/^[A-Za-z0-9_-]{16,32}$/`) -> `{group, head}`; at most 20 new groups an hour on the server; with `MAIN_CURRENCY_WRITES` off, a genesis carrying `main_currency` is refused (400, nothing made) |
+| `POST /api/groups` | header `x-create-key`, or `x-create-code` (an unused create code, used up by this) | body `{event: genesis, view_key}`; checks `origin === PUBLIC_ORIGIN`, sha256(view_key) = `view_hash`, ts within 10 min of now, group id unused (`/^[A-Za-z0-9_-]{16,32}$/`; for a tab started without a key, said only after the passkey may start one) -> `{group, head}`; at most 20 new groups an hour on the server; with `MAIN_CURRENCY_WRITES` off, a genesis carrying `main_currency` is refused (400, nothing made) |
 | `POST /api/create-codes` | header `x-create-key` | body `{label?}` (label at most 80 chars) -> `{code, link, label, created}`: a single-use code (24 random bytes) and its link `PUBLIC_ORIGIN/new#code=<code>`; the code is shown only here and stored only as a hash |
 | `GET /api/create-codes` | header `x-create-key` | `{codes: [{label, created, used, group}]}` (never a code) |
-| `GET /api/g/:g/events?after=N` | header `x-view-key` | `{events: SignedEvent[], head, more}`: at most 500 events after seq N; while `more` is true, ask again with `after` = the last event's seq |
-| `POST /api/g/:g/events` | header `x-view-key` | body `{event, link_proof?, link?}` (`link: true`, only read with `TICK_SYNC`: the answer also brings `device: {member, token, ticks, rev}`, the signer's device token, above; a fully signed event from the dashboard; ts within 10 min of now; `link_proof`, 86 b64url characters, only with a `delegate` that adds the person's link from another group, and only read with `LINK_REUSE` on). Appends, or 409 `{error:"stale", head}` when seq/prev are behind; 400 `{error, code}` on a ChainError; 429 past 60 accepted writes an hour per group and actor |
+| `GET /api/g/:g/events?after=N` | header `x-view-key` | `{events: SignedEvent[], head, more}`: at most 500 events after seq N, and about 1 MB (always at least one); while `more` is true, ask again with `after` = the last event's seq |
+| `POST /api/g/:g/events` | header `x-view-key` | body `{event, link_proof?, link?}` (`link: true`, only read with `TICK_SYNC`: the answer also brings `device: {member, token, ticks, rev}`, the signer's device token, above; a fully signed event from the dashboard; ts within 10 min of now; `link_proof`, 86 b64url characters, only with a `delegate` that adds the person's link from another group, and only read with `LINK_REUSE` on). Appends, or 409 `{error:"stale", head}` when seq/prev are behind; 400 `{error, code}` on a ChainError, or `full` when the group has no room for it; 429 past 60 accepted writes an hour per group and actor |
 | `GET /api/config` | none | `{said_by, link_reuse, main_currency, archive?, request?, pay_to?, chain_lookup?, tick_sync?, tabs?, member_tabs?, auto_rate, market, push_key?}`: the rollout switches (those with `?` only while on; `member_tabs` with `tabs`), whether new entries get the automatic rate (`AUTO_RATE` on and market rates on), whether the server has market rates at all (`MARKET_RATES`; the page asks for no day's table when it has none), and `push_key`, the VAPID public key, only when notifications are on |
-| `POST /api/g/:g/push` | header `x-view-key` | only with `VAPID_PRIVATE_KEY` (else 404): body `{member, endpoint, keys: {p256dh, auth}, mode: "all" \| "balance"}` -> 201 `{on, mode, member}`; the member must have joined and not be removed; the endpoint must pass the push-host allowlist; one row per group and device: an existing row changes (member, mode) only with that subscription's own `p256dh` and `auth`, else 409; never removes or takes over another device: past 10 devices per member or 60 per group a new one is refused (409, a sentence for the card); 30 calls an hour per group (429); push storage busy: 503 |
+| `POST /api/g/:g/push` | header `x-view-key` | only with `VAPID_PRIVATE_KEY` (else 404): body `{member, endpoint, keys: {p256dh, auth}, mode: "all" \| "balance"}` -> 201 `{on, mode, member}`; a new device (or another member on it) needs that member's own proof: `x-tick-token` of a device linked for them, or `challenge` and `sig` in the body (a passkey proof, from `POST /api/g/:g/push/challenge`), else 401 `prove`; the member must have joined and not be removed; the endpoint must pass the push-host allowlist; one row per group and device: an existing row changes (member, mode) only with that subscription's own `p256dh` and `auth`, else 409; never removes or takes over another device: past 10 devices per member or 60 per group a new one is refused (409, a sentence for the card); 30 calls an hour per member and group (429); push storage busy: 503 |
 | `DELETE /api/g/:g/push` | header `x-view-key` | body `{endpoint}` -> `{on: false}`: this device, this group |
 | `POST /api/g/:g/push/check` | header `x-view-key` | body `{endpoint}` -> `{on, mode?, member?}`: what this device gets here |
 | `GET /api/g/:g/onchain` | header `x-view-key` | only with `CHAIN_LOOKUP` (else 404) -> `{checks: [{seq, state, network, token, tx?, url?, expected?, amount?, from?, at?, confirmations?, match?, note?, checked_at?, paid_at, done}]}`: what the server found on chain for the group's crypto payments; the lookups that are due run first, waiting at most ~3 s ("Payments found on chain" below) |
@@ -600,8 +625,8 @@ Seed auth: seed = 32 bytes b64url; derive the public key; look up `session_group
 group's record does not verify). A group whose record does not verify is named to the assistant as not usable, never
 read or written, but only when the link was active there at that group's last event that still verifies; a group the
 link had been revoked or expired in before the record broke stays invisible to it (and does not make a one-group link
-a multi-group one). Write caps (120 writes, 3 imports, 5 amends an hour) count per group and session key, so a link
-busy in one group can still write in another.
+a multi-group one). Write caps (120 writes, 3 imports, 5 amends an hour) count per group and member, all their links
+together, so someone busy in one group can still write in another.
 
 Links the server hands out: dashboard `PUBLIC_ORIGIN/g/<group>#<view_key>`; join
 `PUBLIC_ORIGIN/join/<group>#<view_key>.<member>.<invite seed b64>`; connector `PUBLIC_ORIGIN/mcp/<seed>` (built in the
@@ -663,7 +688,7 @@ double send is not an error: it answers `status: "already_saved"` with the entry
 | `chit_invite` | `name` | writes nothing: inviting needs the admin's passkey, so it answers with the dashboard link and the two taps to do there |
 | `chit_check_payment` | `entry` | only with `CHAIN_LOOKUP`: looks a crypto payment up on chain now (waits at most ~20 s) and answers with the state, amount, from, when, the full explorer link and "Found by the server on a public node, not part of the signed record." |
 | `chit_request_payment` | `from, cancel?, said_by?, confirmed?` | only with `REQUEST_WRITES`: asks `from`'s side to settle up with the speaker (no amount: what Settle up shows), or withdraws it; says the figure now and that they are told by phone and by their assistant ("Payment requests" below) |
-| `chit_record` | `after_seq?, limit?` (<= 200) | the raw signed events as stored, plus `more` and `head`, for an assistant that verifies the chain itself (`scripts/verify.ts`) |
+| `chit_record` | `after_seq?, limit?` (<= 200) | the raw signed events as stored, plus `more`, `next_after_seq` and `record_head`, as JSON text only (every client shows text; no structured copy), about 256 KB a page, for an assistant that verifies the chain itself (`scripts/verify.ts`) |
 
 Every result carries `head: {seq, hash, fingerprint}` and `group: {fingerprint}` and ends with the line
 `Record #47 · K7Q2-M9XA · Group G·A1B2-C3D4`.
@@ -843,14 +868,16 @@ subscribing and again before each send. A test adds its own origin through `Star
 no environment variable for it.
 
 **Subscriptions.** Behind the view key, as reads are. Tied to a joined member, one row per group and device, 10 devices
-per member, 60 per group, 30 subscribe calls an hour per group. Removing a member drops their rows at the next
+per member, 60 per group, 30 subscribe calls an hour per member. Removing a member drops their rows at the next
 hand-over and at send time; a device turns itself off (`DELETE` with its exact endpoint), and a phone that was reset
 drops out at its next message (410).
 
-- *Why no passkey.* Turning on must stay one tap, and a passkey check would add a Face ID to it (and none is possible in
-  a Home Screen app that has not met the member yet). It would protect little: the view key already reads everything
-  these messages say (every entry, every share, every balance), so a message sent to the wrong phone tells its owner
-  nothing they could not read already.
+- *Whose phone it is.* Everyone in the group has the view key, so a new device also needs the member's own proof;
+  otherwise anyone there could fill up another's 10 devices. A device linked for their ticks or tabs has a token that
+  says so: turning on there stays one tap, and "on from the start" (`autoOn`) and a changed push address stay silent. A
+  device with none asks for the passkey once, in that tap, and says so under the button. With `TICK_SYNC` off there are
+  no tokens, so it is the passkey each time a device is turned on. A device that is on changes its choice with no proof
+  (its own push keys are enough), and subscriptions from before this go on as they were.
 - *What the view key cannot do.* Nothing here removes or takes over another device. A new device past a cap is refused
   with a sentence for the card ("Ben already gets notifications on 10 devices in this group. Turn them off on one you
   no longer use; …"), never someone else's pushed out. An existing row (same group and endpoint) changes its member or
@@ -858,12 +885,8 @@ drops out at its next message (410).
   holding the subscription (and on this server), so only that device's own card can move it; a request naming a known
   endpoint with other keys gets 409. Turning off needs the exact endpoint, a long unguessable URL the server never
   shows or logs.
-- *The limit that remains.* Someone with the group link can subscribe devices of their own under any member's name,
-  until that member's 10 or the group's 60 are used up (at 30 an hour); the member's own devices keep working, but a
-  new one of theirs is refused until slots are freed. Freeing them takes the endpoints, which only those devices know.
-  The fix is to stop sharing the link, as for every other read.
 - *Two members on one phone.* One browser has one push subscription, so a phone has one row per group. It gets the
-  notifications of whoever turned them on last on it (the card's own keys, so the update is allowed); the card then
+  notifications of whoever turned them on last on it (the card's own keys, and that person's proof); the card then
   says whose they are ("This phone gets everything new in Patagonia, for Ben.") when that is not who the phone reads
   for.
 
@@ -886,8 +909,8 @@ URL unchanged, fragment included, and `ApplicationManifestLoader` reads it from 
 is loaded on demand, after `replaceState` has updated it. So the card, in Safari, sets the address to
 `/g/<group>?notify=1&as=<member>#<view key>`: the Home Screen app opens this group with its key (the fragment never
 reaches the server), at the card (`notify=1`, once per phone), knowing who it reads for (`as`, taken only in an
-installed app with nobody known yet; "Not Ben?" undoes it), so turning on needs no passkey; without `as` it is one
-Face ID ("This is me"). If it opens empty: the paste-link page, and the card offers "Copy the group link" first.
+installed app with nobody known yet; "Not Ben?" undoes it), so the card greets the right person; turning on there
+asks for the passkey once (the app has no device token yet). If it opens empty: the paste-link page, and the card offers "Copy the group link" first.
 Whether Safari's Add to Home Screen really keeps the current address with its fragment is closed source: it has to
 be checked on a real iPhone.
 
