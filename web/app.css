@@ -2178,7 +2178,7 @@ details.ways-fold[open] { padding: 0 14px 14px; }
 .ways-name { flex: 1; min-width: 0; font-weight: 600; overflow-wrap: anywhere; }
 .ways-tab { font-weight: 400; color: var(--ink-3); }
 .ways-sub { display: flex; flex-wrap: wrap; align-items: center; gap: 0 12px; padding: 0 2px 0 12px; }
-.ways-line { margin: 0; font-size: 13px; line-height: 1.4; color: var(--ink-2); }
+.ways-line { flex-basis: 100%; margin: 0; font-size: 13px; line-height: 1.4; color: var(--ink-2); overflow-wrap: anywhere; }
 .ways-line.status { margin: 0; font-size: 13px; }
 .ways-at.out .ways-line { color: var(--ink-3); }
 .linkish.small.ways-replace { margin-top: 0; min-height: 44px; }

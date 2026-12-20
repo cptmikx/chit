@@ -1,17 +1,18 @@
 // "Ways to pay me" on the start page (PAY_TO_WRITES): one list, saved to every group and tab of the person's that they
 // tick. Each one is its own record, so each gets its own `pay_to`, signed with the person's passkey there: one passkey
-// check per place, one after the other, each on that record as it is right then (a fresh look first; nothing is signed
-// when that look fails). What to tick and the words: web/pay-all.ts. The fields and checks are the Group tab's.
+// check per place, one after the other, each on that record as it is right then (a fresh look first, and the server's
+// head asked again; nothing is signed when either fails, nor when who this device is there changed meanwhile). What to
+// tick and the words: web/pay-all.ts. The fields and checks are the Group tab's.
 import type { PayWay, State, UnsignedEvent } from "../src/core/types.ts";
 import { applyEvent } from "../src/core/chain.ts";
 import { MAX_WAYS, PAY_PAIRS, checkWays, ibanCompact, revolutHandle, wayLabel, wayProblem, wayValue } from "../src/core/payto.ts";
-import { StaleError, postEvent } from "./api.ts";
+import { StaleError, getEvents, postEvent } from "./api.ts";
 import { button, h, icon, replaceKids, setStatus, statusLine, type Kid } from "./dom.ts";
 import { GroupData, describeError } from "./groupdata.ts";
 import { cleanInput, laterIso } from "./links.ts";
 import { passkeyErrorMessage, passkeyProblem, signWithPasskey } from "./passkey.ts";
-import { picksFor, pickLine, placeOf, saveLine, sameWays, startWays, type Place } from "./pay-all.ts";
-import { listAll } from "./store.ts";
+import { alsoNamed, doneLine, picksFor, pickLine, placeOf, saveLine, sameWays, startWays, type Chosen, type Outcome, type Place } from "./pay-all.ts";
+import { listAll, loadGroup } from "./store.ts";
 
 /** "Base", "Ethereum": a network's name as people say it. */
 const netName = (network: string) => network.charAt(0).toUpperCase() + network.slice(1);
@@ -21,9 +22,18 @@ const wayText = (problem: string) => problem.replace(/^iban\b/, "IBAN").replace(
 const WAY_KINDS: ReadonlyArray<{ id: string; label: string }> = [{ id: "revolut", label: "Revolut" }, { id: "iban", label: "IBAN" }, ...PAY_PAIRS.map((p) => ({ id: p.id, label: p.label }))];
 
 type Known = ReturnType<typeof listAll>[number];
-/** The person cancelled a passkey check (or let it time out): the ones after it aren't asked for. */
+/** The person cancelled a passkey check, or let it time out: the ones after it aren't asked for. */
 class Stopped extends Error {}
+/** Signed and sent, but the answer was lost and the record couldn't be asked: it may be in there. */
+class Unconfirmed extends Error {}
 type Said = { kind: "busy" | "ok" | "error"; text: string };
+
+/** Who this device is in each record it knows: when it changes (signed in or out, here or in another window), the
+ * list is looked at again. */
+const who = () =>
+  listAll()
+    .map((g) => `${g.group} ${g.viewKey} ${g.store.me?.member ?? ""} ${g.store.me?.cred ?? ""}`)
+    .join("\n");
 
 /** Whether the start page offers it: the server takes the list, and this device knows the person somewhere. */
 export function waysOffered(on: boolean): boolean {
@@ -50,35 +60,66 @@ export function waysSpot(): HTMLElement {
     loading: false,
     places: [] as Place[],
     known: new Map<string, Known>(),
-    start: [] as PayWay[],
+    /** who this device was in each record when the list was looked at */
+    who: "",
+    /** the person's own lists: the one the form started from, and each saved from it since */
+    mine: [] as PayWay[][],
     draft: [] as PayWay[],
-    /** boxes ticked or unticked by hand, by group */
-    chosen: new Map<string, boolean>(),
+    /** boxes ticked or unticked by hand, by group, with the ways the place had then; kept across saves and looks */
+    chosen: new Map<string, Chosen>(),
     adding: false,
     kind: "revolut",
+    /** from the tap until the records were looked at again afterwards */
     saving: false,
     /** per place, while and after saving */
     said: new Map<string, Said>(),
   };
-  const body = h("div", { class: "card pt-card ways-card", attrs: { id: "ways-body" } });
+  // drawn anew on each change; the status line and what a screen reader is told stay the same elements
+  const inner = h("div", "ways-in");
+  const live = h("p", { class: "sr", attrs: { role: "status", "aria-live": "polite" } });
+  const body = h("div", { class: "card pt-card ways-card", attrs: { id: "ways-body" } }, inner, f.status, live);
   const fold = h("details", { class: "fold ways-fold", attrs: { id: "ways" } }, h("summary", null, icon("key", "icon sm"), h("span", null, "Ways to pay me")), body);
 
   const load = async () => {
     if (s.loading) return;
     s.loading = true;
-    setStatus(f.status, "busy", "Looking at your groups and tabs…");
+    if (!s.saving) setStatus(f.status, "busy", "Looking at your groups and tabs…");
     draw();
+    s.who = who();
     const all = listAll().sort((a, b) => Number(!!a.store.tab) - Number(!!b.store.tab));
     const places: Place[] = [];
     for (let i = 0; i < all.length; i += 4) places.push(...(await Promise.all(all.slice(i, i + 4).map(look))));
     s.known = new Map(all.map((g) => [g.group, g]));
     s.places = places;
-    if (!s.loaded) s.draft = (s.start = startWays(places)).map((w) => ({ ...w }));
+    if (!s.loaded) {
+      const start = startWays(places);
+      s.mine = [start];
+      s.draft = start.map((w) => ({ ...w }));
+    }
     s.loaded = true;
     s.loading = false;
-    if (f.status.classList.contains("busy")) setStatus(f.status, "", "");
+    if (!s.saving && f.status.classList.contains("busy")) setStatus(f.status, "", "");
+    if (restarted) setStatus(f.status, "", "Who you are on this device changed, so the list starts again from your records.");
+    restarted = false;
     draw();
+    recheck();
   };
+  let restarted = false;
+  /** Signed in or out somewhere meanwhile (here or in another window): what was typed, ticked and said was for who
+   * this device was before, so it all starts again from the records. */
+  const recheck = () => {
+    if (!s.loaded || s.saving || s.loading || who() === s.who) return;
+    s.loaded = false;
+    s.adding = false;
+    s.mine = [];
+    s.draft = [];
+    s.chosen.clear();
+    s.said.clear();
+    restarted = true;
+    void load();
+  };
+  window.addEventListener("storage", recheck);
+  document.addEventListener("visibilitychange", () => document.visibilityState === "visible" && recheck());
   fold.addEventListener("toggle", () => {
     if (fold.open && !s.loaded) void load();
   });
@@ -144,30 +185,42 @@ export function waysSpot(): HTMLElement {
     setStatus(f.addStatus, "", "");
     edited();
     draw();
-    body.querySelector<HTMLElement>(".ways-where input:not(:disabled)")?.focus();
+    inner.querySelector<HTMLElement>(".ways-where input:not(:disabled)")?.focus();
   });
   f.save.addEventListener("click", () => void saveAll());
 
-  /** One place, from its record as it is now. */
+  /** One place, from its record as it is now. A record this device has no one in isn't asked for: nothing can be saved
+   * there from here, and its key stays on this device. */
   async function look(g: Known): Promise<Place> {
+    const at = { group: g.group, name: g.name, tab: !!g.store.tab };
+    const me = g.store.me ?? null;
+    if (!me) return placeOf(at, null, false, null);
     const data = new GroupData(g.group, g.viewKey);
     data.known = true;
-    const at = { group: g.group, name: g.name, tab: !!g.store.tab };
     try {
       await data.loadAll();
     } catch {
-      return placeOf(at, null, false, g.store.me ?? null);
+      return placeOf(at, null, false, me);
     }
-    return placeOf(at, data.offline ? null : data.state, data.ok, g.store.me ?? null);
+    return placeOf(at, data.offline ? null : data.state, data.ok, me);
   }
 
   /** Sign the list in one place, on its record as it is right now: "saved", or "same" when it has it already. */
   async function saveIn(p: Place, ways: PayWay[], step: (t: string) => void): Promise<"saved" | "same"> {
-    const g = s.known.get(p.group);
-    const me = g?.store.me;
-    if (!g || !me) throw new Error("This device doesn't know you there any more.");
+    const was = s.known.get(p.group);
+    // who this device is there, read again: the one the list was drawn for, or nothing is signed
+    const still = () => {
+      const now = loadGroup(p.group);
+      const me = was?.store.me;
+      if (!was || !me || !now?.me || now.view_key !== was.viewKey || now.me.member !== me.member || now.me.cred !== me.cred) {
+        throw new Error("Who you are there changed on this device meanwhile, so nothing was signed. Look again.");
+      }
+      return now.me;
+    };
+    const me = still();
+    const viewKey = was!.viewKey;
     step("Getting the latest entries…");
-    const data = new GroupData(g.group, g.viewKey);
+    const data = new GroupData(p.group, viewKey);
     data.known = true;
     await data.loadAll();
     // nothing is signed on an older copy
@@ -177,15 +230,24 @@ export function waysSpot(): HTMLElement {
     if (now.out) throw new Error(now.out);
     if (sameWays(now.ways, ways)) return "same";
     // set on another device since this list was drawn: never replaced unseen
-    if (!sameWays(now.ways, p.ways)) throw new Error("Your ways there changed meanwhile, on another device. Look again, then save.");
-    const ev = { v: 1, group: g.group, seq: st.head.seq + 1, prev: st.head.hash, ts: laterIso(new Date().toISOString(), st.head.ts), actor: me.member, type: "pay_to", body: { ways } } as UnsignedEvent;
+    if (!sameWays(now.ways, p.ways)) throw new Error("Changed on another device meanwhile, so nothing was signed there.");
+    // the server's record still ends where the checked one does, and no other window of this browser saw more
+    const tip = await getEvents(p.group, viewKey, st.head.seq).catch(() => null);
+    if (!tip) throw new Error("No answer from the server, so nothing was signed there.");
+    const kept = loadGroup(p.group)?.head;
+    if (!tip.head || tip.events.length || tip.head.seq !== st.head.seq || tip.head.hash !== st.head.hash || (kept && (kept.seq > st.head.seq || (kept.seq === st.head.seq && kept.hash !== st.head.hash)))) {
+      throw new Error("Something was added there just now, so nothing was signed. Save again for it.");
+    }
+    still();
+    const ev = { v: 1, group: p.group, seq: st.head.seq + 1, prev: st.head.hash, ts: laterIso(new Date().toISOString(), st.head.ts), actor: me.member, type: "pay_to", body: { ways } } as UnsignedEvent;
     step("Confirm with your passkey…");
     let signed;
     try {
       signed = await signWithPasskey(ev, me.cred);
     } catch (err) {
       const name = err instanceof DOMException || err instanceof Error ? err.name : "";
-      if (name === "NotAllowedError" || name === "AbortError") throw new Stopped("The passkey check was cancelled, so nothing was signed here.");
+      // a cancel and a timeout look the same to the page
+      if (name === "NotAllowedError" || name === "AbortError") throw new Stopped("The passkey check was cancelled or timed out, so nothing was signed here.");
       throw new Error(passkeyErrorMessage(err, "signing"));
     }
     let next: State;
@@ -196,18 +258,20 @@ export function waysSpot(): HTMLElement {
     }
     step("Saving…");
     try {
-      await data.send(signed, st, next, () => postEvent(g.group, g.viewKey, signed));
+      await data.send(signed, st, next, () => postEvent(p.group, viewKey, signed));
     } catch (err) {
       if (err instanceof StaleError) throw new Error("Something was added there while you were signing, so this one wasn't. Save again for it.");
+      // the answer lost, and the record couldn't be asked after it
+      if (data.pullError && data.unsure.some((u) => u.event === signed)) throw new Unconfirmed(describeError(err));
       throw err;
     }
     return "saved";
   }
 
   async function saveAll(): Promise<void> {
-    // a second tap while it saves does nothing
-    if (s.saving || !s.loaded) return;
-    const on = picksFor(s.places, s.draft, s.start, s.chosen).filter((p) => p.ticked);
+    // a second tap while it saves (or looks again after) does nothing; a way half typed is added or cancelled first
+    if (s.saving || s.loading || !s.loaded || s.adding) return;
+    const on = picksFor(s.places, s.draft, s.mine, s.chosen).filter((p) => p.ticked);
     if (!on.length) return setStatus(f.status, "error", "Tick at least one group or tab.");
     const problem = passkeyProblem();
     if (problem) return setStatus(f.status, "error", problem);
@@ -222,60 +286,85 @@ export function waysSpot(): HTMLElement {
     s.said.clear();
     setStatus(f.status, "busy", `Saving to ${on.length === 1 ? "1 place" : `${on.length} places`}, one at a time…`);
     draw();
-    const failed: string[] = [];
+    const done: Array<{ place: Place; outcome: Outcome }> = [];
     let stopped = false;
     for (const p of on) {
       const say = (kind: Said["kind"], text: string) => {
         s.said.set(p.place.group, { kind, text });
+        live.textContent = `${p.place.tab ? `Your tab with ${p.place.name}` : p.place.name}: ${text}`;
         draw();
       };
-      failed.push(p.place.name);
       // a cancelled passkey check stops the rest: nobody is asked again and again for what they turned down
       if (stopped) {
-        say("error", "Not asked: you cancelled a passkey check before it.");
+        done.push({ place: p.place, outcome: "skipped" });
+        say("error", "Not asked: a passkey check before it was cancelled or timed out.");
         continue;
       }
       try {
         const r = await saveIn(p.place, ways, (t) => say("busy", t));
-        failed.pop();
-        say("ok", r === "same" ? "Has these already." : "Saved.");
+        done.push({ place: p.place, outcome: r });
+        say("ok", r === "same" ? "Had these already: nothing to sign." : "Saved.");
       } catch (err) {
         stopped = err instanceof Stopped;
+        done.push({ place: p.place, outcome: err instanceof Unconfirmed ? "unsure" : "failed" });
         say("error", describeError(err));
       }
     }
+    // still saving while each record is looked at again: one whose answer was lost may turn out saved (what each
+    // record says now stands beside what was said, drawn below)
+    await load();
+    for (const d of done) {
+      const now = s.places.find((x) => x.group === d.place.group);
+      if (d.outcome === "unsure" && now && !now.out && sameWays(now.ways, ways)) {
+        d.outcome = "saved";
+        s.said.set(d.place.group, { kind: "ok", text: "Saved: the record has it." });
+      }
+    }
+    if (done.some((d) => d.outcome === "saved" || d.outcome === "same")) s.mine.push(ways);
     s.saving = false;
     f.save.removeAttribute("aria-busy");
-    s.start = ways;
-    s.chosen.clear();
-    // what each record says now (the saved ones have the list); what was said beside each stays
-    await load();
-    const done = on.length - failed.length;
-    if (!failed.length) setStatus(f.status, "ok", on.length === 1 ? "Saved there." : `Saved in all ${on.length}.`);
-    else setStatus(f.status, "error", `${done ? `Saved in ${done}; ` : ""}not in ${failed.join(", ")}: why is said beside each.`);
+    const line = doneLine(done);
+    setStatus(f.status, line.ok ? "ok" : "error", line.text);
+    live.textContent = "";
     draw();
+    // Save gone with nothing left to save (and the focus with it): the outcome is where it goes
+    if (!document.activeElement || document.activeElement === document.body) {
+      f.status.tabIndex = -1;
+      f.status.focus({ preventScroll: true });
+    }
   }
 
   function draw(): void {
+    const active = document.activeElement instanceof HTMLElement && inner.contains(document.activeElement) ? document.activeElement : null;
+    drawInner();
+    // the same control again (or the one with its id): focus isn't lost to a redraw
+    if (active && !inner.contains(document.activeElement)) {
+      const back = active.isConnected ? active : active.id ? inner.querySelector<HTMLElement>(`#${CSS.escape(active.id)}`) : null;
+      back?.focus({ preventScroll: true });
+    }
+  }
+
+  function drawInner(): void {
     if (!s.loaded) {
-      replaceKids(body, h("p", "pt-sub", "One list for all your groups and tabs: tick where it goes. Everyone there sees it; only your passkey changes it."), f.status);
+      replaceKids(inner, h("p", "pt-sub", "One list for all your groups and tabs: tick where it goes. Everyone there sees it; only your passkey changes it."));
       return;
     }
     const busy = s.saving;
     const rows = s.draft.map((w, i) => {
-      const remove = h("button", { class: "linkish small pt-remove", attrs: { type: "button", "aria-label": `Remove ${wayLabel(w)}` } }, "Remove");
+      const value = w.kind === "crypto" ? w.address : wayValue(w);
+      const remove = h("button", { class: "linkish small pt-remove", attrs: { type: "button", id: `ways-rm-${i}`, "aria-label": `Remove ${wayLabel(w)} ${value}` } }, "Remove");
       remove.disabled = busy;
       remove.addEventListener("click", () => {
         if (s.saving) return;
         s.draft.splice(i, 1);
         edited();
         draw();
-        body.querySelector<HTMLElement>(".pt-remove, .pt-open")?.focus();
+        inner.querySelector<HTMLElement>(".pt-remove, .pt-open")?.focus();
       });
       return h(
         "li",
         { class: "pt-way", attrs: { "data-kind": w.kind } },
-        h("div", "pt-main", h("p", "pt-what", wayLabel(w)), h("p", "pt-val mono", w.kind === "crypto" ? w.address : wayValue(w)), w.kind === "iban" ? h("p", "pt-holder", w.name, w.bic ? ` · BIC ${w.bic}` : "") : null),
+        h("div", "pt-main", h("p", "pt-what", wayLabel(w)), h("p", "pt-val mono", value), w.kind === "iban" ? h("p", "pt-holder", w.name, w.bic ? ` · BIC ${w.bic}` : "") : null),
         remove,
       );
     });
@@ -284,56 +373,65 @@ export function waysSpot(): HTMLElement {
     if (s.adding) tail = [addBox()];
     else {
       const open = button("Add a way", "btn small pt-open", "plus");
+      open.id = "ways-open";
       open.disabled = busy || s.draft.length >= MAX_WAYS;
       open.addEventListener("click", () => {
         s.adding = true;
         setStatus(f.addStatus, "", "");
         draw();
-        body.querySelector<HTMLElement>(`.pt-kind[aria-pressed="true"]`)?.focus();
+        inner.querySelector<HTMLElement>(`.pt-kind[aria-pressed="true"]`)?.focus();
       });
       tail = [open, s.draft.length >= MAX_WAYS ? h("p", "hint", `At most ${MAX_WAYS}.`) : null];
     }
-    const picks = picksFor(s.places, s.draft, s.start, s.chosen);
+    const picks = picksFor(s.places, s.draft, s.mine, s.chosen);
     const where = picks.map((p, i) => {
       const id = `ways-at-${i}`;
       const box = h("input", { attrs: { type: "checkbox", id, "data-g": p.place.group } });
       box.checked = p.ticked;
       box.disabled = busy || !p.can;
       box.addEventListener("change", () => {
-        s.chosen.set(p.place.group, box.checked);
+        s.chosen.set(p.place.group, { on: box.checked, ways: p.place.ways });
         setStatus(f.status, "", "");
         draw();
-        body.querySelector<HTMLElement>(`#${id}`)?.focus();
+        inner.querySelector<HTMLElement>(`#${id}`)?.focus();
       });
       const said = s.said.get(p.place.group);
       const line = h("p", { class: `ways-line${said ? ` status ${said.kind}` : ""}`, attrs: { id: `${id}-l` } }, said?.kind === "busy" ? h("span", "spinner", "") : said?.kind === "error" ? icon("warn", "icon sm") : null, said?.text ?? pickLine(p));
-      box.setAttribute("aria-describedby", line.id);
-      const replace = p.kind === "other" && !p.ticked && !busy ? h("button", { class: "linkish small ways-replace", attrs: { type: "button", "aria-label": `Replace them in ${p.place.name}` } }, "Replace") : null;
+      // what its record says now as well: after it wasn't saved, or when the record says other than "has these"
+      const now = said && said.kind !== "busy" && !busy && (said.kind === "error" || p.kind !== "same") ? h("p", { class: "ways-line", attrs: { id: `${id}-n` } }, pickLine(p)) : null;
+      box.setAttribute("aria-describedby", now ? `${line.id} ${now.id}` : line.id);
+      const also = alsoNamed(p.place, s.places);
+      const label = p.place.tab ? `your tab with ${p.place.name}` : p.place.name;
+      const replace =
+        p.kind === "other" && !p.ticked && !busy
+          ? h("button", { class: "linkish small ways-replace", attrs: { type: "button", id: `${id}-r`, "aria-label": p.place.ways.length ? `Replace them in ${label}` : `Add them in ${label}` } }, p.place.ways.length ? "Replace" : "Add there")
+          : null;
       replace?.addEventListener("click", () => {
-        s.chosen.set(p.place.group, true);
+        s.chosen.set(p.place.group, { on: true, ways: p.place.ways });
         draw();
-        body.querySelector<HTMLElement>(`#${id}`)?.focus();
+        inner.querySelector<HTMLElement>(`#${id}`)?.focus();
       });
       return h(
         "li",
         { class: `ways-at ${p.kind}`, attrs: { "data-g": p.place.group } },
-        h("label", { class: "check ways-check", attrs: { for: id } }, box, h("span", "ways-name", p.place.name, p.place.tab ? h("span", "ways-tab", " · tab") : null)),
-        h("div", "ways-sub", line, replace),
+        h("label", { class: "check ways-check", attrs: { for: id } }, box, h("span", "ways-name", p.place.name, p.place.tab ? h("span", "ways-tab", " · tab") : null, also ? h("span", "ways-tab ways-also", ` · ${also}`) : null)),
+        h("div", "ways-sub", line, now, replace),
       );
     });
-    const say = saveLine(picks);
+    // with a way half typed, Save waits: Add it or Cancel first (an emptied list is never signed by a slip)
+    const say = s.adding && !busy && saveLine(picks, s.draft) ? "Add this way or cancel it, then save." : saveLine(picks, s.draft);
+    const canSave = busy || (!s.adding && !!say);
     f.save.disabled = busy;
     replaceKids(
-      body,
+      inner,
       h("p", "pt-sub", "One list for all your groups and tabs: tick where it goes. Everyone there sees it; only your passkey changes it."),
       list,
       ...tail,
       h("h3", { class: "ways-h", attrs: { id: "ways-where-h" } }, "Save it to"),
       where.length ? h("ul", { class: "ways-where", attrs: { "aria-labelledby": "ways-where-h" } }, ...where) : h("p", "pt-none", "No groups or tabs on this device yet."),
-      h("p", { class: "ways-say", attrs: { id: "ways-say", "aria-live": "polite" } }, say),
+      h("p", { class: "ways-say", attrs: { id: "ways-say" } }, say),
       // Save only with somewhere to save to
-      say || busy ? h("div", "pt-btns", f.save) : null,
-      f.status,
+      canSave ? h("div", "pt-btns", f.save) : null,
     );
     f.save.setAttribute("aria-describedby", "ways-say");
   }
@@ -346,7 +444,7 @@ export function waysSpot(): HTMLElement {
         s.kind = k.id;
         setStatus(f.addStatus, "", "");
         draw();
-        body.querySelector<HTMLElement>(`.pt-kind[data-kind="${CSS.escape(k.id)}"]`)?.focus();
+        inner.querySelector<HTMLElement>(`.pt-kind[data-kind="${CSS.escape(k.id)}"]`)?.focus();
       });
       return b;
     });
@@ -364,7 +462,7 @@ export function waysSpot(): HTMLElement {
       s.adding = false;
       setStatus(f.addStatus, "", "");
       draw();
-      body.querySelector<HTMLElement>(".pt-open")?.focus();
+      inner.querySelector<HTMLElement>(".pt-open")?.focus();
     });
     return h(
       "div",
