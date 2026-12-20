@@ -23,6 +23,9 @@ async function boot(root: HTMLElement): Promise<void> {
     case "join":
       await renderJoin(root, r);
       return;
+    case "joinNamed":
+      await renderJoin(root, r);
+      return;
     case "tab":
       await renderStartTab(root, r);
       return;

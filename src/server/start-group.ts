@@ -31,6 +31,26 @@ export function startGroupUrl(origin: string, name: string, names: string[], lin
   return `${origin}/new#name=${encodeURIComponent(name)}${names.map((n) => `&with=${encodeURIComponent(n)}`).join("")}&link=${link}`;
 }
 
+/**
+ * Of `names`, the people the link's person can add with no join link (LinkStore.sharedPeople, for each passkey the
+ * person uses in the link's groups): one passkey by that name. The page decides the same from the records on the phone
+ * and says who got a link; the server checks it again when the group is made.
+ */
+async function sharedPeople(link: LinkContext, names: string[]): Promise<string[]> {
+  const found = new Map<string, Set<string>>();
+  const mine = new Set<string>();
+  for (const g of link.groups) {
+    if (g.tab) continue;
+    const st = await link.store.rights(g.group).catch(() => null);
+    const pkh = st?.members.find((m) => m.id === g.member)?.pkh;
+    if (pkh) mine.add(pkh);
+  }
+  for (const pkh of mine) {
+    for (const [key, pkhs] of await link.store.sharedPeople(pkh)) for (const p of pkhs) found.set(key, (found.get(key) ?? new Set()).add(p));
+  }
+  return names.filter((n) => found.get(nameKey(n))?.size === 1);
+}
+
 /** Words that mean the person themselves, not someone to invite. */
 const SELF = new Set(["me", "i", "myself", "you", "yourself"]);
 
@@ -99,10 +119,19 @@ export function registerStartGroup(server: McpServer, link: LinkContext): void {
       // exactly this one into the group, with the same passkey check, and only if it is that person's own
       const url = startGroupUrl(link.publicOrigin, name, names, link.sessionKey);
       const who = andList(names);
+      // people the person shares a group with (one passkey by that name in their groups here) are added by it: no link
+      const added = link.addByPasskey ? await sharedPeople(link, names) : [];
+      const linked = names.filter((n) => !added.includes(n));
+      // said only when someone is added that way: else everyone gets a link, as the page always said
+      const how = !added.length
+        ? ""
+        : `${andList(added)} ${added.length > 1 ? "share" : "shares"} a group with the person already: added in Chit, no link needed (${added.length > 1 ? "they join" : "joins"} from the Chit start page; the page says who still needs a link). ` +
+          (linked.length ? `${andList(linked)} ${linked.length > 1 ? "get" : "gets"} a join link the page shows, to send. ` : "");
       return answer(
         `New group ${name} with ${who}. Nothing is made until the person opens this link. One Face ID: ${url}\n` +
+          how +
           `Ask them to open it and say done; then log with group "${name}" (nothing to reconnect). Once it is made, ${who} ${names.length > 1 ? "are" : "is"} invited, not joined yet: entries can name them before they join. If "${name}" is not found then, call chit_group: they may have renamed it on the page, or left Claude out.`,
-        { status: "link", url, name, with: names },
+        { status: "link", url, name, with: names, added, links: linked },
       );
     },
   );

@@ -12,8 +12,9 @@
 //   g7  the same start link again: the group it made, never a second one
 //   g8  join through Claude: Cy, who uses Chit already, pastes her join link into Claude (chit_join); one Face ID with
 //       her passkey joins her and brings her Claude link in; on a phone without her passkey, the usual join and why
-//   g9  MEMBER_GROUPS off on the same database: Rio Carnival reads and takes entries; the tool and the page are gone
-// Screenshots (390 px): group-start.png, group-links.png and join-claude.png in `screens` (docs/screens with --screens, else the temp
+//   g9  added by passkey: Ana starts Lima naming Ben (they share Rio Carnival): no link; his start page; one Face ID
+//   g10 MEMBER_GROUPS off on the same database: Rio Carnival reads and takes entries; the tool and the page are gone
+// Screenshots (390 px): group-start.png, group-links.png, join-claude.png, group-added.png and home-added.png in `screens` (docs/screens with --screens, else the temp
 // folder); light and dark of both in $E2E_GROUP_SHOTS when set.
 import type { ChildProcess } from "node:child_process";
 import { mkdirSync } from "node:fs";
@@ -192,6 +193,7 @@ export async function groupsFlow(kit: TabKit, tmp: string, screens: string): Pro
 
     // ------------------------------------------------------------ g6
     const ben = await kit.openPhone("Ben (groups)");
+    let benLink = "";
     const benPage = await step("g6. Ben opens his link: 'Ana invited you to Rio Carnival', as Ben; he joins and sees what he owes", async () => {
       await ben.goto(links.Ben!);
       await ben.waitFor(kit.hasButton("Join"), "Ben's Join button");
@@ -200,6 +202,7 @@ export async function groupsFlow(kit: TabKit, tmp: string, screens: string): Pro
       await ben.tap({ button: "Join" });
       const link = await ben.waitFor<string>(kit.errorOr("#app", "document.querySelector('.welcome .linkbox')?.textContent.trim() || null"), "Ben's connector link", 30_000);
       must(!link.startsWith("ERROR"), "Ben joined", link);
+      benLink = link;
       const benMcp = await kit.connect(link);
       const bal = await kit.ok(benMcp, "chit_balances");
       check(/600(\.00)? USD|USD 600|-600/.test(bal.text), "Ben owes Ana 600 USD", bal.text.split("\n").slice(0, 6));
@@ -265,7 +268,51 @@ export async function groupsFlow(kit: TabKit, tmp: string, screens: string): Pro
     });
 
     // ------------------------------------------------------------ g9
-    await step("g9. MEMBER_GROUPS off on the same database: Rio Carnival reads and takes entries; no tool, and the page says it is off", async () => {
+    await step("g9. Added by passkey: Ana starts Lima with Ben (they share Rio Carnival) and Eli; Ben needs no link: his start page says so, and one Face ID with his passkey joins him with his Claude link", async () => {
+      const r = await kit.ok(mcp, "chit_start_group", { name: "Lima", with: ["Ben", "Eli"] });
+      check(JSON.stringify([r.data.added, r.data.links]) === '[["Ben"],["Eli"]]', "the tool says who is added and who gets a link", [r.data.added, r.data.links]);
+      check(/Ben shares a group with the person already: added in Chit, no link needed .*Eli gets a join link/.test(r.text), "said plainly", r.text.split("\n")[1]);
+      await ana.goto(r.data.url);
+      const said = await ana.waitFor<string>("document.querySelector('.gs-added')?.textContent || null", "the line about Ben");
+      check(said.startsWith("Ben (Rio Carnival) is in a group with you here: added in Chit, no link needed."), "the form says Ben needs no link, and which Ben", said);
+      const before = await ana.passkeys();
+      await ana.tap({ button: "Create with my passkey" });
+      const title = await ana.waitFor<string>(kit.errorOr("#app", "document.querySelector('.gs-links .welcome-title')?.textContent.trim() || null"), "Lima is ready", 30_000);
+      must(!title.startsWith("ERROR"), "Lima is made", title);
+      check((await ana.passkeys()).signCount === before.signCount + 1, "one signature");
+      const panel = await ana.eval<Json>(`({
+        added: [...document.querySelectorAll('.gs-added-list .gs-person')].map((li) => li.querySelector('.gs-name').textContent + ': ' + li.querySelector('.gs-state').textContent + ' / ' + li.querySelectorAll('button').length),
+        links: [...document.querySelectorAll('.gs-links-list:not(.gs-added-list) .gs-name')].map((x) => x.textContent),
+      })`);
+      check(JSON.stringify(panel.added) === '["Ben: Added: joins from their Chit start page / 1"]', "Ben: added, nothing to send (a link only if Ana wants: 'Send a link instead')", panel.added);
+      check(JSON.stringify(panel.links) === '["Eli"]', "Eli: his own link", panel.links);
+      await shot(ana, "group-added", () => top(ana));
+      // Ben's phone, on its start page: the invite, with no link (his phone proved his passkey when he joined Rio)
+      await ben.goto(`${origin}/`);
+      const card = await ben.waitFor<string>("document.querySelector('.home-invite .hi-title')?.textContent || null", "Ben's invite card", 20_000);
+      check(card === "Ana added you to Lima", "'Ana added you to Lima'", card);
+      await shot(ben, "home-added", () => top(ben));
+      await ben.tap(".home-invite a.btn");
+      await ben.waitFor(kit.hasButton("Join with my passkey"), "Join with my passkey");
+      const form = await ben.eval<Json>("({ from: document.querySelector('.invite-from')?.textContent, as: document.querySelector('.join-as')?.textContent, box: document.querySelector('#join-claude')?.checked, fresh: [...document.querySelectorAll('button')].some((b) => /new passkey/.test(b.textContent)) })");
+      check(form.from === "Ana invited you to" && form.as === "You join as Ben." && form.box === true && !form.fresh, "as Ben, Claude ticked, no new-passkey way", form);
+      const b0 = await ben.passkeys();
+      await ben.tap({ button: "Join with my passkey" });
+      const done = await ben.waitFor<string>(kit.errorOr("#app", "document.querySelector('#joined-title')?.textContent || null"), "You're in", 30_000);
+      must(!done.startsWith("ERROR"), "Ben joined Lima", done);
+      check(done === "You're in Lima", "'You're in Lima'", done);
+      const b1 = await ben.passkeys();
+      check(b1.count === b0.count && b1.signCount === b0.signCount + 1, "one signature, no new passkey, no link", { b0, b1 });
+      const benMcp = await kit.connect(benLink);
+      const g = await kit.ok(benMcp, "chit_group", { group: "Lima" });
+      check(/Lima · you are Ben/.test(g.text), "his Claude sees Lima at once", g.text.split("\n").slice(0, 3));
+      await ben.goto(`${origin}/`);
+      await sleep(1500);
+      check((await ben.eval<number>("document.querySelectorAll('.home-invite').length")) === 0, "the card is gone once he is in");
+    });
+
+    // ------------------------------------------------------------ g10
+    await step("g10. MEMBER_GROUPS off on the same database: Rio Carnival reads and takes entries; no tool, and the page says it is off", async () => {
       await kit.stopProcess(server);
       server = await kit.startServer(env);
       const cfg = await (await fetch(`${origin}/api/config`)).json();

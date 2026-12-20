@@ -374,6 +374,11 @@ export function createApp(options: AppOptions): Handler {
     if (!memberGroups && "invites" in event.body) {
       throw new HttpError(400, "inviting people in the first entry is not switched on on this server", "bad_shape");
     }
+    // and for one that adds someone by their passkey (no join link): they only see it on their start page, which needs
+    // their devices' proof (TICK_SYNC)
+    if (!options.ticks && Array.isArray(event.body.invites) && event.body.invites.some((x) => isObject(x) && "pkh" in x)) {
+      throw new HttpError(400, "adding people by their passkey isn't switched on on this server: send them a join link", "bad_shape");
+    }
     // no key and no code: only the kind whose switch is on; anything else is unauthorised as before
     if (own && (isTab ? !memberTabs : !memberGroups)) ownerAuth(request);
     if (typeof event.group !== "string" || !GROUP_ID.test(event.group)) {
@@ -397,6 +402,10 @@ export function createApp(options: AppOptions): Handler {
     );
     // the passkey that just signed this very genesis is its device's (TICK_SYNC), as for any entry (postEvent)
     const device = body.link === true && options.ticks ? options.ticks.grant(state.group, state, event as unknown as SignedEvent) : null;
+    // MEMBER_GROUPS: people added by their passkey hear of it on the phones where they turned notifications on
+    if (options.pusher) {
+      for (const inv of state.invites) if (inv.pkh !== undefined) void options.pusher.added(state.group, inv.member, inv.pkh).catch(() => false);
+    }
     return json({ group: state.group, head: state.head, ...(device ? { device } : {}) }, 201);
   }
 
@@ -573,6 +582,25 @@ export function createApp(options: AppOptions): Handler {
    * GET /api/g/:g/my-tabs, x-view-key and x-tick-token (TICK_SYNC and MEMBER_TABS): every tab of the person this device
    * was linked for with their passkey, with its link: a tab started in one browser is on the start page of the others.
    */
+  /**
+   * GET /api/g/:g/my-invites, x-view-key and x-tick-token (TICK_SYNC and MEMBER_GROUPS): the groups whose first entry
+   * added the person this device proved to be (by their passkey), not joined or declined yet, with their view keys.
+   * POST /api/g/:g/my-invites/decline {group}: Decline: off their start page on every device. The record is untouched.
+   */
+  async function myInvites(request: Request, group: string, decline: boolean): Promise<Response> {
+    viewAuth(request, group);
+    try {
+      const { member, pkh } = await options.ticks!.person(group, request.headers.get("x-tick-token"));
+      if (!decline) return json({ member, invites: await store.invitesFor(pkh) }, 200, { "cache-control": "no-store" });
+      const body = (await readJson(request)) as { group?: unknown };
+      if (typeof body?.group !== "string" || !GROUP_ID.test(body.group)) throw new HttpError(400, "group must be a group id", "bad_shape");
+      return json({ declined: await store.decline(pkh, body.group) });
+    } catch (error) {
+      if (error instanceof TickError) return json({ error: error.message }, error.status);
+      throw error;
+    }
+  }
+
   async function myTabs(request: Request, group: string): Promise<Response> {
     viewAuth(request, group);
     try {
@@ -658,6 +686,7 @@ export function createApp(options: AppOptions): Handler {
           tabWrites,
           memberTabs,
           ...(memberGroups ? { memberGroups: true } : {}),
+          ...(memberGroups && options.ticks ? { addByPasskey: true } : {}),
           sessionKey: key,
           seed,
           publicOrigin,
@@ -895,6 +924,13 @@ export function createApp(options: AppOptions): Handler {
       if (!options.ticks || !memberTabs) return { name: "notfound", run: () => json({ error: "not found" }, 404) };
       const group = mine[1]!;
       return read ? { name: "api.mytabs.get", run: () => myTabs(request, group) } : notAllowed("api.mytabs", "GET");
+    }
+    const invites = /^\/api\/g\/([^/]+)\/my-invites(\/decline)?$/.exec(path);
+    if (invites) {
+      if (!options.ticks || !memberGroups) return { name: "notfound", run: () => json({ error: "not found" }, 404) };
+      const group = invites[1]!;
+      if (invites[2]) return method === "POST" ? { name: "api.myinvites.decline", run: () => myInvites(request, group, true) } : notAllowed("api.myinvites.decline", "POST");
+      return read ? { name: "api.myinvites.get", run: () => myInvites(request, group, false) } : notAllowed("api.myinvites", "GET");
     }
     const onchain = /^\/api\/g\/([^/]+)\/onchain$/.exec(path);
     if (onchain) {

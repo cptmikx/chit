@@ -18,6 +18,18 @@ function tokenOf(s: GroupStore): string | null {
   return l?.token ?? null;
 }
 
+/** Every record this device holds a proof in, by person (passkey): where to ask the server about them, one after
+ * another until one answers (a proof the server ended, say they left that group, gives no answer). */
+export function proven(): Map<string, Array<{ group: string; viewKey: string; token: string }>> {
+  const out = new Map<string, Array<{ group: string; viewKey: string; token: string }>>();
+  for (const g of listAll()) {
+    const token = tokenOf(g.store);
+    const cred = g.store.me?.cred;
+    if (token && cred) out.set(cred, [...(out.get(cred) ?? []), { group: g.group, viewKey: g.viewKey, token }]);
+  }
+  return out;
+}
+
 /** A token that proves this device is `member`'s in `group` with no passkey check: that record's own, or one the same
  * person's passkey got here in another record (the server goes by the passkey). null: none. */
 export function proofToken(group: string, member: string): string | null {

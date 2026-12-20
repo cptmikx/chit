@@ -148,7 +148,7 @@ interface Env {
 }
 
 async function boot(
-  o: { vapid?: boolean; db?: string; quietMs?: number; maxWaitMs?: number; retryMs?: number[]; sendTimeoutMs?: number; t?: number; push?: FakePush; testOrigins?: string[]; chain?: StartOptions["chain"]; chainLookup?: boolean; requests?: boolean; tickSync?: boolean } = {},
+  o: { vapid?: boolean; db?: string; quietMs?: number; maxWaitMs?: number; retryMs?: number[]; sendTimeoutMs?: number; t?: number; push?: FakePush; testOrigins?: string[]; chain?: StartOptions["chain"]; chainLookup?: boolean; requests?: boolean; tickSync?: boolean; memberGroups?: boolean } = {},
 ): Promise<Env> {
   const clock = { t: o.t ?? Date.UTC(2026, 11, 16, 12) };
   const logs: Array<Record<string, unknown>> = [];
@@ -171,6 +171,7 @@ async function boot(
     // payment requests, with ways to pay so the message can list them
     ...(o.requests ? { requestWrites: true, payToWrites: true } : {}),
     ...(o.tickSync ? { tickSync: true } : {}),
+    ...(o.memberGroups ? { memberGroups: true } : {}),
     push: {
       fetch: push.fetch,
       quietMs: o.quietMs ?? 60,
@@ -1637,4 +1638,71 @@ test("a payment request paid while its figure is being worked out (slow rates) i
   await settled(env);
   const told = to(env, phones.ben).map((s) => phones.ben.read(s).title);
   assert.ok(!told.some((x) => /asks you/.test(x)), JSON.stringify(told));
+});
+
+test("added by passkey (MEMBER_GROUPS): Ben hears it on the phone he turned notifications on with, once; nobody else; never after he joined", async (t) => {
+  const env = await boot({ tickSync: true, memberGroups: true });
+  t.after(() => env.running.close());
+  const { g, ben, phones } = await trio(env);
+  // Ana starts Rio Carnival with her passkey, naming Ben's (they share Patagonia) and inviting Eli by link
+  const id = b64(crypto.getRandomValues(new Uint8Array(16)));
+  const viewKey = b64(crypto.getRandomValues(new Uint8Array(24)));
+  const event = await g.ana.sign({
+    v: 1,
+    group: id,
+    seq: 1,
+    prev: "",
+    ts: new Date(env.clock.t).toISOString(),
+    actor: "m1",
+    type: "genesis",
+    body: {
+      name: "Rio Carnival",
+      origin: ORIGIN,
+      rp_id: RP_ID,
+      admin_name: "Ana",
+      passkey: g.ana.ref,
+      view_hash: b64(await sha256(utf8(viewKey))),
+      invites: [
+        { name: "Ben", invite_key: await pub(newSeed()), pkh: await pkhOf(ben.passkey.spki) },
+        { name: "Eli", invite_key: await pub(newSeed()) },
+      ],
+    },
+  } as UnsignedEvent);
+  const res = await api(env, "/api/groups", { method: "POST", json: { event, view_key: viewKey } });
+  assert.equal(res.status, 201, JSON.stringify(res.body));
+  await settled(env);
+  const got = to(env, phones.ben).map((s) => phones.ben.read(s));
+  assert.equal(got.length, 1);
+  assert.equal(got[0].title, "Ana added you to Rio Carnival");
+  assert.match(got[0].body, /invited, not in/);
+  // the start page, never the new group's address (no view key in a message)
+  assert.equal(got[0].url, "/");
+  assert.equal(got[0].tag, `chit-${id}`, "a tag the service worker takes");
+  assert.equal(JSON.stringify(got[0]).includes(viewKey), false);
+  assert.equal(to(env, phones.ana).length + to(env, phones.cy).length, 0);
+});
+
+test("added by passkey: a device subscribed before the proof rule (never proved) hears nothing about another group", async (t) => {
+  const env = await boot({ tickSync: true, memberGroups: true });
+  t.after(() => env.running.close());
+  const { g, ben, phones } = await trio(env);
+  // as a row from before every new device needed its person's proof
+  const file = new DatabaseSync(pushDbPath(env.db));
+  file.prepare("UPDATE push_subs SET proved = NULL WHERE member = 'm2'").run();
+  file.close();
+  const id = b64(crypto.getRandomValues(new Uint8Array(16)));
+  const viewKey = b64(crypto.getRandomValues(new Uint8Array(24)));
+  const event = await g.ana.sign({
+    v: 1,
+    group: id,
+    seq: 1,
+    prev: "",
+    ts: new Date(env.clock.t).toISOString(),
+    actor: "m1",
+    type: "genesis",
+    body: { name: "Rio Carnival", origin: ORIGIN, rp_id: RP_ID, admin_name: "Ana", passkey: g.ana.ref, view_hash: b64(await sha256(utf8(viewKey))), invites: [{ name: "Ben", invite_key: await pub(newSeed()), pkh: await pkhOf(ben.passkey.spki) }] },
+  } as UnsignedEvent);
+  assert.equal((await api(env, "/api/groups", { method: "POST", json: { event, view_key: viewKey } })).status, 201);
+  await settled(env);
+  assert.equal(to(env, phones.ben).length, 0);
 });

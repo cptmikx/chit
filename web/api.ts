@@ -451,6 +451,46 @@ export class HaveTabError extends Error {
 }
 
 /** Every tab of the person a device token stands for (GET /my-tabs). null: this server doesn't offer it. */
+/** A group whose first entry added this person by their passkey (MEMBER_GROUPS), not joined or declined yet. */
+export interface AddedInvite {
+  group: string;
+  view_key: string;
+  name: string;
+  by: string;
+  member: string;
+  as: string;
+}
+
+/** The groups that added the person this device proved to be (`token`, in `group`): GET /my-invites. null: no
+ * answer (offline, the switch off, an older server): the caller keeps what it had. */
+export async function myInvites(group: string, viewKey: string, token: string): Promise<AddedInvite[] | null> {
+  let res: Response;
+  try {
+    res = await fetch(`/api/g/${encodeURIComponent(group)}/my-invites`, { cache: "no-store", headers: { "x-view-key": viewKey, "x-tick-token": token } });
+  } catch {
+    return null;
+  }
+  if (!res.ok) return null;
+  const b = (await res.json().catch(() => null)) as { invites?: unknown } | null;
+  if (!b || !Array.isArray(b.invites)) return null;
+  const str = (x: unknown): x is string => typeof x === "string" && x.length > 0 && x.length <= 200;
+  return b.invites.filter((x): x is AddedInvite => !!x && typeof x === "object" && ["group", "view_key", "name", "by", "member", "as"].every((k) => str((x as Record<string, unknown>)[k])));
+}
+
+/** Decline an invite: off the person's start page on every device. Whether the server took it. */
+export async function declineInvite(group: string, viewKey: string, token: string, invited: string): Promise<boolean> {
+  try {
+    const res = await fetch(`/api/g/${encodeURIComponent(group)}/my-invites/decline`, {
+      method: "POST",
+      headers: { "x-view-key": viewKey, "x-tick-token": token, "content-type": "application/json" },
+      body: JSON.stringify({ group: invited }),
+    });
+    return res.ok;
+  } catch {
+    return false;
+  }
+}
+
 export async function myTabs(group: string, viewKey: string, token: string): Promise<{ member: string; tabs: MyTab[] } | null> {
   let res: Response;
   try {

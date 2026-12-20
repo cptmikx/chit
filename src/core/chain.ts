@@ -269,10 +269,16 @@ function checkBody(type: string, body: unknown, ts: string): void {
         }
         const names = new Set([nameKey(o.admin_name as string)]);
         const keys = new Set<string>();
+        const pkhs = new Set<string>();
         list.forEach((x: unknown, i: number) => {
-          const v = fields(x, ["name", "invite_key"], [], `invites[${i}]`);
+          const v = fields(x, ["name", "invite_key"], ["pkh"], `invites[${i}]`);
           name(v.name, `invites[${i}].name`);
           bytes(v.invite_key, `invites[${i}].invite_key`, 32);
+          if (v.pkh !== undefined) {
+            bytes(v.pkh, `invites[${i}].pkh`, 32);
+            if (pkhs.has(v.pkh as string)) fail("duplicate", `invites[${i}]: this passkey is invited twice`);
+            pkhs.add(v.pkh as string);
+          }
           const key = nameKey(v.name as string);
           if (names.has(key)) fail("duplicate", `invites[${i}]: there is already someone called ${q(v.name)}`);
           names.add(key);
@@ -290,10 +296,11 @@ function checkBody(type: string, body: unknown, ts: string): void {
       return;
     }
     case "join": {
-      const o = fields(body, ["member", "passkey", "invite_sig"], ["session"], "join");
+      // invite_sig: the join link's proof; left out only by the passkey a genesis invite names (checked in the fold)
+      const o = fields(body, ["member", "passkey"], ["invite_sig", "session"], "join");
       memberId(o.member, "member");
       passkeyRef(o.passkey, "passkey");
-      bytes(o.invite_sig, "invite_sig", 64);
+      if (o.invite_sig !== undefined) bytes(o.invite_sig, "invite_sig", 64);
       if (o.session !== undefined) grant(o.session, ts, "session");
       return;
     }
@@ -589,10 +596,14 @@ async function applyGenesis(e: SignedEvent): Promise<State> {
   if (b.tab && b.session && b.session.key === b.tab.invite_key) fail("duplicate", "the invite key is the session key");
   if (b.tab?.from && b.tab.from.group === e.group) fail("bad_target", "a tab cannot start fresh from itself");
   if (b.invites && b.session && b.invites.some((i) => i.invite_key === b.session!.key)) fail("duplicate", "an invite key is the session key");
+  if (b.invites?.some((i) => i.pkh !== undefined)) {
+    const admin = await pkh(b.passkey.spki);
+    if (b.invites.some((i) => i.pkh === admin)) fail("duplicate", "an invite names the admin's own passkey");
+  }
   const hash = await hashOf(e);
   // a tab invites the other person at once: m2, invited by the genesis (seq 1), not joined yet; a group that names
   // people in its genesis (`invites`) likewise, m2, m3, ... in order
-  const invited = b.tab ? [{ name: b.tab.name, invite_key: b.tab.invite_key }] : (b.invites ?? []);
+  const invited: Array<{ name: string; invite_key: B64; pkh?: B64 }> = b.tab ? [{ name: b.tab.name, invite_key: b.tab.invite_key }] : (b.invites ?? []);
   const other: Member[] = invited.map((x, i) => ({
     id: `m${i + 2}`,
     name: x.name,
@@ -626,7 +637,7 @@ async function applyGenesis(e: SignedEvent): Promise<State> {
       ...other,
     ],
     sessions: b.session ? [{ ...b.session, member: "m1", granted_seq: 1, revoked_seq: null }] : [],
-    invites: invited.map((x, i) => ({ member: `m${i + 2}`, invite_key: x.invite_key, seq: 1, used_seq: null })),
+    invites: invited.map((x, i) => ({ member: `m${i + 2}`, invite_key: x.invite_key, ...(x.pkh !== undefined ? { pkh: x.pkh } : {}), seq: 1, used_seq: null })),
     entries: [],
     cash: [],
     assumptions: [],
@@ -720,8 +731,15 @@ export async function applyEvent(state: State | null, input: SignedEvent): Promi
       const invite = state.invites.find((i) => i.member === b.member && i.used_seq === null);
       if (!invite) fail("duplicate", `there is no unused invite for ${b.member}`);
       const p = await pkh(b.passkey.spki);
-      const ok = await holds(() => ed25519Verify(unb64(invite.invite_key), unb64(b.invite_sig), joinMessage(e.group, b.member, p)));
-      if (!ok) fail("bad_sig", "invite_sig does not verify with the invite key");
+      // the passkey the genesis named (someone the creator already shares a group with) joins by its own signature
+      // alone; any other passkey needs the join link's proof, as ever
+      const named = invite.pkh !== undefined && invite.pkh === p;
+      if (b.invite_sig === undefined) {
+        if (!named) fail("not_authorised", "a join needs the join link's proof (invite_sig), unless the invite names this passkey");
+      } else {
+        const ok = await holds(() => ed25519Verify(unb64(invite.invite_key), unb64(b.invite_sig!), joinMessage(e.group, b.member, p)));
+        if (!ok) fail("bad_sig", "invite_sig does not verify with the invite key");
+      }
       if (state.members.some((m) => m.passkey !== null && (m.passkey.cred === b.passkey.cred || m.pkh === p))) {
         fail("duplicate", "this passkey already belongs to a member");
       }

@@ -10,7 +10,7 @@
 // and a faked rate source (no network): the add form, Mark paid and a stalled source (steps r0-r5). Then tabs, two
 // people and no group, on a third server with TAB_WRITES and MEMBER_TABS on (scripts/e2e-tabs.ts, steps t0-t10;
 // E2E_ONLY=tabs runs only those). Then a group with people, started from the assistant, on a fourth server with
-// MEMBER_GROUPS on (scripts/e2e-groups.ts, steps g0-g8; E2E_ONLY=groups runs only those).
+// MEMBER_GROUPS on (scripts/e2e-groups.ts, steps g0-g10; E2E_ONLY=groups runs only those).
 // Everything temporary (DB, Chrome profile) lives in one temp folder that is deleted at the end, pass or fail.
 import { execFileSync, spawn, type ChildProcess } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";

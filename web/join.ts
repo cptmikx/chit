@@ -20,7 +20,7 @@ import { messageView } from "./home.ts";
 
 const SESSION_DAYS = 90;
 
-export async function renderJoin(root: HTMLElement, r: { group: string; viewKey: string; member: string; inviteSeed: string; link?: string }): Promise<void> {
+export async function renderJoin(root: HTMLElement, r: { group: string; viewKey: string; member: string; inviteSeed?: string; link?: string }): Promise<void> {
   replaceKids(root, h("p", "loading", h("span", "spinner", ""), "Loading the invite…"));
 
   if (!(await ed25519Supported())) {
@@ -28,10 +28,14 @@ export async function renderJoin(root: HTMLElement, r: { group: string; viewKey:
     return;
   }
 
-  let seed: Uint8Array;
+  // no seed: an invite that names this person's passkey (MEMBER_GROUPS: added by someone they share a group with),
+  // opened from their start page; only that passkey can sign the join
+  let seed: Uint8Array | null = null;
   try {
-    seed = unb64(r.inviteSeed);
-    if (seed.length !== 32) throw new Error("bad length");
+    if (r.inviteSeed !== undefined) {
+      seed = unb64(r.inviteSeed);
+      if (seed.length !== 32) throw new Error("bad length");
+    }
   } catch {
     messageView(root, "This join link is damaged", "Ask for the link again and open all of it.");
     return;
@@ -78,8 +82,27 @@ export async function renderJoin(root: HTMLElement, r: { group: string; viewKey:
     return;
   }
   const invite = st0.invites.find((i) => i.member === member.id && i.used_seq === null);
-  const pub = b64(await ed25519PublicKey(seed));
-  if (!invite || invite.invite_key !== pub) {
+  const admin = st0.members.find((m) => m.id === "m1")?.name ?? "them";
+  // added by passkey: that passkey, from this phone's records (one Face ID); none here: the plain way to go on
+  let named: MyPasskey | null = null;
+  if (!seed) {
+    if (!invite?.pkh) {
+      messageView(root, "This invite needs its join link", `Ask ${admin} for your join link to ${st0.name}.`);
+      return;
+    }
+    for (const p of await myPasskeys()) {
+      if ((await pkhOf(p.passkey.spki)) === invite.pkh) {
+        named = p;
+        break;
+      }
+    }
+    if (!named) {
+      messageView(root, "Open this on your own phone", `${admin} added you by the passkey you use in Chit, and Chit can't find it on this phone. Open Chit on the phone you use it on, or ask ${admin} for a join link.`);
+      return;
+    }
+  }
+  const pub = seed ? b64(await ed25519PublicKey(seed)) : "";
+  if (!invite || (seed && invite.invite_key !== pub)) {
     // the admin made a new join link for this person (the lost-link case): this one stopped working then
     const replaced = st0.invites.some((i) => i.member === member.id && i.invite_key === pub && i.used_seq !== null);
     messageView(
@@ -99,9 +122,13 @@ export async function renderJoin(root: HTMLElement, r: { group: string; viewKey:
   // passkey, only if this phone holds that link as this person's own; never another one. A tab lets Claude in after
   // joining, in its own step, as before; and with the switch off the link is a plain invite
   const asked = r.link && !isTab && (await getConfig()).member_groups ? r.link : undefined;
-  const mine = isTab || asked ? await myPasskeys() : [];
+  const mine = named ? [named] : isTab || asked ? await myPasskeys() : [];
   let claude: { by: MyPasskey; link: MyLink } | null = null;
-  if (asked) {
+  if (named && !asked) {
+    // added by passkey: the person's own longest-running Claude link comes in with the join (ticked, said first)
+    const l = (await within(linksOfPasskey(named.passkey.cred), 6_000, []))[0];
+    if (l && l.expires > new Date().toISOString()) claude = { by: named, link: l };
+  } else if (asked) {
     const now = new Date().toISOString();
     for (const p of mine) {
       const l = (await within(linksOfPasskey(p.passkey.cred), 6_000, [])).find((x) => x.key === asked && x.expires > now);
@@ -111,11 +138,12 @@ export async function renderJoin(root: HTMLElement, r: { group: string; viewKey:
       }
     }
   }
-  const reuse: MyPasskey | undefined = claude?.by ?? (isTab ? mine[0] : undefined);
+  const reuse: MyPasskey | undefined = named ?? claude?.by ?? (isTab ? mine[0] : undefined);
   const label = reuse ? "Join with my passkey" : "Join";
   const btn = button(label, "btn primary big", "key");
   if (problem) btn.disabled = true;
-  const fresh = reuse ? button("Use a new passkey instead", "linkish small") : null;
+  // added by passkey: only that passkey can join this way (a new one needs the join link)
+  const fresh = reuse && !named ? button("Use a new passkey instead", "linkish small") : null;
   const box = h("input", { attrs: { type: "checkbox", id: "join-claude" } });
   box.checked = true;
   const claudeRow = claude ? h("label", { class: "check tab-claude-opt", attrs: { for: "join-claude" } }, box, h("span", null, h("b", null, "Claude can log here too"), h("small", null, isTab ? CLAUDE_GROUP.replace("group", "tab") : CLAUDE_GROUP))) : null;
@@ -157,7 +185,7 @@ export async function renderJoin(root: HTMLElement, r: { group: string; viewKey:
           }
           setLabel(btn, "Sign your join with your passkey");
         }
-        if (!inviteSig) {
+        if (!inviteSig && seed) {
           const pkh = await pkhOf(pk.spki);
           inviteSig = b64(await ed25519Sign(seed, joinMessage(r.group, member.id, pkh)));
         }
@@ -189,7 +217,8 @@ export async function renderJoin(root: HTMLElement, r: { group: string; viewKey:
             body: {
               member: member.id,
               passkey: pk,
-              invite_sig: inviteSig,
+              // none when the invite names this very passkey: its own signature is the proof
+              ...(inviteSig ? { invite_sig: inviteSig } : {}),
               ...(bring
                 ? { session: { key: bring.key, label: bring.label, expires: bring.expires } }
                 : isTab
@@ -241,10 +270,10 @@ export async function renderJoin(root: HTMLElement, r: { group: string; viewKey:
         history.replaceState(null, "", dash.slice(location.origin.length));
         // the Claude link that asked came in with the join (or with a try whose answer was lost): nothing to paste
         const came = (was?.type === "join" ? (was.body.session?.key ?? null) : bring?.key ?? null);
-        if (came && came === r.link) {
+        if (came && (came === r.link || (named && came === bring?.key))) {
           rememberLink(came, data.state!, r.group, member.id);
           session = null;
-          await mountDashboard(root, { data, welcome: joinedWithClaude(st.name), preloaded: true });
+          await mountDashboard(root, { data, welcome: joinedWithClaude(st.name, came === r.link), preloaded: true });
           window.scrollTo(0, 0);
           return;
         }
@@ -346,12 +375,13 @@ export async function renderJoin(root: HTMLElement, r: { group: string; viewKey:
   );
 }
 
-/** After a join that brought the person's own Claude link (chit_join): nothing to paste, back to Claude. */
-function joinedWithClaude(group: string): HTMLElement {
+/** After a join that brought the person's own Claude link (chit_join, or added by passkey): nothing to paste. `asked`:
+ * Claude sent them here, so back to it. */
+function joinedWithClaude(group: string, asked: boolean): HTMLElement {
   return h(
     "section",
     { class: "welcome gs-links", attrs: { "aria-labelledby": "joined-title" } },
     h("h2", { class: "welcome-title", attrs: { id: "joined-title" } }, `You're in ${group}`),
-    h("p", "tab-claude-in", icon("check", "icon sm"), h("span", null, "Claude can log here now. Go back to it and say “done”.")),
+    h("p", "tab-claude-in", icon("check", "icon sm"), h("span", null, asked ? "Claude can log here now. Go back to it and say “done”." : "Claude can log here now, with the link you already use.")),
   );
 }

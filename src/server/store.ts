@@ -254,6 +254,12 @@ export interface TabCaps {
 
 /** The pkh a genesis or join brings into its group (b64url sha256 of the passkey's SPKI), worked out synchronously
  * (the index is filled inside a transaction). Only an index: eligibility is decided by folding the record. */
+/** The people a genesis named by passkey (MEMBER_GROUPS), with their member ids: m2, m3, ... in order. */
+function namedInvitesOf(e: SignedEvent): Array<{ pkh: B64; member: MemberId }> {
+  if (e.type !== "genesis" || !Array.isArray(e.body.invites)) return [];
+  return e.body.invites.flatMap((x, i) => (typeof x.pkh === "string" ? [{ pkh: x.pkh, member: `m${i + 2}` }] : []));
+}
+
 export function memberPkhOf(e: SignedEvent): B64 | null {
   if (e.type !== "genesis" && e.type !== "join") return null;
   const spki = (e.body as { passkey?: { spki?: unknown } }).passkey?.spki;
@@ -408,6 +414,8 @@ export class Store {
       db.exec(`
         CREATE TABLE IF NOT EXISTS group_starts (pkh TEXT NOT NULL, group_id TEXT NOT NULL, created_at INTEGER NOT NULL, source_group TEXT NOT NULL, source_seq INTEGER NOT NULL);
         CREATE INDEX IF NOT EXISTS group_starts_at ON group_starts (created_at);
+        CREATE TABLE IF NOT EXISTS group_invites (pkh TEXT NOT NULL, group_id TEXT NOT NULL, member TEXT NOT NULL, PRIMARY KEY (pkh, group_id));
+        CREATE TABLE IF NOT EXISTS invite_declines (pkh TEXT NOT NULL, group_id TEXT NOT NULL, at INTEGER NOT NULL, PRIMARY KEY (pkh, group_id));
       `);
     }
     // CHAIN_LOOKUP: the lookups' findings, made only with the switch on (a server without it keeps exactly its tables)
@@ -467,6 +475,11 @@ export class Store {
     // a fresh start: which tab continues which closed one (also rebuilt from the events at every boot)
     const from = pkh && this.tabTables ? tabFromOf(event) : null;
     if (from) this.db.prepare("INSERT OR IGNORE INTO tab_successors (source_group, group_id, pkh) VALUES (?, ?, ?)").run(from.group, group, pkh);
+    // MEMBER_GROUPS: whose passkey a genesis named (someone the creator shares a group with), for their start page; an
+    // index, rebuilt from the events at every boot; the record decides
+    if (this.groupTables) {
+      for (const x of namedInvitesOf(event)) this.db.prepare("INSERT OR IGNORE INTO group_invites (pkh, group_id, member) VALUES (?, ?, ?)").run(x.pkh, group, x.member);
+    }
     const keys = sessionKeysOf(event);
     if (!keys.length) return;
     const first = this.db.prepare("INSERT OR IGNORE INTO sessions (key, group_id) VALUES (?, ?)");
@@ -854,6 +867,93 @@ export class Store {
     return out;
   }
 
+  /**
+   * Each passkey a new group's genesis names (added without a join link) must be a joined, not removed member of a group
+   * here (not a tab) that the creator (`pkh`) is a joined, not removed member of too, decided on the states folded so
+   * far. Else nothing is made: a creator can't put an invite on the start page of someone they share no group with.
+   */
+  private sharedNow(state: State, pkh: B64): void {
+    const mine = this.groupsOfPkh(pkh)
+      .map((g) => this.facts.get(g)?.state)
+      .filter((st): st is State => !!st && !st.tab && st.members.some((m) => m.pkh === pkh && m.joined_seq !== null && m.removed_seq === null));
+    for (const inv of state.invites) {
+      if (inv.pkh === undefined) continue;
+      const shared = mine.some((st) => st.members.some((m) => m.pkh === inv.pkh && m.joined_seq !== null && m.removed_seq === null));
+      const who = state.members.find((m) => m.id === inv.member)?.name ?? inv.member;
+      if (!shared) throw new ChainError("not_authorised", `${who} can't be added without a link: you share no group with them here. Send them a join link instead.`);
+    }
+  }
+
+  /**
+   * The groups whose first entry named this passkey and that it hasn't joined, declined or been taken out of: for the
+   * person's start page ("Ana added you to Rio Carnival"), with the view key, as GET /my-tabs gives a person's tabs.
+   * Decided by folding each record now; the index only names candidates.
+   */
+  async invitesFor(pkh: B64): Promise<Array<{ group: string; view_key: string; name: string; by: string; member: MemberId; as: string }>> {
+    if (!this.groupTables) return [];
+    const rows = this.db.prepare("SELECT group_id, member FROM group_invites WHERE pkh = ? AND group_id NOT IN (SELECT group_id FROM invite_declines WHERE pkh = ?) ORDER BY rowid").all(pkh, pkh) as Array<{ group_id: string; member: string }>;
+    const out: Array<{ group: string; view_key: string; name: string; by: string; member: MemberId; as: string }> = [];
+    for (const r of rows) {
+      let st: State;
+      try {
+        st = await this.rights(r.group_id);
+      } catch {
+        continue;
+      }
+      const open = st.invites.find((i) => i.member === r.member && i.pkh === pkh && i.used_seq === null);
+      const m = st.members.find((x) => x.id === r.member);
+      const viewKey = this.viewKeyOf(r.group_id);
+      if (!open || !m || m.joined_seq !== null || m.removed_seq !== null || !viewKey) continue;
+      // in it already as someone else (they joined by a link under another name): this invite can't be used
+      if (st.members.some((x) => x.pkh === pkh && x.joined_seq !== null && x.removed_seq === null)) continue;
+      out.push({ group: r.group_id, view_key: viewKey, name: st.name, by: st.members.find((x) => x.id === "m1")?.name ?? "", member: m.id, as: m.name });
+    }
+    return out;
+  }
+
+  /**
+   * The people this passkey can add with no join link, by name (nameKey): joined, not removed members of the groups here
+   * (not tabs) it is a joined, not removed member of, each with the passkeys answering to that name across them (two:
+   * a link, never a guess). The page decides the same from the records on the person's phone.
+   */
+  async sharedPeople(pkh: B64): Promise<Map<string, Set<B64>>> {
+    const found = new Map<string, Set<B64>>();
+    for (const group of this.groupsOfPkh(pkh)) {
+      const st = await this.rights(group).catch(() => undefined);
+      if (!st || st.tab || !st.members.some((m) => m.pkh === pkh && m.joined_seq !== null && m.removed_seq === null)) continue;
+      for (const m of st.members) {
+        if (m.pkh === null || m.pkh === pkh || m.joined_seq === null || m.removed_seq !== null) continue;
+        const key = nameKey(m.name);
+        found.set(key, (found.get(key) ?? new Set<B64>()).add(m.pkh));
+      }
+    }
+    return found;
+  }
+
+  /** Whether this passkey declined its invite to `group` (a message about it is then not sent). */
+  declined(pkh: B64, group: string): boolean {
+    if (!this.groupTables) return false;
+    return !!this.db.prepare("SELECT 1 FROM invite_declines WHERE pkh = ? AND group_id = ?").get(pkh, group);
+  }
+
+  /** Decline an invite by passkey: it leaves the person's start page on every device. Only an invite naming them. */
+  async decline(pkh: B64, group: string): Promise<boolean> {
+    if (!(await this.invitesFor(pkh)).some((i) => i.group === group)) return false;
+    this.db.prepare("INSERT OR IGNORE INTO invite_declines (pkh, group_id, at) VALUES (?, ?, ?)").run(pkh, group, Date.now());
+    return true;
+  }
+
+  /** Where this passkey is a joined, not removed member now (folded): for its devices' notifications. */
+  async membersOfPkh(pkh: B64): Promise<Array<{ group: string; member: MemberId }>> {
+    const out: Array<{ group: string; member: MemberId }> = [];
+    for (const group of this.groupsOfPkh(pkh)) {
+      const st = await this.rights(group).catch(() => undefined);
+      const m = st?.members.find((x) => x.pkh === pkh && x.joined_seq !== null && x.removed_seq === null);
+      if (m) out.push({ group, member: m.id });
+    }
+    return out;
+  }
+
   /** Who started a closed tab fresh (their member id in it), or null: never which tab, nor its link. */
   async continuedBy(group: string): Promise<MemberId | null> {
     if (!this.tabTables) return null;
@@ -1053,6 +1153,13 @@ export class Store {
       // themselves (one passkey check for both); anything else keeps the rule as it was
       const coverage = isTab || own ? state : undefined;
       await this.checkSessionKeys(group, genesis, undefined, coverage);
+      // MEMBER_GROUPS: a person added by their passkey (no join link) is someone the creator shares a group with here
+      const named = state.invites.filter((i) => i.pkh !== undefined);
+      if (named.length) {
+        if (!this.groupTables) throw new ChainError("bad_shape", "adding people by their passkey isn't switched on on this server");
+        for (const g of this.groupsOfPkh(pkh)) await this.rights(g).catch(() => undefined);
+        this.sharedNow(state, pkh);
+      }
       const json = canonical(genesis);
       const once = !!own?.once && isTab && !from;
       if (once) await this.tabsOf(pkh); // folds them; decided below
@@ -1060,6 +1167,7 @@ export class Store {
         // decided here, with no await before the commit: a revoke, the same key taken elsewhere, or a start on another
         // device that got in since the checks above counts
         this.sessionKeysNow(group, genesis, false, coverage);
+        if (named.length) this.sharedNow(state, pkh);
         // the page that started it didn't know of one with this friend (another browser's): that one, not a second
         if (once) {
           const key = nameKey(state.members[1]!.name);

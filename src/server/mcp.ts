@@ -339,6 +339,8 @@ export interface McpContext {
   multi?: { name: string; assumed: boolean; tab?: { other: string } };
   /** MEMBER_GROUPS: chit_start_group is offered (chit_invite says so) */
   memberGroups?: boolean;
+  /** MEMBER_GROUPS with TICK_SYNC: people the person shares a group with are added by their passkey (no join link) */
+  addByPasskey?: boolean;
 }
 
 /** One group a connector link works in now (its session there is active, its member not removed). */

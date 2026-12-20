@@ -590,8 +590,10 @@ one are refused. Details, caps and the link rules: `docs/DESIGN.md`, "Tabs".
 **Groups people start** (`MEMBER_GROUPS`, off unless set to `on`): "Make a group for Rio Carnival with Ben, Cy, Dana
 and Eli" gives a link (`chit_start_group`); one Face ID, with the passkey the person already uses in a group here, makes
 the group, invites the four and brings in the Claude link that asked, so the assistant can log in it at once, before
-anyone joins. With it off, a stored one still reads and takes entries; only starting one is refused. Details:
-`docs/DESIGN.md`, "Groups people start".
+anyone joins. Someone the person already shares a group with (and `TICK_SYNC` on) needs no link: the first entry
+names their passkey, the invite waits on their start page, and only that passkey's own signature joins them. With it
+off, a stored one still reads and takes entries; only starting one is refused. Details: `docs/DESIGN.md`, "Groups
+people start".
 
 ## 8. Storage and limits
 
@@ -624,7 +626,7 @@ HTTP routes:
 | `POST /api/g/<group>/events` | `x-view-key` | one passkey-signed event (`link_proof` for link reuse); connector-signed events must go through the connector |
 | `GET /api/rates`, `GET /api/rates?day=YYYY-MM-DD`, `GET /api/config` | none | the latest market table, or that day's (or 404); the feature switches, `auto_rate` and `market` |
 | `POST /api/link-info` | Bearer seed | `{label, expires}` of a link, only with `LINK_REUSE` |
-| `/api/g/<group>/push`, `/ticks`, `/my-tabs`, `/onchain`, `/continued` | `x-view-key` (ticks and my-tabs: a device token too; a new device for notifications: the person's own proof) | notifications, synced ticks, a person's tabs, payments found on chain, a closed tab started fresh ([DESIGN.md](DESIGN.md)) |
+| `/api/g/<group>/push`, `/ticks`, `/my-tabs`, `/my-invites`, `/onchain`, `/continued` | `x-view-key` (ticks, my-tabs and my-invites: a device token too; a new device for notifications: the person's own proof) | notifications, synced ticks, a person's tabs, the groups that added a person by their passkey (`MEMBER_GROUPS` with `TICK_SYNC`), payments found on chain, a closed tab started fresh ([DESIGN.md](DESIGN.md)) |
 | `/mcp/<seed>` or `/mcp` + Bearer | the seed | the connector |
 
 Secrets are compared as `sha256` digests with `timingSafeEqual`. Logs carry a route name, status and timing, never a

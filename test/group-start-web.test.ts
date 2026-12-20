@@ -3,8 +3,8 @@
 // people: Ana, Ben, Cy, Dana, Eli.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { allText, checkPeople, cleanName, oneText, startTag } from "../web/group-start-view.ts";
-import { parseRoute, START_GROUP_PEOPLE } from "../web/links.ts";
+import { allText, andText, checkPeople, cleanName, oneText, sharedPkh, startTag } from "../web/group-start-view.ts";
+import { joinUrl, namedJoinUrl, parseRoute, START_GROUP_PEOPLE } from "../web/links.ts";
 import { MAX_GENESIS_INVITES } from "../src/core/chain.ts";
 
 const KEY = "A".repeat(43);
@@ -70,4 +70,26 @@ test("the tag of a start link: the same link the same tag (any letter case), any
   assert.notEqual(startTag("Rio Carnival", ["Ben", "Cy"], undefined), a);
   assert.match(a, /^s[0-9a-z]+$/);
   assert.equal(a.includes(KEY), false, "not the link itself");
+});
+
+test("added by passkey: one passkey under a name adds them, two (or none) give a link; the seedless join route", () => {
+  const shared = new Map([
+    ["ben", new Set(["pkhBen"])],
+    ["cy", new Set(["pkhCy1", "pkhCy2"])],
+  ]);
+  assert.equal(sharedPkh(shared, "BEN"), "pkhBen");
+  assert.equal(sharedPkh(shared, "Cy"), null, "two people called Cy: a link, never a guess");
+  assert.equal(sharedPkh(shared, "Dana"), null);
+  assert.deepEqual([andText([]), andText(["Ben"]), andText(["Ben", "Cy"]), andText(["Ben", "Cy", "Dana"])], ["", "Ben", "Ben and Cy", "Ben, Cy and Dana"]);
+  const g = "AAAAAAAAAAAAAAAAAAAAAA";
+  const named = namedJoinUrl("https://chit.example", g, "viewkey_123", "m2");
+  const u = new URL(named);
+  assert.deepEqual(parseRoute(u.pathname, u.hash), { kind: "joinNamed", group: g, viewKey: "viewkey_123", member: "m2" });
+  // the usual join link stays what it was; a damaged one stays damaged
+  const usual = new URL(joinUrl("https://chit.example", g, "viewkey_123", "m2", "seed"));
+  assert.equal(parseRoute(usual.pathname, usual.hash).kind, "join");
+  assert.equal(parseRoute(u.pathname, "#viewkey_123.x2&added").kind, "broken");
+  assert.equal(parseRoute(u.pathname, "#.m2&added").kind, "broken");
+  // a join link cut short (no seed, no mark) is still a broken link, never this
+  assert.equal(parseRoute(u.pathname, "#viewkey_123.m2").kind, "broken");
 });

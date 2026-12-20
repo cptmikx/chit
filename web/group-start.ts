@@ -11,12 +11,12 @@ import { GroupData, describeError } from "./groupdata.ts";
 import { dashboardUrl, joinUrl } from "./links.ts";
 import { within } from "./localcopy.ts";
 import { ED25519_MISSING, ed25519Supported, newEd25519Key, passkeyErrorMessage, passkeyProblem, randomB64, rememberLink, signWithPasskey } from "./passkey.ts";
-import { forgetGroup, loadGroup, saveGroup } from "./store.ts";
+import { forgetGroup, listAll, loadGroup, saveGroup } from "./store.ts";
 import { avatar } from "./render.ts";
 import { mountDashboard } from "./dashboard.ts";
 import { messageView } from "./home.ts";
 import { linksOfPasskey, myPasskeys, type MyLink, type MyPasskey } from "./tab.ts";
-import { allText, checkPeople, oneText, startTag } from "./group-start-view.ts";
+import { allText, andText, checkPeople, oneText, sharedPkh, startTag } from "./group-start-view.ts";
 
 /** a signed genesis older than this is signed again (the server wants ts within 10 minutes) */
 const RESIGN_MS = 8 * 60_000;
@@ -54,6 +54,48 @@ function forgetStarted(tag: string): void {
     // nothing kept, nothing to forget
   }
 }
+
+/**
+ * The people this passkey can add with no join link, by name (nameKey) with their passkeys (pkh): joined, not removed
+ * members of the groups on this phone (not tabs) that `cred` is a joined, not removed member of. Two passkeys under one
+ * name: a link, never a guess. The server decides the same over its records and checks it again (src/server/store.ts
+ * sharedPeople, sharedNow).
+ */
+export async function sharedOnPhone(cred: B64): Promise<Shared> {
+  const found = new Map<string, Set<B64>>();
+  const where = new Map<B64, string>();
+  await Promise.all(
+    listAll()
+      .filter((g) => g.store.me?.cred === cred && !g.store.tab)
+      .map(async (g) => {
+        const data = new GroupData(g.group, g.viewKey);
+        data.known = true;
+        try {
+          await data.loadAll();
+        } catch {
+          return; // can't be read now: its people get a link
+        }
+        const st = data.state;
+        if (!st || !data.ok || st.tab) return;
+        const me = st.members.find((m) => m.id === g.store.me!.member && m.passkey?.cred === cred && m.joined_seq !== null && m.removed_seq === null);
+        if (!me?.pkh) return;
+        for (const m of st.members) {
+          if (m.pkh === null || m.pkh === me.pkh || m.joined_seq === null || m.removed_seq !== null) continue;
+          const key = nameKey(m.name);
+          found.set(key, (found.get(key) ?? new Set<B64>()).add(m.pkh));
+          if (!where.has(m.pkh)) where.set(m.pkh, st.name);
+        }
+      }),
+  );
+  return { names: found, where };
+}
+
+/** Who this passkey can add with no link (by name), and a group each shares with it (said beside the name). */
+interface Shared {
+  names: Map<string, Set<B64>>;
+  where: Map<B64, string>;
+}
+const NONE: Shared = { names: new Map(), where: new Map() };
 
 /** Whether the server has this group: true, false (it answered: no such group), null (no answer). */
 async function exists(group: string, viewKey: string): Promise<boolean | null> {
@@ -137,7 +179,16 @@ export async function renderStartGroup(root: HTMLElement, r: { name: string; wit
   // the Claude links each person on this phone has; the link that asked says which of them this is about
   const names = [...new Map(usable.map((p) => [p.passkey.cred, p])).values()];
   const links = new Map<B64, MyLink[]>();
-  await Promise.all(names.map(async (p) => links.set(p.passkey.cred, await within(linksOfPasskey(p.passkey.cred), LINKS_MS, []))));
+  // and, with TICK_SYNC (where an invite can wait on their start page), who each can add with no link
+  const shared = new Map<B64, Shared>();
+  const byPasskey = cfg.tick_sync;
+  await Promise.all(
+    names.map(async (p) => {
+      const [l, sh] = await Promise.all([within(linksOfPasskey(p.passkey.cred), LINKS_MS, []), byPasskey ? within(sharedOnPhone(p.passkey.cred), LINKS_MS, NONE) : NONE]);
+      links.set(p.passkey.cred, l);
+      shared.set(p.passkey.cred, sh);
+    }),
+  );
   const asking = r.link ? names.findIndex((p) => links.get(p.passkey.cred)!.some((l) => l.key === r.link)) : -1;
   const who = names.length > 1 ? h("select", { class: "select", attrs: { id: "gs-me" } }, ...names.map((p, i) => h("option", { attrs: { value: String(i) } }, `${p.name} (as in ${p.groupName})`))) : null;
   if (who && asking >= 0) who.value = String(asking);
@@ -176,6 +227,23 @@ export async function renderStartGroup(root: HTMLElement, r: { name: string; wit
     countEl.textContent = n ? ` (${n})` : "";
   };
   list.addEventListener("input", count);
+  // who is added with no link (someone this person is in a group with here), said before the tap
+  const addedLine = h("p", { class: "muted small gs-added", attrs: { "aria-live": "polite" } });
+  const showAdded = () => {
+    const mine = shared.get(pick().passkey.cred) ?? NONE;
+    // with a group they share, so "Ben" meant as a new friend is seen before the tap; renamed, they get a link
+    const names = rows
+      .map((x) => x.value.trim())
+      .flatMap((n) => {
+        const pkh = n ? sharedPkh(mine.names, n) : null;
+        return pkh ? [`${n} (${mine.where.get(pkh) ?? "a group of yours"})`] : [];
+      });
+    addedLine.hidden = !names.length;
+    addedLine.textContent = names.length
+      ? `${andText(names)} ${names.length > 1 ? "are" : "is"} in a group with you here: added in Chit, no link needed. They join from their Chit start page. Someone else of that name? Change the name a little and they get a link.`
+      : "";
+  };
+  list.addEventListener("input", showAdded);
   const addBtn = h("button", { class: "linkish gs-add", attrs: { type: "button" } }, icon("plus", "icon sm"), h("span", null, "Add someone"));
   addBtn.addEventListener("click", () => addRow("", true));
   for (const n of r.with) addRow(n);
@@ -198,7 +266,9 @@ export async function renderStartGroup(root: HTMLElement, r: { name: string; wit
     replaceKids(meLine, "You are ", h("b", null, pick().name), ", its admin.");
   };
   who?.addEventListener("change", showMe);
+  who?.addEventListener("change", showAdded);
   showMe();
+  showAdded();
 
   const status = statusLine();
   const btn = button("Create with my passkey", "btn primary big", "key");
@@ -241,11 +311,14 @@ export async function renderStartGroup(root: HTMLElement, r: { name: string; wit
           const ts = new Date().toISOString();
           const offered = linkFor(p);
           const link = offered && box.checked && offered.expires > ts ? offered : null;
-          const invites: Array<{ name: string; invite_key: string }> = [];
+          const invites: Array<{ name: string; invite_key: string; pkh?: string }> = [];
+          const mine = (shared.get(p.passkey.cred) ?? NONE).names;
           for (const n of people) {
             const k = seeds.get(nameKey(n)) ?? (await newEd25519Key());
             seeds.set(nameKey(n), k);
-            invites.push({ name: n, invite_key: k.pub });
+            // someone this person is in a group with: their passkey is named, so they join from their start page
+            const pkh = sharedPkh(mine, n);
+            invites.push({ name: n, invite_key: k.pub, ...(pkh ? { pkh } : {}) });
           }
           const ev = {
             v: 1,
@@ -318,6 +391,13 @@ export async function renderStartGroup(root: HTMLElement, r: { name: string; wit
             sent.length = 0;
             lock(false);
             setLabel(btn, "Create with my passkey");
+            // someone named by their passkey isn't in a group with this person any more (they left it meanwhile): said
+            // first, so it is never taken for a dead Claude link
+            if (err instanceof ApiError && err.code === "not_authorised" && /without a link/.test(err.message)) {
+              shared.set(p.passkey.cred, NONE);
+              showAdded();
+              throw new Error(`${err.message.replace(/ Send them a join link instead\.$/, "")} Nothing was made. Tap again: everyone gets a join link.`);
+            }
             // the Claude link was revoked or ran out since this page read it (not the phone's clock): start without it
             const clock = err instanceof ApiError && /device clock/.test(err.message);
             if (was.link && err instanceof ApiError && err.status === 400 && !clock && ["not_authorised", "bad_time", "duplicate"].includes(err.code ?? "")) {
@@ -339,7 +419,7 @@ export async function renderStartGroup(root: HTMLElement, r: { name: string; wit
         data.adoptAll([signed.event], signed.state, [signed.state.head.hash]);
         const url = dashboardUrl(location.origin, ids.group, ids.viewKey);
         history.replaceState(null, "", url.slice(location.origin.length));
-        const people = signed.people.map((n, i) => ({ name: n, member: `m${i + 2}`, seed: seeds.get(nameKey(n))!.seed }));
+        const people = signed.people.map((n, i) => ({ name: n, member: `m${i + 2}`, seed: seeds.get(nameKey(n))!.seed, added: signed!.state.invites[i]?.pkh !== undefined }));
         const panel = joinLinks({ state: signed.state, group: ids.group, viewKey: ids.viewKey, people, claude: signed.link ? (signed.link.key === r.link ? "asked" : "in") : null });
         await mountDashboard(root, { data, welcome: panel, preloaded: true });
         window.scrollTo(0, 0);
@@ -363,7 +443,7 @@ export async function renderStartGroup(root: HTMLElement, r: { name: string; wit
         problem ? h("div", "banner bad", icon("warn"), h("p", null, problem)) : null,
         h("label", { class: "field", attrs: { for: "gs-name" } }, h("span", null, "Group name"), nameIn),
         who ? h("label", { class: "field", attrs: { for: "gs-me" } }, h("span", null, "You are"), h("span", "sel", who)) : meLine,
-        h("fieldset", "fs gs-who", h("legend", null, "People", countEl), list, addBtn),
+        h("fieldset", "fs gs-who", h("legend", null, "People", countEl), list, addBtn, addedLine),
         claudeRow,
         noClaude,
         btn,
@@ -398,20 +478,40 @@ async function send(title: string, text: string, sheet: boolean): Promise<"share
  * message with every name and link) when the phone can share; Copy all otherwise. The seeds are never stored: gone
  * on reload, when Members gives a new link (one Face ID) instead.
  */
-export function joinLinks(o: { state: State; group: string; viewKey: string; people: Array<{ name: string; member: string; seed: Uint8Array }>; claude: "asked" | "in" | null }): HTMLElement {
+export function joinLinks(o: { state: State; group: string; viewKey: string; people: Array<{ name: string; member: string; seed: Uint8Array; added?: boolean }>; claude: "asked" | "in" | null }): HTMLElement {
   const wrap = h("section", { class: "welcome gs-links", attrs: { "aria-labelledby": "gs-links-title" } });
-  const people = o.people.map((p) => ({ ...p, url: joinUrl(location.origin, o.group, o.viewKey, p.member, b64(p.seed)) }));
+  // added by their passkey: nothing to send (their start page has it); the link is still there, under Members
+  const added = o.people.filter((p) => p.added).map((p) => ({ ...p, url: joinUrl(location.origin, o.group, o.viewKey, p.member, b64(p.seed)) }));
+  const people = o.people.filter((p) => !p.added).map((p) => ({ ...p, url: joinUrl(location.origin, o.group, o.viewKey, p.member, b64(p.seed)) }));
   const groupName = o.state.name;
   let sentAny = false;
   wrap.append(h("h2", { class: "welcome-title", attrs: { id: "gs-links-title" } }, `${groupName} is ready`));
   if (o.claude) {
     wrap.append(h("p", "tab-claude-in", icon("check", "icon sm"), h("span", null, o.claude === "asked" ? "Claude can log here now. Go back to it and say “done”." : "Claude can log here now.")));
   }
+  if (added.length) {
+    const list = h("ul", { class: "gs-links-list gs-added-list", attrs: { "aria-label": "Added, no link needed" } });
+    for (const p of added) {
+      const av = avatar(o.state, p.member);
+      av.classList.add("invited");
+      const state = h("p", "gs-state", "Added: joins from their Chit start page");
+      // their start page shows it only on a phone that proved their passkey: a link still works for them, any phone
+      const anyway = h("button", { class: "linkish small gs-anyway", attrs: { type: "button", "aria-label": `Send ${p.name} a link instead` } }, "Send a link instead");
+      anyway.addEventListener("click", async () => {
+        const how = await send("Chit", `${oneText(groupName, p.name)}: ${p.url}`, true);
+        if (!how) return;
+        sentAny = true;
+        state.textContent = how === "shared" ? "Added, and a link shared" : "Added, and a link copied";
+      });
+      list.append(h("li", "card gs-person", av, h("div", "gs-main", h("p", "gs-name", p.name), state, anyway)));
+    }
+    wrap.append(h("p", "lede", `${andText(added.map((p) => p.name))} ${added.length > 1 ? "are" : "is"} in a group with you already: no link needed. Until they join, they are invited, not in.`), list);
+  }
   if (!people.length) {
-    wrap.append(h("p", "lede", "Invite people under Group › Members. Only your passkey can invite."));
+    if (!added.length) wrap.append(h("p", "lede", "Invite people under Group › Members. Only your passkey can invite."));
     return wrap;
   }
-  wrap.append(h("p", "lede", "Send each person their own link. Each works once."));
+  wrap.append(h("p", "lede", added.length ? "Send everyone else their own link. Each works once." : "Send each person their own link. Each works once."));
 
   // everyone at once: the share sheet when the phone has one, else the clipboard
   const canShare = typeof navigator.share === "function";

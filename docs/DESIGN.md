@@ -1151,6 +1151,62 @@ log here now." No passkey of theirs on the phone, or a link this phone can't con
 passkey, a new Claude link to paste), with one plain line saying why. With the switch off the page reads `link=` as a
 plain invite and the server refuses a join that carries a key held elsewhere, as before.
 
+**Added by passkey** (same switch, with `TICK_SYNC`). When the person names someone they already share a group with on
+this server, that person needs no join link. Fold rule (additive): a `genesis.invites[i]` may carry `pkh` (32 bytes,
+not the admin's own, none twice) next to its `invite_key`; a `join` for that member may then leave out `invite_sig`
+when the joining passkey's pkh is that `pkh` (nobody else may join without the proof; the link's proof still works,
+for a lost passkey). So nobody is ever in a group without their own passkey's signature: until they sign, they are
+invited, not in. Who counts as shared: a joined, not removed member of a non-tab group here in which the creator is a
+joined, not removed member too; one passkey under that name across those groups (two people of one name get a link,
+never a guess). The page decides from the records on the phone (`sharedOnPhone`, the passkey that signs), the tool
+from the server's records (`sharedPeople`), and the server checks every named pkh again before the commit and inside
+the transaction (`sharedNow`): someone the creator shares no group with, someone only invited or removed there, a tab:
+403-like `not_authorised` "… can't be added without a link: you share no group with them here", nothing made (the page
+says so and the next tap gives everyone a link). Without `TICK_SYNC` the server refuses a genesis that names a passkey
+(the person could never see it) and the tool says nothing of it.
+
+The invited person sees it without a link: `group_invites(pkh, group_id, member)` (an index rebuilt from the events at
+boot; the record decides) behind `GET /api/g/:g/my-invites` (view key and a device token from `TICK_SYNC`; the token
+says which passkey this device proved, as for `/my-tabs`), listing each open invite that names that very passkey with
+the group's name, who started it, the member and the view key; not one they already joined as someone else. The
+phone asks through each record it holds a proof in, one after another until one answers, and keeps the cards it had
+when none does. Their start page shows "Ana added you to Rio Carnival",
+"As Ben. Until you join, you're invited, not in.", Join and Decline. Join opens `/join/<g>#<view key>.<member>&added`
+(no seed: the `&added` mark keeps a join link cut short a broken link); the page finds the passkey whose pkh the
+invite names among this phone's records (none: "Open this on your own phone", or ask for a join link) and joins with
+it, one Face ID, bringing that passkey's longest-running Claude link in by the rule above (ticked, said first).
+Decline: `POST …/my-invites/decline {group}` takes it off their start page on every device (`invite_declines`); the record
+is untouched and the creator is not told (they see "invited" until they cancel it). With notifications on, each of the
+person's devices gets one message ("Ana added you to Rio Carnival"), only a device the person's own passkey proved
+theirs (`push_subs.proved`; rows from before the proof rule are null and get none), built at send time only while that
+invite still waits for that same passkey and wasn't declined, opening the start page, never the group's address. `chit_start_group` says which people
+are added this way and which get a link (`added`, `links` in its data); the page's panel lists the added people with
+"Added: joins from their Chit start page" and "Send a link instead" (their start page shows the invite only on a phone
+that proved their passkey; the link works for them on any phone). The form says, before the tap, who is added and from
+which group ("Ben (Patagonia) is in a group with you here…"), and that changing the name a little gives that person a
+link instead, for a new friend who shares a name with an old one. A refusal for a named passkey is said as such, never
+taken for a dead Claude link.
+
+Rollback floor: a Chit from before this build can't read a group whose first entry named a passkey, nor a join without
+`invite_sig`; with the switch off, a stored one still reads and takes entries on this build, and no new one is made.
+
+What this protects: a creator can name only passkeys of people they are in a group with (the server checks, by
+folding); a stale or replaced passkey (a new phone) is never offered the invite and can't join without the link; a
+member who left the shared group can't be named any more; another phone sees the invite only if it proved that very
+passkey. What it reveals: that the creator knows the person's passkey from a shared group (already visible to them),
+and to the invited person the new group's name and its starter. Decline is a server-side mark, not an entry: the
+creator isn't told, a known limitation. Any member who may start groups can send "X added you to …" to the people they
+share a group with, bounded by the start caps; an invite already made is not retired when the person later leaves the
+shared group (like a join link already sent: the creator can cancel it under Members).
+
+### Later: groups on different Chit servers (not built)
+
+A passkey belongs to its website (WebAuthn binds it to the origin), so a person in groups on two Chit servers has a
+passkey on each, and a connector link on each: nothing here can tell them it is the same person, and "added by
+passkey" and "join through Claude" only work within one server. Ideas, none built: name the connector after its server
+("Chit (chit.example)") so two can sit side by side in Claude; a combined view on the phone over the records of both
+(each still checked on its own); an invite that says which server it is on, plainly, before the person taps.
+
 ## The start page's numbers (`web/stats.ts`, `web/home-stats.ts`; added Dec 2026)
 
 Where a person stands across all their groups and tabs, at a glance. Two blocks around People and Groups, only where this device knows its person in some record:

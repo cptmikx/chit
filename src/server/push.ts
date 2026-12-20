@@ -298,6 +298,10 @@ export class Pusher {
       // a message about a payment found on chain (CHAIN_LOOKUP): added to a file an older server made
       const cols = this.db.prepare("PRAGMA table_info(push_outbox)").all() as Array<{ name: string }>;
       if (!cols.some((c) => c.name === "kind")) this.db.exec("ALTER TABLE push_outbox ADD COLUMN kind TEXT");
+      // MEMBER_GROUPS: whether the person's own passkey proved this device theirs (1), as every new device has had to
+      // since the proof rule; rows from before it are null and never get a message about another group
+      const subCols = this.db.prepare("PRAGMA table_info(push_subs)").all() as Array<{ name: string }>;
+      if (!subCols.some((c) => c.name === "proved")) this.db.exec("ALTER TABLE push_subs ADD COLUMN proved INTEGER");
       for (const r of this.db.prepare("SELECT DISTINCT group_id FROM push_subs").all() as Array<{ group_id: string }>) this.subscribed.add(r.group_id);
     } catch (error) {
       this.db.close();
@@ -401,7 +405,8 @@ export class Pusher {
     const here = () => this.db.prepare("SELECT id, member, p256dh, auth FROM push_subs WHERE group_id = ? AND endpoint = ?").get(group, target.url.href) as { id: number; member: string; p256dh: string; auth: string } | undefined;
     let known: ReturnType<typeof here>;
     this.storage(() => (known = here()));
-    if (!same(known)) {
+    const proving = !same(known);
+    if (proving) {
       const who = await prove();
       if (who === null) throw new PushError(401, "Turning notifications on now asks for your passkey once. Reload this page, then tap Notify me again.", "prove");
       if (who !== member) throw new PushError(403, `That passkey isn't ${m.name}'s in this group.`);
@@ -426,13 +431,14 @@ export class Pusher {
           }
           if (had.member !== member) roomFor();
           this.db.prepare("UPDATE push_subs SET member = ?, mode = ? WHERE id = ?").run(member, mode, n(had.id));
+          if (proving) this.db.prepare("UPDATE push_subs SET proved = 1 WHERE id = ?").run(n(had.id));
           return;
         }
         roomFor();
         const all = n((this.db.prepare("SELECT COUNT(*) AS c FROM push_subs WHERE group_id = ?").get(group) as { c: number }).c);
         if (all >= DEVICES_PER_GROUP) throw new PushError(409, `This group already has notifications on ${DEVICES_PER_GROUP} devices. Turn some off first.`);
         this.db
-          .prepare("INSERT INTO push_subs (group_id, member, endpoint, p256dh, auth, mode, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)")
+          .prepare("INSERT INTO push_subs (group_id, member, endpoint, p256dh, auth, mode, created_at, proved) VALUES (?, ?, ?, ?, ?, ?, ?, 1)")
           .run(group, member, url, p256dhText, authText, mode, this.now());
         // the group's first device starts at the head: nothing from before is ever announced
         if (all === 0) this.setCursor(group, state.head.seq);
@@ -480,6 +486,39 @@ export class Pusher {
    * CHAIN_LOOKUP: the payment `seq` was found on chain; one message to each device of the payee (a payment to them
    * moves their balance, so both choices take it). Whether any row was made; a busy push file drops it.
    */
+  /**
+   * MEMBER_GROUPS: `member` of the new `group` was added by their passkey (`pkh`), no join link: one message to each
+   * device they turned notifications on with, in any group they are in ("Ana added you to Rio Carnival"). A row per
+   * device, `kind` "added", the new group's id and the member's number; the words are built at send time, and only
+   * while the invite still waits for that same passkey.
+   */
+  async added(group: string, member: MemberId, pkh: string): Promise<boolean> {
+    if (this.stopping || this.closed) return false;
+    const where = await this.store.membersOfPkh(pkh);
+    let made = 0;
+    try {
+      this.tx(() => {
+        const add = this.db.prepare("INSERT INTO push_outbox (sub_id, group_id, from_seq, to_seq, created_at, attempts, next_at, kind) VALUES (?, ?, ?, ?, ?, 0, ?, 'added')");
+        const seen = new Set<string>();
+        for (const w of where) {
+          // only a device the person's own passkey proved theirs: this message is about another group
+          const subs = this.db.prepare("SELECT id, endpoint FROM push_subs WHERE group_id = ? AND member = ? AND proved = 1").all(w.group, w.member) as Array<{ id: number; endpoint: string }>;
+          for (const sub of subs) {
+            if (seen.has(sub.endpoint)) continue; // one message per device, however many groups it follows
+            seen.add(sub.endpoint);
+            const no = Number(member.slice(1));
+            add.run(n(sub.id), group, no, no, this.now(), this.now());
+            made++;
+          }
+        }
+      });
+    } catch {
+      return false;
+    }
+    if (made) this.kick();
+    return made > 0;
+  }
+
   chainFound(group: string, seq: number, payee: MemberId): boolean {
     if (this.stopping || this.closed || !this.subscribed.has(group)) return false;
     let made = 0;
@@ -655,7 +694,27 @@ export class Pusher {
     if (!live(state, sub.member)) return this.dropSub(sub);
     const several = n((this.db.prepare("SELECT COUNT(*) AS c FROM push_subs WHERE endpoint = ?").get(sub.endpoint) as { c: number }).c) > 1;
     let msg: { title: string; body: string; open: number | null; n: number } | null;
-    if (row.kind === "chain") {
+    let added: { tag: string; url: string; gname: string } | null = null;
+    if (row.kind === "added") {
+      // added to a new group by their passkey: said while that invite still waits for this subscriber's very passkey
+      const me = state.members.find((m) => m.id === sub.member);
+      let st: State | null = null;
+      try {
+        st = await this.store.state(row.group_id);
+      } catch {
+        st = null;
+      }
+      if (this.closed) return;
+      const member = `m${n(row.from_seq)}`;
+      const open = st?.invites.find((i) => i.member === member && i.used_seq === null && i.pkh !== undefined && i.pkh === me?.pkh);
+      // declined meanwhile, or already in that group as someone else: nothing to say
+      const moot = !open || !me?.pkh || this.store.declined(me.pkh, row.group_id) || !!st?.members.some((m) => m.pkh === me.pkh && m.joined_seq !== null && m.removed_seq === null);
+      const by = st?.members.find((m) => m.id === "m1")?.name ?? "Someone";
+      msg = st && open && !moot ? { title: `${by} added you to ${st.name}`, body: "Open Chit to join or decline. Until you join, you're invited, not in.", open: null, n: 1 } : null;
+      // opens the start page, where the invite waits; never the new group's own address (no view key in a message)
+      // tagged by the new group (the service worker takes chit-<group id> only), so a second one replaces it
+      if (msg && st) added = { tag: `chit-${row.group_id}`, url: "/", gname: st.name.slice(0, 80) };
+    } else if (row.kind === "chain") {
       // a payment found on chain: the words from what the lookup found, as it is now
       const found = this.chainText?.(sub.group_id, n(row.from_seq), state) ?? null;
       const where = several ? ` · ${placeName(state, sub.member).slice(0, 48)}` : "";
@@ -698,6 +757,7 @@ export class Pusher {
       group: sub.group_id,
       gname: placeName(state, sub.member).slice(0, 80),
       n: msg.n,
+      ...(added ?? {}),
     };
     const body = encryptPush(new TextEncoder().encode(JSON.stringify(payload)), unb64u(sub.p256dh), unb64u(sub.auth));
     const started = Date.now();

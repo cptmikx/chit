@@ -178,6 +178,8 @@ export interface GroupOptions {
   tabFrom?: { group: string; head: string };
   /** a group that invites these people in its genesis (m2, m3, ...; their seeds: GroupBuilder.genesisInvites) */
   invites?: string[];
+  /** with `invites`: the passkey pkh each invite names, if any (someone the creator already shares a group with) */
+  invitePkhs?: Array<string | undefined>;
 }
 
 type BodyOf<T extends EventBodyOf["type"]> = Extract<EventBodyOf, { type: T }>["body"];
@@ -213,7 +215,8 @@ export interface GroupBuilder {
   /** a confirm event signed by the member's passkey: "everything up to here is right" */
   confirm(who: { id: MemberId; passkey: TestPasskey }): Promise<SignedEvent>;
   /** join signed by a new passkey (or opts.passkey), with a 30-day session grant unless session: false */
-  join(member: MemberId, inviteSeed: Uint8Array, opts?: { passkey?: TestPasskey; session?: boolean; expiresInMs?: number }): Promise<MemberCtx>;
+  /** `inviteSeed` null: no invite_sig (only the passkey a genesis invite names may join so) */
+  join(member: MemberId, inviteSeed: Uint8Array | null, opts?: { passkey?: TestPasskey; session?: boolean; expiresInMs?: number }): Promise<MemberCtx>;
   /** invite (by the admin) + join */
   addMember(name: string): Promise<MemberCtx>;
   /** a new session for the member, signed by its passkey; returns the seed */
@@ -277,7 +280,9 @@ export async function makeGroup(opts: GroupOptions = {}): Promise<GroupBuilder> 
       ...(opts.session === false ? {} : { session: { key: await pubOf(seed), label: "Claude connector", expires: plusMs(ts, 30 * DAY_MS) } }),
       ...(opts.mainCurrency !== undefined ? { main_currency: opts.mainCurrency } : {}),
       ...(opts.tab !== undefined && tabInvite ? { tab: { name: opts.tab, invite_key: await pubOf(tabInvite), ...(opts.tabFrom ? { from: opts.tabFrom } : {}) } } : {}),
-      ...(opts.invites && genesisInvites ? { invites: await Promise.all(opts.invites.map(async (name, i) => ({ name, invite_key: await pubOf(genesisInvites[i]!) }))) } : {}),
+      ...(opts.invites && genesisInvites
+        ? { invites: await Promise.all(opts.invites.map(async (name, i) => ({ name, invite_key: await pubOf(genesisInvites[i]!), ...(opts.invitePkhs?.[i] ? { pkh: opts.invitePkhs[i] } : {}) }))) }
+        : {}),
     },
   };
   const signedGenesis = await signWebAuthn(genesis, passkey, origin, rpId);
@@ -339,7 +344,7 @@ export async function makeGroup(opts: GroupOptions = {}): Promise<GroupBuilder> 
       const body: BodyOf<"join"> = {
         member,
         passkey: { cred: pk.cred, spki: pk.spki },
-        invite_sig: b64(await ed25519Sign(inviteSeed, joinMessage(group, member, pkh))),
+        ...(inviteSeed ? { invite_sig: b64(await ed25519Sign(inviteSeed, joinMessage(group, member, pkh))) } : {}),
       };
       if (o.session !== false) {
         body.session = { key: await pubOf(s), label: "Claude connector", expires: plusMs(at, o.expiresInMs ?? 30 * DAY_MS) };

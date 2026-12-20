@@ -2141,3 +2141,21 @@ h1.invite-name { margin: 4px 0 0; color: #ffffff; font-size: clamp(34px, 10.5vw,
 .gs-acts { grid-column: 2; display: flex; gap: 8px; margin-top: 8px; }
 .gs-acts .btn.small { flex: 1; min-height: 44px; padding: 6px 10px; }
 .gs-lost { margin: 12px 0 0; }
+/* added by their passkey (someone the person shares a group with): no link to send */
+.gs-added { margin: 10px 0 0; }
+.gs-added-list { margin-bottom: 14px; }
+.gs-added-list .gs-person { grid-template-columns: 40px minmax(0, 1fr); }
+
+/* ---------------------------------------------------------------- "Ana added you to Rio Carnival" (web/invites.ts) */
+
+.home-invites { margin: 0 0 20px; }
+.invite-list { display: grid; gap: 8px; margin: 0; padding: 0; list-style: none; }
+.home-invite { display: grid; grid-template-columns: 24px minmax(0, 1fr); align-items: start; column-gap: 12px; padding: 14px; border-left: 3px solid var(--accent); }
+.home-invite > .icon { margin-top: 2px; color: var(--accent); }
+.hi-main p { margin: 0; }
+.hi-title { font-weight: 700; overflow-wrap: anywhere; }
+.hi-main .muted { margin-top: 2px; }
+.hi-acts { grid-column: 2; display: flex; align-items: center; gap: 12px; margin-top: 10px; }
+.hi-acts .btn.small { min-height: 44px; min-width: 96px; justify-content: center; }
+.hi-acts .linkish { min-height: 44px; }
+.gs-anyway { display: inline-flex; align-items: center; min-height: 44px; margin-top: 2px; padding: 0; }

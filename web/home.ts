@@ -7,6 +7,7 @@ import { getConfig } from "./api.ts";
 import { GroupData } from "./groupdata.ts";
 import { dayRates, groupSummary, HomeStats, type Loaded } from "./home-stats.ts";
 import { canFindTabs, dropIfGone, findMyTabs, syncMyTabs } from "./mytabs.ts";
+import { invitesSection, refreshInvites } from "./invites.ts";
 import { listAll, loadGroup, saveGroup, type GroupStore } from "./store.ts";
 import { homeSummary, otherOf, tabMemo } from "./tab-view.ts";
 
@@ -135,9 +136,13 @@ function classicHome(root: HTMLElement): void {
           h("a", { attrs: { href: "/new" } }, "paste its code here"),
           ".",
         );
+  // MEMBER_GROUPS: "Ana added you to Rio Carnival · Join", when the server has any for this device's person
+  const added = invitesSection(() => classicHome(root));
+  void refreshInvites().then((changed) => changed && document.body.contains(root) && location.pathname === "/" && classicHome(root));
   replaceKids(
     root,
     brandBar(),
+    added,
     groups,
     h("h1", "hero", "Tell your Claude what happened. It keeps the books."),
     h("p", "lede", "An agent-first expense splitter for a few friends on the road."),
@@ -222,7 +227,7 @@ function splitHome(root: HTMLElement, canStart: boolean): void {
   replaceKids(
     root,
     brandBar(stats.on ? stats.tool : null, stats.on ? stats.band : null),
-    h("div", "home-grid", h("div", "home-lists", people, groupSec, hint), stats.on ? stats.card : null),
+    h("div", "home-grid", h("div", "home-lists", invitesSection(() => splitHome(root, startable)), people, groupSec, hint), stats.on ? stats.card : null),
     h("p", "muted center", groups.length ? "Got a link? Open it as you got it." : "Got an invite link? Open it on this phone."),
   );
   if (!refreshedAt) void refreshAll(root);
@@ -263,6 +268,7 @@ async function refresh(root: HTMLElement): Promise<void> {
   dayRates.retry();
   const onPage = () => document.body.contains(root) && location.pathname === "/";
   if ((await syncMyTabs()) && onPage()) splitHome(root, startable);
+  if ((await refreshInvites()) && onPage()) splitHome(root, startable);
   const groupsToo = !justNow(groupsAt, GROUPS_EVERY_MS);
   if (groupsToo) groupsAt = Date.now();
   const list = listAll().filter((g) => g.store.tab || (g.store.me && (groupsToo || unseen(g) || stats?.behind(g))));

@@ -55,3 +55,15 @@ export function startTag(name: string, people: string[], link: string | undefine
   for (let i = 0; i < text.length; i++) h = Math.imul(h ^ text.charCodeAt(i), 0x01000193) >>> 0;
   return `s${h.toString(36)}`;
 }
+
+/** "Ben", "Ben and Cy", "Ben, Cy and Dana". */
+export function andText(names: string[]): string {
+  return names.length < 2 ? (names[0] ?? "") : `${names.slice(0, -1).join(", ")} and ${names[names.length - 1]}`;
+}
+
+/** The one passkey (pkh) `name` answers to among `shared` (nameKey -> passkeys), or null: nobody, or two people of
+ * that name (a link, never a guess). */
+export function sharedPkh(shared: Map<string, Set<string>>, name: string): string | null {
+  const all = shared.get(nameKey(name));
+  return all?.size === 1 ? [...all][0]! : null;
+}

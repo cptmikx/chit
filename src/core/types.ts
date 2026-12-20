@@ -92,6 +92,9 @@ export interface GenesisInvite {
   name: string;
   /** ed25519 public key of their one-time invite key (its seed travels in their join link) */
   invite_key: B64;
+  /** someone the creator already shares a group with (MEMBER_GROUPS): the pkh of the passkey they use there. That
+   * passkey may join with its own signature alone, no join link; anyone else still needs the link's invite signature */
+  pkh?: B64;
 }
 
 /** The other person of a tab, invited by the genesis itself. */
@@ -122,8 +125,9 @@ export interface InviteBody {
 export interface JoinBody {
   member: MemberId;
   passkey: PasskeyRef;
-  /** ed25519 signature by the invite key over utf8(`chit-join:${group}:${member}:${pkh}`), pkh = pkhOf(passkey.spki) */
-  invite_sig: B64;
+  /** ed25519 signature by the invite key over utf8(`chit-join:${group}:${member}:${pkh}`), pkh = pkhOf(passkey.spki);
+   * left out only by the passkey a genesis invite names (GenesisInvite.pkh, MEMBER_GROUPS) */
+  invite_sig?: B64;
   session?: SessionGrant;
 }
 
@@ -451,6 +455,8 @@ export interface Session {
 export interface Invite {
   member: MemberId;
   invite_key: B64;
+  /** from a genesis that named this person's passkey (GenesisInvite.pkh): that passkey joins without the invite key */
+  pkh?: B64;
   seq: number;
   used_seq: number | null;
 }

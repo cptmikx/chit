@@ -7,7 +7,7 @@ import { applyEvent, foldAll, groupFingerprint, MAX_GENESIS_INVITES, membershipL
 import { canonical } from "../src/core/codec.ts";
 import { ChainError } from "../src/core/errors.ts";
 import { balances } from "../src/core/ledger.ts";
-import { signEventWithSeed } from "../src/core/crypto.ts";
+import { pkhOf, signEventWithSeed } from "../src/core/crypto.ts";
 import { makeGroup, makePasskey, pubOf, randomSeed, type GroupBuilder } from "./helpers.ts";
 
 async function rejects(p: Promise<unknown>, code: string, message?: RegExp): Promise<void> {
@@ -126,4 +126,34 @@ test("records without genesis invites fold exactly as before; a genesis without 
   const t = await makeGroup({ passkey, tab: "Dana", session: false });
   assert.deepEqual(t.state.members.map((m) => [m.id, m.name, m.invited_seq, m.joined_seq]), [["m1", "Ana", 1, 1], ["m2", "Dana", 1, null]]);
   assert.deepEqual(t.state.invites, [{ member: "m2", invite_key: await pubOf(t.tabInvite!), seq: 1, used_seq: null }]);
+});
+
+test("a genesis invite may name the passkey of someone the creator shares a group with: that passkey joins by its own signature alone", async () => {
+  const ben = await makePasskey();
+  const benPkh = await pkhOf(ben.spki);
+  const g = await makeGroup({ name: "Ski week", invites: ["Ben", "Eli"], invitePkhs: [benPkh, undefined] });
+  assert.deepEqual(g.state.invites.map((i) => [i.member, i.pkh ?? null]), [["m2", benPkh], ["m3", null]]);
+  // nobody is in by the genesis: Ben is invited, not joined, until his own passkey signs
+  assert.equal(g.state.members.find((m) => m.id === "m2")!.joined_seq, null);
+  // another passkey without the link's proof: refused; Eli (no named passkey) without it: refused
+  await rejects(g.join("m2", null), "not_authorised", /unless the invite names this passkey/);
+  await rejects(g.join("m3", null), "not_authorised");
+  const joined = await g.join("m2", null, { passkey: ben });
+  assert.equal(joined.name, "Ben");
+  assert.equal(g.state.members.find((m) => m.id === "m2")!.pkh, benPkh);
+  // the link still works for someone not named (Eli joins as ever)
+  await g.join("m3", g.genesisInvites![1]!);
+});
+
+test("a named passkey's invite: the link's proof still works for it (a lost passkey), a wrong proof never; never the admin, never twice", async () => {
+  const ben = await makePasskey();
+  const benPkh = await pkhOf(ben.spki);
+  const g = await makeGroup({ name: "Ski week", invites: ["Ben"], invitePkhs: [benPkh] });
+  await rejects(g.join("m2", randomSeed()), "bad_sig");
+  await g.join("m2", g.genesisInvites![0]!); // a new passkey with Ben's join link, as before
+  const admin = await makePasskey();
+  const adminPkh = await pkhOf(admin.spki);
+  await assert.rejects(makeGroup({ name: "Odd", passkey: admin, invites: ["Ben"], invitePkhs: [adminPkh] }), /the admin's own passkey/);
+  await assert.rejects(makeGroup({ name: "Odd", invites: ["Ben", "Cy"], invitePkhs: [benPkh, benPkh] }), /invited twice/);
+  await assert.rejects(makeGroup({ name: "Odd", invites: ["Ben"], invitePkhs: ["short"] }), /pkh/);
 });

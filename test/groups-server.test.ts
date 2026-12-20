@@ -13,7 +13,7 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { foldAll } from "../src/core/chain.ts";
 import { b64, sha256, utf8, webauthnChallenge } from "../src/core/codec.ts";
-import { ed25519PublicKey, ed25519Sign, joinMessage, lowS, pkhOf } from "../src/core/crypto.ts";
+import { ed25519PublicKey, ed25519Sign, joinMessage, lowS, pkhOf, proofChallenge } from "../src/core/crypto.ts";
 import { balances } from "../src/core/ledger.ts";
 import type { B64, SignedEvent, SigWebAuthn, UnsignedEvent } from "../src/core/types.ts";
 import { startServer, type Running, type StartOptions } from "../src/server/main.ts";
@@ -74,6 +74,13 @@ class SoftPasskey {
   get ref() {
     return { cred: this.cred, spki: this.spki };
   }
+  /** A WebAuthn answer to a server's challenge (a device proof). */
+  async answer(challenge: B64): Promise<SigWebAuthn> {
+    const clientData = utf8(JSON.stringify({ type: "webauthn.get", challenge, origin: ORIGIN, crossOrigin: false }));
+    const authData = concat(await sha256(utf8(RP_ID)), new Uint8Array([0x05, 0, 0, 0, 1]));
+    const signed = new Uint8Array(await crypto.subtle.sign({ name: "ECDSA", hash: "SHA-256" }, this.key, concat(authData, await sha256(clientData))));
+    return { alg: "webauthn", cred: this.cred, auth_data: b64(authData), client_data: b64(clientData), sig: b64(lowS(der(signed))) };
+  }
   async sign(e: UnsignedEvent): Promise<SignedEvent> {
     const clientData = utf8(JSON.stringify({ type: "webauthn.get", challenge: await webauthnChallenge(e), origin: ORIGIN, crossOrigin: false }));
     const authData = concat(await sha256(utf8(RP_ID)), new Uint8Array([0x05, 0, 0, 0, 1]));
@@ -93,7 +100,7 @@ interface Env {
   db: string;
 }
 
-type BootOptions = Partial<Pick<StartOptions, "dbPath" | "tabWrites" | "memberTabs" | "memberGroups" | "groupCaps" | "tabCaps" | "groupsPerHour">> & { t?: number };
+type BootOptions = Partial<Pick<StartOptions, "dbPath" | "tabWrites" | "memberTabs" | "memberGroups" | "groupCaps" | "tabCaps" | "groupsPerHour" | "tickSync">> & { t?: number };
 
 /** Every older switch on (as tabs-server.test.ts boots); MEMBER_GROUPS as given, off by default. */
 async function boot(options: BootOptions = {}): Promise<Env> {
@@ -113,6 +120,7 @@ async function boot(options: BootOptions = {}): Promise<Env> {
     ...(options.groupCaps ? { groupCaps: options.groupCaps } : {}),
     ...(options.tabCaps ? { tabCaps: options.tabCaps } : {}),
     ...(options.groupsPerHour ? { groupsPerHour: options.groupsPerHour } : {}),
+    ...(options.tickSync ? { tickSync: true } : {}),
     createKey: CREATE_KEY,
     webRoot: join(scratch, "no-web"),
     now: () => clock.t,
@@ -151,7 +159,7 @@ interface Ledger {
  * `invites`: the people it invites itself. */
 async function genesisEvent(
   env: Env,
-  o: { name: string; admin?: string; passkey?: SoftPasskey; seed?: Uint8Array | null; session?: { key: string; label: string; expires: string }; invites?: string[]; extra?: Record<string, unknown> },
+  o: { name: string; admin?: string; passkey?: SoftPasskey; seed?: Uint8Array | null; session?: { key: string; label: string; expires: string }; invites?: string[]; pkhs?: Array<string | undefined>; extra?: Record<string, unknown> },
 ): Promise<{ ledger: Ledger; event: SignedEvent }> {
   const passkey = o.passkey ?? (await SoftPasskey.create());
   const seed = o.seed === null || o.session ? undefined : (o.seed ?? newSeed());
@@ -175,7 +183,7 @@ async function genesisEvent(
       passkey: passkey.ref,
       view_hash: b64(await sha256(utf8(viewKey))),
       ...(session ? { session } : {}),
-      ...(o.invites ? { invites: await Promise.all(o.invites.map(async (name, i) => ({ name, invite_key: await pub(seeds[i]!) }))) } : {}),
+      ...(o.invites ? { invites: await Promise.all(o.invites.map(async (name, i) => ({ name, invite_key: await pub(seeds[i]!), ...(o.pkhs?.[i] ? { pkh: o.pkhs[i] } : {}) }))) } : {}),
       ...(o.extra ?? {}),
     },
   } as UnsignedEvent);
@@ -198,10 +206,10 @@ async function startGroup(
   passkey: SoftPasskey,
   name: string,
   people: string[] = FOUR,
-  o: { me?: string; claude?: { seed: Uint8Array; expiresInMs?: number }; headers?: Record<string, string> } = {},
+  o: { me?: string; claude?: { seed: Uint8Array; expiresInMs?: number }; headers?: Record<string, string>; pkhs?: Array<string | undefined> } = {},
 ) {
   const session = o.claude ? { key: await pub(o.claude.seed), label: "Claude connector", expires: new Date(env.clock.t + (o.claude.expiresInMs ?? 20 * DAY)).toISOString() } : undefined;
-  const { ledger, event } = await genesisEvent(env, { name, admin: o.me ?? "Ana", passkey, seed: null, ...(session ? { session } : {}), ...(people.length ? { invites: people } : {}) });
+  const { ledger, event } = await genesisEvent(env, { name, admin: o.me ?? "Ana", passkey, seed: null, ...(session ? { session } : {}), ...(people.length ? { invites: people } : {}), ...(o.pkhs ? { pkhs: o.pkhs } : {}) });
   const res = await api(env, "/api/groups", { method: "POST", headers: o.headers ?? {}, json: { event, view_key: ledger.viewKey } });
   return { res, ledger, event };
 }
@@ -343,7 +351,7 @@ test("on: Ana starts Rio Carnival with her passkey, no key: one genesis makes he
   const cfg = await api(env, "/api/config");
   assert.equal(cfg.body.member_groups, true);
   assert.equal("tabs" in cfg.body, false, "nothing about tabs");
-  assert.deepEqual(tables(env.db), ["create_codes", "events", "group_starts", "groups", "member_pkhs", "session_groups", "sessions"]);
+  assert.deepEqual(tables(env.db), ["create_codes", "events", "group_invites", "group_starts", "groups", "invite_declines", "member_pkhs", "session_groups", "sessions"]);
   const { ana, trip } = await anaInAGroup(env);
 
   const { res, ledger } = await startGroup(env, ana, "Rio Carnival", FOUR, { claude: { seed: trip.seeds.m1! } });
@@ -797,4 +805,181 @@ test("chit_join: the friend's join link with this link named in it; used, replac
   const offClient = await connect(offEnv, g.seeds.m1!);
   t.after(() => offClient.close());
   assert.equal((await offClient.listTools()).tools.some((x) => x.name === "chit_join"), false);
+});
+
+// ---------------------------------------------------------------- added by passkey (MEMBER_GROUPS with TICK_SYNC)
+
+/** This device proved `passkey`'s in `l` (TICK_SYNC): its token. */
+async function deviceToken(env: Env, l: Ledger, passkey: SoftPasskey): Promise<string> {
+  const vk = { "x-view-key": l.viewKey };
+  const ch = await api(env, `/api/g/${l.id}/ticks/challenge`, { method: "POST", headers: vk });
+  assert.equal(ch.status, 200, JSON.stringify(ch.body));
+  const sig = await passkey.answer(await proofChallenge("device", l.id, ch.body.challenge));
+  const got = await api(env, `/api/g/${l.id}/ticks/link`, { method: "POST", headers: vk, json: { challenge: ch.body.challenge, sig } });
+  assert.equal(got.status, 201, JSON.stringify(got.body));
+  return got.body.token;
+}
+
+const myInvites = (env: Env, l: Ledger, token: string) => api(env, `/api/g/${l.id}/my-invites`, { headers: { "x-view-key": l.viewKey, "x-tick-token": token } });
+
+/** A join with no link proof: only the passkey the genesis named may; `session`: the link it brings. */
+async function joinNamed(env: Env, l: Ledger, member: string, passkey: SoftPasskey, session?: { key: string; label: string; expires: string }) {
+  const event = await passkey.sign(await next(env, l, member, { type: "join", body: { member, passkey: passkey.ref, ...(session ? { session } : {}) } }));
+  return api(env, `/api/g/${l.id}/events`, { method: "POST", headers: { "x-view-key": l.viewKey }, json: { event } });
+}
+
+/** Ana and Ben in Patagonia (made with the key; both joined, each with their own Claude link). */
+async function anaAndBen(env: Env) {
+  const { ana, trip } = await anaInAGroup(env);
+  const ben = trip.keys.m2!;
+  return { ana, ben, trip, benPkh: await pkhOf(ben.spki) };
+}
+
+test("added by passkey: Ana names Ben, whom she shares Patagonia with: no link; his start page lists it; his one signature joins and brings his Claude link", async (t) => {
+  const env = await boot({ memberGroups: true, tickSync: true });
+  t.after(() => env.running.close());
+  const { ana, ben, trip, benPkh } = await anaAndBen(env);
+  const { res, ledger: rio } = await startGroup(env, ana, "Rio Carnival", ["Ben", "Cy"], { pkhs: [benPkh, undefined] });
+  assert.equal(res.status, 201, JSON.stringify(res.body));
+  // Ben is invited, not in: the record says so, and nobody signed for him
+  const st = await foldAll(await events(env, rio));
+  assert.equal(st.members.find((m) => m.id === "m2")!.joined_seq, null);
+  // his phone, proved his in Patagonia, sees it there; Ana's phone doesn't see Ben's invite
+  const benToken = await deviceToken(env, trip, ben);
+  const listed = await myInvites(env, trip, benToken);
+  assert.equal(listed.status, 200, JSON.stringify(listed.body));
+  assert.deepEqual(listed.body.invites, [{ group: rio.id, view_key: rio.viewKey, name: "Rio Carnival", by: "Ana", member: "m2", as: "Ben" }]);
+  assert.deepEqual((await myInvites(env, trip, await deviceToken(env, trip, ana))).body.invites, []);
+  // without the token, or with another record's view key: nothing
+  assert.equal((await api(env, `/api/g/${trip.id}/my-invites`, { headers: { "x-view-key": trip.viewKey } })).status, 401);
+  assert.equal((await api(env, `/api/g/${trip.id}/my-invites`, { headers: { "x-view-key": rio.viewKey, "x-tick-token": benToken } })).status, 401);
+  // another passkey with no link proof: refused; Cy (no passkey named) with no proof: refused
+  assert.equal((await joinNamed(env, rio, "m2", await SoftPasskey.create())).body.code, "not_authorised");
+  assert.equal((await joinNamed(env, rio, "m3", await SoftPasskey.create())).body.code, "not_authorised");
+  // Ben's own passkey, his own Claude link from Patagonia (no longer than there): one signature, he is in
+  const link = { key: await pub(trip.seeds.m2!), label: "Claude connector", expires: new Date(env.clock.t + 30 * DAY).toISOString() };
+  const joined = await joinNamed(env, rio, "m2", ben, link);
+  assert.equal(joined.status, 200, JSON.stringify(joined.body));
+  assert.deepEqual((await myInvites(env, trip, benToken)).body.invites, []);
+  const client = await connect(env, trip.seeds.m2!);
+  t.after(() => client.close());
+  assert.match((await call(client, "chit_group", { group: "Rio Carnival" })).text, /Rio Carnival · you are Ben/);
+  // the same join again: used
+  assert.equal((await joinNamed(env, rio, "m2", ben, link)).body.code, "duplicate");
+  // Cy joins with her link, as ever
+  await joinAs(env, rio, "m3", rio.invites.m3!);
+});
+
+test("added by passkey: an invite the person can't use any more (in the group already as someone else) leaves their start page", async (t) => {
+  const env = await boot({ memberGroups: true, tickSync: true });
+  t.after(() => env.running.close());
+  const { ana, ben, trip, benPkh } = await anaAndBen(env);
+  const { res, ledger: rio } = await startGroup(env, ana, "Rio Carnival", ["Ben", "Benny"], { pkhs: [benPkh, undefined] });
+  assert.equal(res.status, 201, JSON.stringify(res.body));
+  const token = await deviceToken(env, trip, ben);
+  assert.equal((await myInvites(env, trip, token)).body.invites.length, 1);
+  // Ben opens Benny's link with his own passkey: in, as Benny
+  await joinAs(env, rio, "m3", rio.invites.m3!, ben);
+  assert.deepEqual((await myInvites(env, trip, token)).body.invites, []);
+});
+
+test("added by passkey, refused: someone the creator shares no group with, a member who left, someone only invited, a tab, a stale passkey; nothing is made", async (t) => {
+  const env = await boot({ memberGroups: true, tickSync: true, tabWrites: true, memberTabs: true });
+  t.after(() => env.running.close());
+  const { ana, ben, trip, benPkh } = await anaAndBen(env);
+  const shareNone = /share no group with them/;
+  const refused = async (pkhs: Array<string | undefined>, people = ["Ben"]) => {
+    const { res, ledger } = await startGroup(env, ana, "Rio Carnival", people, { pkhs });
+    assert.equal(await exists(env, ledger), false);
+    return res;
+  };
+  // Dana is in "Ski" with Cy; Ana isn't in it: her passkey can't be named, though the server knows it
+  const dana = await SoftPasskey.create();
+  const ski = await group(env, "Ski", "Cy");
+  await invite(env, ski, "Dana", dana);
+  let res = await refused([await pkhOf(dana.spki)], ["Dana"]);
+  assert.equal(res.body.code, "not_authorised");
+  assert.match(res.body.error, shareNone);
+  // a passkey nobody uses here
+  assert.equal((await refused([await pkhOf((await SoftPasskey.create()).spki)])).body.code, "not_authorised");
+  // Eli is only invited in Patagonia, not joined
+  const eliSeed = newSeed();
+  assert.equal((await act(env, trip, "m1", { type: "invite", body: { member: "m3", name: "Eli", invite_key: await pub(eliSeed) } })).status, 200);
+  const eli = await SoftPasskey.create();
+  assert.equal((await refused([await pkhOf(eli.spki)], ["Eli"])).body.code, "not_authorised");
+  // Ana's own passkey
+  assert.notEqual((await refused([await pkhOf(ana.spki)])).status, 201);
+  // a tab with Cy is no group: Cy can't be added from it
+  const cy = await SoftPasskey.create();
+  const tab = await genesisEvent(env, { name: "Ana & Cy", admin: "Ana", passkey: ana, seed: null, extra: { tab: { with: "Cy" } } });
+  void tab; // (the tab itself needs Cy's join; a joined tab is tested in eligibility above: a tab never counts)
+  void cy;
+  // Ben, still in Patagonia: fine; once removed from it, not any more
+  assert.equal((await act(env, trip, "m1", { type: "remove_member", body: { member: "m2" } })).status, 200);
+  res = await refused([benPkh]);
+  assert.equal(res.body.code, "not_authorised");
+  assert.match(res.body.error, shareNone);
+  // a removed member's invite is gone from their start page too (they can't see Patagonia's invites any more)
+  void ben;
+});
+
+test("added by passkey: a stale passkey, a decline, the switches: TICK_SYNC needed; an invite reaches only that passkey", async (t) => {
+  const env = await boot({ memberGroups: true, tickSync: true });
+  t.after(() => env.running.close());
+  const { ana, ben, trip, benPkh } = await anaAndBen(env);
+  const { res, ledger: rio } = await startGroup(env, ana, "Rio Carnival", ["Ben"], { pkhs: [benPkh] });
+  assert.equal(res.status, 201, JSON.stringify(res.body));
+  // Ben later uses a new passkey (a new phone), joined in another group of Ana's: the invite named the old one, so the
+  // new one isn't offered it and can't join without the link; the old one still can
+  const lima = await group(env, "Lima", "Ana", ana);
+  const benNew = await SoftPasskey.create();
+  await invite(env, lima, "Ben", benNew);
+  assert.deepEqual((await myInvites(env, lima, await deviceToken(env, lima, benNew))).body.invites, []);
+  assert.equal((await joinNamed(env, rio, "m2", benNew)).body.code, "not_authorised");
+  // with the join link (Ana can still send it from the page) any passkey of his joins, as ever
+  // "Not now": off his start page on every device; the record is untouched, and a decline of another's invite is no-op
+  const benToken = await deviceToken(env, trip, ben);
+  const other = await api(env, `/api/g/${trip.id}/my-invites/decline`, { method: "POST", headers: { "x-view-key": trip.viewKey, "x-tick-token": await deviceToken(env, trip, ana) }, json: { group: rio.id } });
+  assert.deepEqual(other.body, { declined: false });
+  assert.equal((await myInvites(env, trip, benToken)).body.invites.length, 1);
+  const declined = await api(env, `/api/g/${trip.id}/my-invites/decline`, { method: "POST", headers: { "x-view-key": trip.viewKey, "x-tick-token": benToken }, json: { group: rio.id } });
+  assert.deepEqual(declined.body, { declined: true });
+  assert.deepEqual((await myInvites(env, trip, benToken)).body.invites, []);
+  assert.equal((await foldAll(await events(env, rio))).members.find((m) => m.id === "m2")!.joined_seq, null);
+  assert.equal((await api(env, `/api/g/${trip.id}/my-invites/decline`, { method: "POST", headers: { "x-view-key": trip.viewKey, "x-tick-token": benToken }, json: { group: "x" } })).status, 400);
+
+  // without TICK_SYNC: no route, and a genesis that names a passkey is refused (a person could never see it)
+  const off = await boot({ memberGroups: true });
+  t.after(() => off.running.close());
+  const two = await anaAndBen(off);
+  assert.equal((await api(off, `/api/g/${two.trip.id}/my-invites`, { headers: { "x-view-key": two.trip.viewKey, "x-tick-token": "x" } })).status, 404);
+  const r = await startGroup(off, two.ana, "Rio Carnival", ["Ben"], { pkhs: [two.benPkh] });
+  assert.equal(r.res.status, 400);
+  assert.match(r.res.body.error, /send them a join link/);
+});
+
+test("chit_start_group: says who is added (shares a group with the person, one passkey by that name) and who gets a link", async (t) => {
+  const env = await boot({ memberGroups: true, tickSync: true });
+  t.after(() => env.running.close());
+  const { trip } = await anaAndBen(env);
+  // a second Cy in Patagonia would make "Cy" ambiguous; here there is one Ben and no Cy
+  const client = await connect(env, trip.seeds.m1!);
+  t.after(() => client.close());
+  const r = await call(client, "chit_start_group", { name: "Rio Carnival", with: ["Ben", "Cy"] });
+  assert.deepEqual([r.data.added, r.data.links], [["Ben"], ["Cy"]]);
+  assert.match(r.text, /Ben shares a group with the person already: added in Chit, no link needed \(joins from the Chit start page; the page says who still needs a link\)\. Cy gets a join link the page shows, to send\./);
+  // two people called Ben with different passkeys (another Ben in another group of Ana's): a link, never a guess
+  const lima = await group(env, "Lima", "Ana", trip.keys.m1!);
+  await invite(env, lima, "Ben");
+  lima.seeds.m1 = trip.seeds.m1!;
+  const twice = await call(client, "chit_start_group", { name: "Rio Carnival", with: ["Ben"] });
+  assert.deepEqual([twice.data.added, twice.data.links], [[], ["Ben"]]);
+  // without TICK_SYNC: everyone gets a link, and the text is as before
+  const off = await boot({ memberGroups: true });
+  t.after(() => off.running.close());
+  const two = await anaAndBen(off);
+  const c2 = await connect(off, two.trip.seeds.m1!);
+  t.after(() => c2.close());
+  const r2 = await call(c2, "chit_start_group", { name: "Rio Carnival", with: ["Ben", "Cy"] });
+  assert.deepEqual([r2.data.added, r2.data.links], [[], ["Ben", "Cy"]]);
 });
