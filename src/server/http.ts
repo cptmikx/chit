@@ -7,13 +7,16 @@
  *                                     automatic rate); 404 when none is known (a future day, the source down, no file);
  *                                     a past day's table never changes: cached for a year
  *   GET  /api/config                  what this server allows: {said_by, link_reuse, main_currency, auto_rate, market,
- *                                     push_key?, tabs?, member_tabs?} (push_key: the VAPID public key; absent when notifications are off; the tab
- *                                     keys only with TAB_WRITES)
+ *                                     push_key?, tabs?, member_tabs?, member_groups?} (push_key: the VAPID public key; absent when notifications are off; the tab
+ *                                     keys only with TAB_WRITES; member_groups only with MEMBER_GROUPS)
  *   POST /api/groups                  x-create-key, or x-create-code (an unused create code, used up by this);
  *                                     {event: genesis, view_key} -> {group, head}   (GROUPS_PER_HOUR in all); with
  *                                     MEMBER_TABS a tab's genesis needs neither: its passkey must be in a group here;
  *                                     a fresh start (tab.from) only by one of the closed tab's two people, once
- *                                     (409 already_continued)
+ *                                     (409 already_continued); with MEMBER_GROUPS an ordinary group's genesis needs
+ *                                     neither too (its passkey must be in a group here), may invite people itself
+ *                                     (`invites`; refused with the switch off) and may carry the person's own
+ *                                     connector link (their passkey granted it)
  *   POST /api/create-codes            x-create-key; {label?} -> {code, link, label, created} (the code is shown only here)
  *   GET  /api/create-codes            x-create-key -> {codes: [{label, created, used, group}]} (never a code)
  *   GET  /api/g/:g/events?after=N     x-view-key -> {events (at most EVENTS_PAGE), head, more}
@@ -62,6 +65,7 @@ import {
   CREATE_CODE_LABEL_MAX,
   EVENTS_PAGE,
   EVENTS_PAGE_BYTES,
+  GROUP_CAPS,
   GROUPS_PER_HOUR,
   IMPORTS_PER_HOUR,
   Lanes,
@@ -151,6 +155,11 @@ export interface AppOptions {
   memberTabs?: boolean;
   /** the caps on tabs people start themselves (default TAB_CAPS) */
   tabCaps?: TabCaps;
+  /** MEMBER_GROUPS: a person in a group here may start a group with their own passkey, no key or code; its genesis
+   * may invite people (`invites`) and bring the person's own connector link in (default off) */
+  memberGroups?: boolean;
+  /** the caps on groups people start themselves (default GROUP_CAPS) */
+  groupCaps?: TabCaps;
 }
 
 const GROUP_ID = /^[A-Za-z0-9_-]{16,32}$/;
@@ -284,6 +293,7 @@ export function createApp(options: AppOptions): Handler {
   const payToWrites = options.payToWrites === true;
   const tabWrites = options.tabWrites === true;
   const memberTabs = tabWrites && options.memberTabs === true;
+  const memberGroups = options.memberGroups === true;
   const autoRate = options.autoRate === true && options.market !== undefined;
 
   // ------------------------------------------------------------ REST
@@ -339,9 +349,9 @@ export function createApp(options: AppOptions): Handler {
   }
 
   async function createGroup(request: Request): Promise<Response> {
-    // MEMBER_TABS: a tab someone starts with their own passkey comes with no key and no code; anything else needs one,
-    // exactly as before (with the switch off, nothing changes here at all)
-    const own = memberTabs && !request.headers.has("x-create-key") && !request.headers.has("x-create-code");
+    // MEMBER_TABS, MEMBER_GROUPS: a tab or a group someone starts with their own passkey comes with no key and no code;
+    // anything else needs one, exactly as before (with both switches off, nothing changes here at all)
+    const own = (memberTabs || memberGroups) && !request.headers.has("x-create-key") && !request.headers.has("x-create-code");
     const codeHash = own ? undefined : await createAuth(request);
     const body = await readJson(request);
     if (!isObject(body) || !isObject(body.event) || typeof body.view_key !== "string") {
@@ -360,7 +370,12 @@ export function createApp(options: AppOptions): Handler {
     // anything is written, so a create code stays unused
     const isTab = "tab" in event.body;
     if (!tabWrites && isTab) throw new HttpError(400, "tabs are not switched on on this server", "bad_shape");
-    if (own && !isTab) ownerAuth(request);
+    // MEMBER_GROUPS: the same kind of gate for a genesis that invites people itself
+    if (!memberGroups && "invites" in event.body) {
+      throw new HttpError(400, "inviting people in the first entry is not switched on on this server", "bad_shape");
+    }
+    // no key and no code: only the kind whose switch is on; anything else is unauthorised as before
+    if (own && (isTab ? !memberTabs : !memberGroups)) ownerAuth(request);
     if (typeof event.group !== "string" || !GROUP_ID.test(event.group)) {
       throw new HttpError(400, "group id must be 16-32 base64url characters", "bad_shape");
     }
@@ -376,7 +391,7 @@ export function createApp(options: AppOptions): Handler {
           viewKey,
           new Date(now()).toISOString(),
           codeHash === undefined ? undefined : { hash: codeHash, at: now() },
-          own ? { at: now(), caps: options.tabCaps ?? TAB_CAPS, ...(body.once === true ? { once: true } : {}) } : undefined,
+          own ? { at: now(), caps: isTab ? (options.tabCaps ?? TAB_CAPS) : (options.groupCaps ?? GROUP_CAPS), ...(body.once === true ? { once: true } : {}) } : undefined,
           admit,
         ),
     );
@@ -642,6 +657,7 @@ export function createApp(options: AppOptions): Handler {
           linkReuse,
           tabWrites,
           memberTabs,
+          ...(memberGroups ? { memberGroups: true } : {}),
           sessionKey: key,
           seed,
           publicOrigin,
@@ -835,6 +851,8 @@ export function createApp(options: AppOptions): Handler {
               ...(options.pusher ? { push_key: options.pusher.publicKey } : {}),
               // only while on: with the switch off the answer is exactly what it always was
               ...(tabWrites ? { tabs: true, member_tabs: memberTabs } : {}),
+              // MEMBER_GROUPS: only while on, as above
+              ...(memberGroups ? { member_groups: true } : {}),
             },
             200,
             { "cache-control": "no-cache" },

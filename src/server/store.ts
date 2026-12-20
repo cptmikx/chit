@@ -318,12 +318,18 @@ export class Store {
   /** large records are folded one at a time */
   private readonly folds = new KeyedMutex();
   private readonly appended: AppendListener[] = [];
-  /** MEMBER_TABS: the passkey index (member_pkhs) and the tab starts (tab_starts) are kept */
+  /** MEMBER_TABS: the tab starts (tab_starts) and fresh starts (tab_successors) are kept */
   private readonly tabTables: boolean;
+  /** MEMBER_GROUPS: the group starts (group_starts) are kept */
+  private readonly groupTables: boolean;
+  /** MEMBER_TABS or MEMBER_GROUPS: the passkey index (member_pkhs) is kept */
+  private readonly pkhIndex: boolean;
 
-  private constructor(db: DatabaseSync, tabTables: boolean, limits: StoreLimits) {
+  private constructor(db: DatabaseSync, tables: { tabs: boolean; groups: boolean }, limits: StoreLimits) {
     this.db = db;
-    this.tabTables = tabTables;
+    this.tabTables = tables.tabs;
+    this.groupTables = tables.groups;
+    this.pkhIndex = tables.tabs || tables.groups;
     this.limits = limits;
   }
 
@@ -342,9 +348,10 @@ export class Store {
     }
   }
 
-  /** Opens (or creates) the database file; ":memory:" works too. `memberTabs`: keep the two tables tabs people start
-   * themselves need (made then, and only then; the passkey index is rebuilt from the events at every open). */
-  static open(path: string, opts: { memberTabs?: boolean; onchain?: boolean; limits?: Partial<StoreLimits> } = {}): Store {
+  /** Opens (or creates) the database file; ":memory:" works too. `memberTabs`: keep the tables tabs people start
+   * themselves need; `memberGroups`: the ones for groups people start themselves (made then, and only then; the passkey
+   * index is rebuilt from the events at every open). */
+  static open(path: string, opts: { memberTabs?: boolean; memberGroups?: boolean; onchain?: boolean; limits?: Partial<StoreLimits> } = {}): Store {
     if (path !== ":memory:") mkdirSync(dirname(path), { recursive: true });
     const db = new DatabaseSync(path, { timeout: 5_000 });
     db.exec("PRAGMA journal_mode = WAL");
@@ -384,12 +391,23 @@ export class Store {
     // names candidates) and the tabs people started themselves (the caps count these rows, so they survive restarts).
     // Made only with the switch on, so a server without it keeps exactly its tables; an older server ignores both.
     const tabTables = opts.memberTabs === true;
+    const groupTables = opts.memberGroups === true;
+    if (tabTables || groupTables) {
+      db.exec("CREATE TABLE IF NOT EXISTS member_pkhs (pkh TEXT NOT NULL, group_id TEXT NOT NULL, PRIMARY KEY (pkh, group_id));");
+    }
     if (tabTables) {
       db.exec(`
-        CREATE TABLE IF NOT EXISTS member_pkhs (pkh TEXT NOT NULL, group_id TEXT NOT NULL, PRIMARY KEY (pkh, group_id));
         CREATE TABLE IF NOT EXISTS tab_starts (pkh TEXT NOT NULL, group_id TEXT NOT NULL, created_at INTEGER NOT NULL, source_group TEXT NOT NULL, source_seq INTEGER NOT NULL);
         CREATE INDEX IF NOT EXISTS tab_starts_at ON tab_starts (created_at);
         CREATE TABLE IF NOT EXISTS tab_successors (source_group TEXT PRIMARY KEY, group_id TEXT NOT NULL, pkh TEXT NOT NULL);
+      `);
+    }
+    // MEMBER_GROUPS: the groups people started themselves, as tab_starts (the caps count these rows); made only with the
+    // switch on, and an older server ignores it
+    if (groupTables) {
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS group_starts (pkh TEXT NOT NULL, group_id TEXT NOT NULL, created_at INTEGER NOT NULL, source_group TEXT NOT NULL, source_seq INTEGER NOT NULL);
+        CREATE INDEX IF NOT EXISTS group_starts_at ON group_starts (created_at);
       `);
     }
     // CHAIN_LOOKUP: the lookups' findings, made only with the switch on (a server without it keeps exactly its tables)
@@ -423,7 +441,7 @@ export class Store {
         CREATE INDEX IF NOT EXISTS onchain_next ON onchain_checks (next_at);
       `);
     }
-    const store = new Store(db, tabTables, { ...STORE_LIMITS, ...opts.limits });
+    const store = new Store(db, { tabs: tabTables, groups: groupTables }, { ...STORE_LIMITS, ...opts.limits });
     store.rebuildSessionIndex();
     return store;
   }
@@ -444,10 +462,10 @@ export class Store {
 
   /** Puts the session keys an event brings into both indexes (inside the caller's transaction). */
   private indexSessions(group: string, event: SignedEvent): void {
-    const pkh = this.tabTables ? memberPkhOf(event) : null;
+    const pkh = this.pkhIndex ? memberPkhOf(event) : null;
     if (pkh) this.db.prepare("INSERT OR IGNORE INTO member_pkhs (pkh, group_id) VALUES (?, ?)").run(pkh, group);
     // a fresh start: which tab continues which closed one (also rebuilt from the events at every boot)
-    const from = pkh ? tabFromOf(event) : null;
+    const from = pkh && this.tabTables ? tabFromOf(event) : null;
     if (from) this.db.prepare("INSERT OR IGNORE INTO tab_successors (source_group, group_id, pkh) VALUES (?, ?, ?)").run(from.group, group, pkh);
     const keys = sessionKeysOf(event);
     if (!keys.length) return;
@@ -663,9 +681,10 @@ export class Store {
       const elsewhere = this.groupsOfSession(key).filter((g) => g !== group);
       if (!elsewhere.length) continue;
       // "Let Claude log here too" (TAB_WRITES): a tab may take the link its person already uses, by their passkey alone,
-      // in its own delegate or in the genesis that starts it (one passkey check for both)
-      if ((event.type === "delegate" || event.type === "genesis") && linkProof === undefined && coverage?.tab) {
-        await this.coveredByPasskey(group, event, coverage);
+      // in its own delegate or in the genesis that starts it (one passkey check for both); and so may the genesis of a
+      // group a person starts themselves (MEMBER_GROUPS: the caller passes `coverage` only then)
+      if (coverable(event, coverage) && linkProof === undefined) {
+        await this.coveredByPasskey(group, event, coverage!);
         continue;
       }
       if (event.type !== "delegate" || linkProof === undefined) {
@@ -707,10 +726,10 @@ export class Store {
         this.reachCovers(group, event, key);
         continue;
       }
-      if ((event.type !== "delegate" && event.type !== "genesis") || !coverage?.tab) {
+      if (!coverable(event, coverage)) {
         throw new ChainError("duplicate", "That session key is already used in another group. Make a new one.");
       }
-      this.coverageNow(group, event, coverage);
+      this.coverageNow(group, event, coverage!);
     }
   }
 
@@ -749,15 +768,15 @@ export class Store {
     if (body.expires > until) throw new ChainError("bad_time", `That Claude link works until ${until.slice(0, 10)}; here it can run until then at most.`);
   }
 
-  // ---------------------------------------------------------------- tabs people start (MEMBER_TABS)
+  // ---------------------------------------------------------------- tabs and groups people start (MEMBER_TABS, MEMBER_GROUPS)
 
   /**
-   * Where a person (a passkey's pkh) may start a tab from: a record that is not a tab, where that exact passkey's member
-   * has joined and is not removed, decided by folding that record now. The index only names candidates. null: none.
-   * (A closed tab is a source only when named in the genesis, `tab.from`: see freshSource.)
+   * Where a person (a passkey's pkh) may start a tab or a group from: a record that is not a tab, where that exact
+   * passkey's member has joined and is not removed, decided by folding that record now. The index only names
+   * candidates. null: none. (A closed tab is a source only when named in the genesis, `tab.from`: see freshSource.)
    */
-  async tabSource(pkh: B64): Promise<{ group: string; member: MemberId; seq: number } | null> {
-    if (!this.tabTables) return null;
+  async startSource(pkh: B64): Promise<{ group: string; member: MemberId; seq: number } | null> {
+    if (!this.pkhIndex) return null;
     const rows = this.db.prepare("SELECT group_id FROM member_pkhs WHERE pkh = ? ORDER BY rowid").all(pkh) as Array<{ group_id: string }>;
     for (const { group_id: group } of rows) {
       let st: State;
@@ -816,6 +835,7 @@ export class Store {
   }
 
   private groupsOfPkh(pkh: B64): string[] {
+    if (!this.pkhIndex) return [];
     return (this.db.prepare("SELECT group_id FROM member_pkhs WHERE pkh = ? ORDER BY rowid").all(pkh) as Array<{ group_id: string }>).map((r) => r.group_id);
   }
 
@@ -845,9 +865,17 @@ export class Store {
 
   /** Tabs started by this person: within `sinceMs` (ms since the epoch, exclusive) and ever. */
   tabStarts(pkh: B64, sinceMs: number): { recent: number; total: number } {
-    if (!this.tabTables) return { recent: 0, total: 0 };
-    const recent = this.db.prepare("SELECT COUNT(*) AS n FROM tab_starts WHERE pkh = ? AND created_at > ?").get(pkh, sinceMs) as { n: number | bigint };
-    const total = this.db.prepare("SELECT COUNT(*) AS n FROM tab_starts WHERE pkh = ?").get(pkh) as { n: number | bigint };
+    return this.tabTables ? this.starts("tab_starts", pkh, sinceMs) : { recent: 0, total: 0 };
+  }
+
+  /** Groups started by this person themselves (MEMBER_GROUPS): within `sinceMs` (exclusive) and ever. */
+  groupStarts(pkh: B64, sinceMs: number): { recent: number; total: number } {
+    return this.groupTables ? this.starts("group_starts", pkh, sinceMs) : { recent: 0, total: 0 };
+  }
+
+  private starts(table: "tab_starts" | "group_starts", pkh: B64, sinceMs: number): { recent: number; total: number } {
+    const recent = this.db.prepare(`SELECT COUNT(*) AS n FROM ${table} WHERE pkh = ? AND created_at > ?`).get(pkh, sinceMs) as { n: number | bigint };
+    const total = this.db.prepare(`SELECT COUNT(*) AS n FROM ${table} WHERE pkh = ?`).get(pkh) as { n: number | bigint };
     return { recent: Number(recent.n), total: Number(total.n) };
   }
 
@@ -987,13 +1015,15 @@ export class Store {
    * in the same transaction: the group and the used mark land together or not at all, so a failed creation never
    * burns a code, and of two creations racing on one code exactly one gets it (the other: CreateCodeError). `admit` runs
    * last of the checks, right before the write (the hour's limit counts only what is written): it refuses by throwing.
+   * `own`: started by a person with their own passkey and no key or code (a tab with MEMBER_TABS, a group with
+   * MEMBER_GROUPS): who may, and the caps (`caps`: the ones for its kind), are decided here.
    */
   async createGroup(
     genesis: SignedEvent,
     viewKey: string,
     createdAt: IsoTime,
     code?: { hash: string; at: number },
-    tab?: { at: number; caps: TabCaps; once?: boolean },
+    own?: { at: number; caps: TabCaps; once?: boolean },
     admit?: () => void,
   ): Promise<State> {
     const group = genesis.group;
@@ -1002,26 +1032,34 @@ export class Store {
       // the same one sent again after its answer got lost: said first, or the fresh tab it made itself would be in its
       // way (freshSource). Only to who has that group's view key, so it tells nobody anything new
       if (this.viewKeyOf(group) === viewKey) throw new GroupTakenError();
-      // a tab a person starts themselves (MEMBER_TABS): their passkey (the genesis signature proved it) must be a joined
-      // member of a record here that is not a tab; found by folding, checked again inside the transaction below
+      // a tab or a group a person starts themselves (MEMBER_TABS, MEMBER_GROUPS): their passkey (the genesis signature
+      // proved it) must be a joined member of a record here that is not a tab; found by folding, checked again inside
+      // the transaction below
       const pkh = state.members[0]!.pkh!;
+      const isTab = state.tab === true;
+      const what = isTab ? "a tab" : "a group this way";
       // a fresh start names its closed tab (signed): that tab, and only it, is the source, whatever else the starter is
       // in; one fresh tab per closed one, however it is created
       const from = state.tab_from ?? null;
       if (from && !this.tabTables) throw new TabStartError("not_eligible", "Starting a tab fresh isn't switched on on this server.");
       if (from) await this.freshSource(from, pkh);
-      const source = tab && !from ? await this.tabSource(pkh) : null;
-      if (tab && (!state.tab || (!from && !source))) throw new TabStartError("not_eligible", "Only someone who is in a group on this server can start a tab.");
+      // the kind's own switch, here too (the caller checked it): a group with no key or code only with MEMBER_GROUPS
+      if (own && !(isTab ? this.tabTables : this.groupTables)) throw new TabStartError("not_eligible", `Starting ${what} isn't switched on on this server.`);
+      const source = own && !from ? await this.startSource(pkh) : null;
+      if (own && !from && !source) throw new TabStartError("not_eligible", `Only someone who is in a group on this server can start ${what}.`);
       // only now: whether an id is taken or a link is known here is no answer for someone who may not start one
       if (this.groupExists(group)) throw new GroupTakenError();
-      await this.checkSessionKeys(group, genesis, undefined, state.tab ? state : undefined);
+      // the link the person already uses may come in by their passkey alone: into a tab, or into a group they start
+      // themselves (one passkey check for both); anything else keeps the rule as it was
+      const coverage = isTab || own ? state : undefined;
+      await this.checkSessionKeys(group, genesis, undefined, coverage);
       const json = canonical(genesis);
-      const once = !!tab?.once && !from;
+      const once = !!own?.once && isTab && !from;
       if (once) await this.tabsOf(pkh); // folds them; decided below
       this.transaction(() => {
         // decided here, with no await before the commit: a revoke, the same key taken elsewhere, or a start on another
         // device that got in since the checks above counts
-        this.sessionKeysNow(group, genesis, false, state.tab ? state : undefined);
+        this.sessionKeysNow(group, genesis, false, coverage);
         // the page that started it didn't know of one with this friend (another browser's): that one, not a second
         if (once) {
           const key = nameKey(state.members[1]!.name);
@@ -1036,27 +1074,30 @@ export class Store {
           this.freshCheck(now, from, pkh);
           this.db.prepare("INSERT INTO tab_successors (source_group, group_id, pkh) VALUES (?, ?, ?)").run(from.group, group, pkh);
           sourceSeq = now!.head.seq;
-        } else if (tab && source) {
+        } else if (own && source) {
           // in the same transaction as the creation, so neither a removal since the fold nor a request racing this one
           // gets past it: the state in `facts` is what every committed append left (single process), and the counts see
           // every row committed before. Rolling window: a start at time t counts until t + windowMs (exclusive).
           const now = this.facts.get(source.group)?.state;
           if (!now || !eligible(now, pkh)) {
-            throw new TabStartError("not_eligible", "Only someone who is in a group on this server can start a tab.");
+            throw new TabStartError("not_eligible", `Only someone who is in a group on this server can start ${what}.`);
           }
           sourceGroup = source.group;
           sourceSeq = now.head.seq;
         }
-        if (tab) {
-          const since = tab.at - tab.caps.windowMs;
-          const mine = this.tabStarts(pkh, since);
-          const all = Number((this.db.prepare("SELECT COUNT(*) AS n FROM tab_starts WHERE created_at > ?").get(since) as { n: number | bigint }).n);
-          if (mine.total >= tab.caps.total) throw new TabStartError("limit", `You have started ${tab.caps.total} tabs on this server, the most one person can.`);
-          if (mine.recent >= tab.caps.perPerson) throw new TabStartError("limit", `You started ${tab.caps.perPerson} tabs in the last 24 hours. Try again tomorrow.`);
-          if (all >= tab.caps.server) throw new TabStartError("limit", "Too many tabs were started on this server in the last 24 hours. Try again later.");
+        if (own) {
+          // tabs and groups are counted apart, each with its own caps
+          const table = isTab ? "tab_starts" : "group_starts";
+          const things = isTab ? "tabs" : "groups";
+          const since = own.at - own.caps.windowMs;
+          const mine = this.starts(table, pkh, since);
+          const all = Number((this.db.prepare(`SELECT COUNT(*) AS n FROM ${table} WHERE created_at > ?`).get(since) as { n: number | bigint }).n);
+          if (mine.total >= own.caps.total) throw new TabStartError("limit", `You have started ${own.caps.total} ${things} on this server, the most one person can.`);
+          if (mine.recent >= own.caps.perPerson) throw new TabStartError("limit", `You started ${own.caps.perPerson} ${things} in the last 24 hours. Try again tomorrow.`);
+          if (all >= own.caps.server) throw new TabStartError("limit", `Too many ${things} were started on this server in the last 24 hours. Try again later.`);
           this.db
-            .prepare("INSERT INTO tab_starts (pkh, group_id, created_at, source_group, source_seq) VALUES (?, ?, ?, ?, ?)")
-            .run(pkh, group, tab.at, sourceGroup, sourceSeq);
+            .prepare(`INSERT INTO ${table} (pkh, group_id, created_at, source_group, source_seq) VALUES (?, ?, ?, ?, ?)`)
+            .run(pkh, group, own.at, sourceGroup, sourceSeq);
         }
         if (code) {
           const used = this.db
@@ -1235,6 +1276,13 @@ export class Store {
 
 /** The member of `st` with this pkh, when they joined and were not removed, and `st` is not a tab. A tab is never a
  * source for an ordinary start (a closed one is, named in the genesis: freshCheck). */
+/** A key an event brings that another record holds may come in by passkey alone (coverageNow): a delegate into a tab,
+ * or a genesis the caller passed `coverage` for (a tab's, or a group a person starts themselves). */
+function coverable(event: SignedEvent, coverage: State | undefined): boolean {
+  if (!coverage) return false;
+  return event.type === "genesis" || (event.type === "delegate" && coverage.tab === true);
+}
+
 function eligible(st: State, pkh: B64): MemberId | null {
   if (st.tab) return null;
   const m = st.members.find((x) => x.pkh === pkh);

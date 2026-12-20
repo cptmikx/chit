@@ -48,6 +48,13 @@
  *   MEMBER_TABS     "on" (with TAB_WRITES): a person in a group here starts a tab with their own passkey, no key or
  *                   code; at most 3 a day and 30 in all per person, 50 a day on the server. Off (default): only with a
  *                   key or code.
+ *   MEMBER_GROUPS   "on": a person in a group here starts a new group with their own passkey, no key or code
+ *                   (chit_start_group, the page /new#name=…&with=…): one signature makes the group, invites the people
+ *                   it names (a genesis with `invites`) and may bring in the connector link that asked. At most 3 a day
+ *                   and 20 in all per person, 30 a day on the server, each one of the GROUPS_PER_HOUR too. Needs no
+ *                   other switch. Off (default): only with a key or code, and no genesis with `invites` is written.
+ *                   Turn it on only once every phone runs an app that reads such a genesis (that build is the rollback
+ *                   floor), and don't roll back past it after.
  *   MARKET_RATES    "off": the server asks nobody for market rates (no view at a market rate, no automatic rate, no
  *                   fetch at all). Default: on (public tables, src/server/rates.ts; each request carries only a day).
  *   AUTO_RATE       "off": a new entry in another currency than the group's main currency is saved with no rate, as
@@ -131,6 +138,10 @@ export interface StartOptions {
   tabWrites?: boolean;
   /** MEMBER_TABS (default off; needs tabWrites) */
   memberTabs?: boolean;
+  /** MEMBER_GROUPS (default off) */
+  memberGroups?: boolean;
+  /** the caps on groups people start themselves (default limits.GROUP_CAPS) */
+  groupCaps?: AppOptions["groupCaps"];
   /** the caps on tabs people start themselves (default limits.TAB_CAPS) */
   tabCaps?: AppOptions["tabCaps"];
 }
@@ -155,7 +166,11 @@ export interface Running {
 export async function startServer(options: StartOptions): Promise<Running> {
   // a VAPID key that cannot be read stops the start here, before anything listens
   if (options.vapidPrivateKey) vapidKeys(options.vapidPrivateKey);
-  const store = Store.open(options.dbPath, { memberTabs: options.tabWrites === true && options.memberTabs === true, onchain: options.chainLookup === true });
+  const store = Store.open(options.dbPath, {
+    memberTabs: options.tabWrites === true && options.memberTabs === true,
+    memberGroups: options.memberGroups === true,
+    onchain: options.chainLookup === true,
+  });
   try {
     // A port of 0 is only known after listen; links need the origin, so resolve the app lazily.
     let handler: ((request: Request) => Promise<Response>) | undefined;
@@ -278,6 +293,8 @@ export async function startServer(options: StartOptions): Promise<Running> {
       tabWrites: options.tabWrites === true,
       memberTabs: options.memberTabs === true,
       ...(options.tabCaps ? { tabCaps: options.tabCaps } : {}),
+      memberGroups: options.memberGroups === true,
+      ...(options.groupCaps ? { groupCaps: options.groupCaps } : {}),
     });
     // what a stopped machine left: handed over from each group's cursor and sent now (older than a day: dropped)
     pusher?.start();
@@ -339,6 +356,7 @@ async function main(): Promise<void> {
     ...(env.VAPID_PRIVATE_KEY?.trim() ? { vapidPrivateKey: env.VAPID_PRIVATE_KEY.trim() } : {}),
     tabWrites: envSwitch(env.TAB_WRITES),
     memberTabs: envSwitch(env.MEMBER_TABS),
+    memberGroups: envSwitch(env.MEMBER_GROUPS),
     chainLookup,
     ...(chainLookup ? { chain: { endpoints } } : {}),
   });
@@ -358,6 +376,7 @@ async function main(): Promise<void> {
       tick_sync: envSwitch(env.TICK_SYNC) ? "on" : "off",
       tab_writes: envSwitch(env.TAB_WRITES) ? "on" : "off",
       member_tabs: envSwitch(env.TAB_WRITES) && envSwitch(env.MEMBER_TABS) ? "on" : "off",
+      member_groups: envSwitch(env.MEMBER_GROUPS) ? "on" : "off",
       market_rates: marketOn ? "on" : "off",
       auto_rate: autoRate && marketOn ? "on" : "off",
       notifications: running.pusher ? "on" : "off (no VAPID_PRIVATE_KEY)",

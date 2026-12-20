@@ -122,6 +122,7 @@ import {
   type WriteLimiter,
 } from "./limits.ts";
 import { dashboardLink, notifyLinkOf } from "./links.ts";
+import { START_GROUP_BULLET, registerStartGroup } from "./start-group.ts";
 import { FullError, StaleError, TooLargeError, type Store } from "./store.ts";
 import { DAYS_PER_CALL, WRITE_BUDGET_MS, type Market, type RateTable } from "./rates.ts";
 import { allConverted, entryIn, marketDays, notConverted, nothingConverts, shareIn, viewIn, viewRatesLine, type DayTables, type ViewRates } from "./convert.ts";
@@ -196,10 +197,12 @@ const NOTIFY_BULLET =
 /** The MCP `instructions` for one link: the shared-account bullet only when the tools take said_by; the
  * several-groups bullet when the server allows links in several groups or this link already is in several; the
  * main-currency bullet only when chit_note takes main_currency; step (4) of the currency bullet by AUTO_RATE. */
-export function instructionsFor(o: { saidBy: boolean; multi: boolean; mainCurrency?: boolean; archive?: boolean; request?: boolean; payTo?: boolean; chain?: boolean; autoRate?: boolean; tabs?: boolean; startTab?: boolean; notify?: boolean }): string {
+export function instructionsFor(o: { saidBy: boolean; multi: boolean; mainCurrency?: boolean; archive?: boolean; request?: boolean; payTo?: boolean; chain?: boolean; autoRate?: boolean; tabs?: boolean; startTab?: boolean; startGroup?: boolean; notify?: boolean }): string {
   // tabs (TAB_WRITES on, or the link reaches one): writes always name their ledger, and the tab bullets join it
   const multi = o.tabs ? MULTI_BULLET_STRICT + TAB_BULLET + (o.startTab ? START_TAB_BULLET : "") : MULTI_BULLET;
-  return INSTRUCTIONS_TEXT.replace("{{MULTI}}", o.multi || o.tabs ? multi : "")
+  // MEMBER_GROUPS: starting a group (its link lands this link in one more group, so the several-groups bullet is there)
+  const startGroup = o.startGroup ? START_GROUP_BULLET : "";
+  return INSTRUCTIONS_TEXT.replace("{{MULTI}}", (o.multi || o.tabs || o.startGroup ? multi : "") + startGroup)
     .replace("{{SHARED}}", o.saidBy ? SHARED_BULLET : "")
     .replace("{{MAIN}}", (o.mainCurrency ? MAIN_BULLET : "") + (o.archive ? ARCHIVE_BULLET : ""))
     .replace("{{PAYTO}}", (o.payTo ? PAY_TO_BULLET : "") + (o.chain ? CHAIN_BULLET : "") + (o.request ? REQUEST_BULLET : ""))
@@ -334,6 +337,8 @@ export interface McpContext {
   /** set when the link works in several groups: this group's name, and whether it was assumed (no `group` given: a
    * write then needs a look first) */
   multi?: { name: string; assumed: boolean; tab?: { other: string } };
+  /** MEMBER_GROUPS: chit_start_group is offered (chit_invite says so) */
+  memberGroups?: boolean;
 }
 
 /** One group a connector link works in now (its session there is active, its member not removed). */
@@ -701,6 +706,7 @@ export function createMcpServer(link: LinkContext): McpServer {
   const tabs = link.tabWrites === true || link.groups.some((g) => g.tab);
   const strict = multi && tabs;
   const startTab = link.tabWrites === true && link.memberTabs === true;
+  const startGroup = link.memberGroups === true;
   const instructions = instructionsFor({
     saidBy: link.saidByWrites === true,
     multi: multi || link.linkReuse === true,
@@ -713,6 +719,7 @@ export function createMcpServer(link: LinkContext): McpServer {
     notify: link.notify === true,
     ...(tabs ? { tabs: true } : {}),
     ...(startTab ? { startTab: true } : {}),
+    ...(startGroup ? { startGroup: true } : {}),
   });
   const server = new McpServer({ name: SERVER_NAME, version: SERVER_VERSION }, { instructions });
   const { groups: _groups, unverified: _unverified, linkReuse: _linkReuse, tabWrites: _tabWrites, memberTabs: _memberTabs, ...shared } = link;
@@ -742,7 +749,9 @@ export function createMcpServer(link: LinkContext): McpServer {
       const how = startTab ? ` If the person has a tab with a friend of that name, this link isn't in it: chit_start_tab gives a link that lets it in with one Face ID, or starts one.` : "";
       throw new InputError(`group: "${cleanText(text, 120)}" is not one of this link's ledgers. This link's ledgers: ${ledgerList()}${notNow}.${how}`);
     }
-    throw new InputError(`group: "${cleanText(text, 120)}" is not one of this link's groups. This link's groups: ${link.groups.map((g) => g.name).join(", ")}${notNow}.`);
+    // MEMBER_GROUPS: a group the person is starting from chit_start_group's link is here once they finished on that page
+    const starting = link.memberGroups ? " If the person is starting it from chit_start_group's link, it is here once they finish on that page: ask them to say done first." : "";
+    throw new InputError(`group: "${cleanText(text, 120)}" is not one of this link's groups. This link's groups: ${link.groups.map((g) => g.name).join(", ")}${notNow}.${starting}`);
   }
 
   /** This link's ledgers as `group` takes them: a group's name; a tab's other person, "Dana (just you and Dana)". */
@@ -869,6 +878,7 @@ export function createMcpServer(link: LinkContext): McpServer {
     server.registerTool(name, { ...t.config, inputSchema: { ...t.config.inputSchema, group: groupField } }, handler);
   }
   if (startTab) registerStartTab(server, link);
+  if (startGroup) registerStartGroup(server, link);
   return server;
 }
 
@@ -2397,6 +2407,8 @@ function groupTools(ctx: McpContext): ToolSet {
         ? [`Inviting needs your passkey: open the dashboard (${link}), tap Invite, ${typed}; it gives you the join link to send.`]
         : [`Inviting needs the admin's passkey: ask ${admin ? admin.name : "the admin"} to open the dashboard (${link}), tap Invite and ${typed}; it gives them the join link to send.`];
       lines.push("That way nobody who holds a connector link, not even the server, can change who is in the group.");
+      // MEMBER_GROUPS: a new group with people is the other way in, with the person's own passkey too
+      if (ctx.memberGroups) lines.push("To start a new group with people, use chit_start_group: it gives a link, and one Face ID makes the group and invites them.");
       return {
         text: lines.join("\n"),
         data: { status: "info", dashboard_link: link, admin: admin ? { id: admin.id, name: admin.name } : null, ...(name ? { name } : {}) },

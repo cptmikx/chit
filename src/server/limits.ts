@@ -64,6 +64,10 @@ export const GROUPS_PER_HOUR = 20;
  * hold across concurrent requests and restarts. A start at time t counts until t + 24 h, exclusive. */
 export const TAB_CAPS = { perPerson: 3, total: 30, server: 50, windowMs: 86_400_000 } as const;
 
+/** Groups people start themselves (MEMBER_GROUPS), counted the same way as TAB_CAPS but apart from them (group_starts).
+ * Each one also counts as one of the GROUPS_PER_HOUR new groups the whole server takes. */
+export const GROUP_CAPS = { perPerson: 3, total: 20, server: 30, windowMs: 86_400_000 } as const;
+
 /** Random bytes in a create code (192 bits; 32 base64url characters). */
 export const CREATE_CODE_BYTES = 24;
 
