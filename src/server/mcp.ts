@@ -934,7 +934,7 @@ function groupTools(ctx: McpContext): ToolSet {
   async function sign(state: State, draft: Draft): Promise<SignedEvent> {
     // a connector link can be shared: it never sets where anyone is paid (the fold refuses it too: passkey-only), and
     // says how a payment was made only while PAY_TO_WRITES is on (an older app cannot read it)
-    if ((draft as { type: string }).type === "pay_to") throw new InputError("ways to be paid are set on the dashboard's Group tab, with the person's own passkey.");
+    if ((draft as { type: string }).type === "pay_to") throw new InputError("ways to be paid are set on the dashboard's Group tab, or for all of the person's groups at once on the start page, with their own passkey.");
     if (!payToOn && "via" in draft.body) throw new InputError("how a payment was made (via) is not switched on on this server.");
     const unsigned = {
       v: 1,
@@ -1311,7 +1311,7 @@ function groupTools(ctx: McpContext): ToolSet {
           "Tell the person this first.",
         ways.length
           ? `  ${asker}'s ways to be paid (signed by ${asker}'s passkey; give them exactly as here): ${ways.map(wayText).join(" · ")}`
-          : `  ${asker} has listed no ways to be paid: they add them on the dashboard's Group tab, or say how in person.`,
+          : `  ${asker} has listed no ways to be paid: they add them on the dashboard's Group tab (or the start page, for all their groups at once), or say how in person.`,
       );
       toData.push({ seq: r.seq, by: r.by, by_name: asker, at: r.ts, owed: owed.rows.map((x) => ({ amount: x.amt, currency: x.cur, formatted: money(x.amt, x.cur) })), ways });
     }

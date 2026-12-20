@@ -56,7 +56,8 @@ Also in the box:
   as yours asks for your passkey once); your other groups then follow on a phone it knows, and each can be turned off.
 - **Tick off what you've seen.** A private mark in History, the same on each of your devices. The others in the
   group never see it.
-- **Ways to pay, and asking for it.** List your Revolut tag, IBAN or USDC address, signed by your passkey. "Ask to pay"
+- **Ways to pay, and asking for it.** List your Revolut tag, IBAN or USDC address, signed by your passkey, in one group
+  or from the start page in all of them at once (one passkey check for each). "Ask to pay"
   tells the person who owes you, with your details ready to copy. Chit never moves money itself, and "paid" means someone
   said so.
 - **Where you stand, across everything.** The start page adds up all your groups and tabs, worked out on your phone.
