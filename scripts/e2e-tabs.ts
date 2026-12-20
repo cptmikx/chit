@@ -769,6 +769,76 @@ export async function tabsFlow(kit: TabKit, tmp: string): Promise<void> {
       check(!gone.card && !gone.sums.length && gone.kept === 0, "and nothing is worked out for a passkey that isn't in the records", gone);
     });
 
+    await step("t11e. Ways to pay me, once for all: Ana makes 'Lake weekend'; her start page lists her groups and tabs, the closed tab left out and said why; one Revolut tag, saved to each ticked one with one passkey check each (a second tap does nothing); a cancelled check stops the rest; every dashboard then shows it, and its Group tab points to the start page", async () => {
+      await ana.goto(`${origin}/new#${env.createKey}`);
+      await ana.waitFor("document.querySelector('#g-name')", "the create form");
+      await ana.type("#g-name", "Lake weekend");
+      await ana.type("#me-name", "Ana");
+      await ana.tap({ button: "Create group" });
+      const lake = await ana.waitFor<string>(kit.errorOr("#app", "document.querySelector('.welcome .linkbox')?.textContent.trim() || null"), "Lake weekend's connector link", 30_000);
+      must(!lake.startsWith("ERROR"), "Lake weekend is made", lake);
+      await ana.goto(`${origin}/`);
+      await ana.waitFor("document.querySelector('#ways > summary') || null", "'Ways to pay me' on the start page");
+      await ana.tap("#ways > summary");
+      const WHERE = "(() => { const l = [...document.querySelectorAll('.ways-where > li')]; if (!l.length) return null; return l.map((li) => ({ g: li.dataset.g, name: li.querySelector('.ways-name').firstChild.textContent, tab: !!li.querySelector('.ways-tab'), kind: li.className.replace('ways-at ', ''), on: li.querySelector('input').checked, off: li.querySelector('input').disabled, line: li.querySelector('.ways-line').textContent })); })()";
+      const listed = await ana.waitFor<Json[]>(WHERE, "her groups and tabs, looked at", 30_000);
+      const closed = listed.filter((x) => x.kind === "out");
+      const open = listed.filter((x) => x.kind !== "out");
+      check(
+        listed.some((x) => x.name === "Flat" && !x.tab) && listed.some((x) => x.name === "Lake weekend" && !x.tab) && open.some((x) => x.tab) && open.every((x) => x.kind === "none" && !x.on && x.line === "No ways there yet."),
+        "Flat, Lake weekend and her open tabs: 'No ways there yet.', nothing to tick while the list is empty",
+        listed,
+      );
+      check(closed.length >= 1 && closed.every((x) => x.off && !x.on && x.line === "Closed: nothing more can be added."), "the closed tab with Dana: left out, 'Closed: nothing more can be added.'", closed);
+      await ana.tap("#ways .pt-open");
+      await ana.waitFor("document.getElementById('pt-handle') || null", "the Revolut field");
+      await ana.type("#pt-handle", "anatravels");
+      await ana.tap("#ways .pt-add");
+      await ana.waitFor("document.querySelector('#ways .pt-list .pt-way') || null", "the tag on the list");
+      const ticked = await ana.eval<Json[]>(WHERE);
+      check(ticked.filter((x) => x.kind !== "out").every((x) => x.on && !x.off), "with the tag on the list, every open one is ticked", ticked);
+      const groups = open.filter((x) => !x.tab).length;
+      const tabs = open.length - groups;
+      const say = await ana.eval<string>("document.getElementById('ways-say')?.textContent ?? ''");
+      const many = (n: number, one: string) => (n ? `${n} ${one}${n === 1 ? "" : "s"}` : "");
+      check(say === `Saves to ${[many(groups, "group"), many(tabs, "tab")].filter(Boolean).join(" and ")}: your phone asks for your passkey ${open.length} times, one for each.`, "said before the tap: where it goes and how many passkey checks", say);
+      await shot(ana, "12d-ways-all", () => scrollTo(ana, "#ways", 12));
+      const s0 = await signs(ana);
+      // two taps in a row: the second does nothing
+      await ana.eval("(() => { const b = document.querySelector('#ways .pt-save'); b.click(); b.click(); return true; })()");
+      const done = await ana.waitFor<string>("(() => { const s = document.querySelector('#ways-body > .status'); return s && (s.classList.contains('ok') || s.classList.contains('error')) ? s.textContent.trim() : null; })()", "every place saved", 90_000);
+      check(done === `Saved in all ${open.length}.` && (await signs(ana)) === s0 + open.length, `'Saved in all ${open.length}.', one passkey check for each, not two`, { done, signs: (await signs(ana)) - s0 });
+      const after = await ana.eval<Json[]>(WHERE);
+      check(after.filter((x) => x.kind !== "out").every((x) => x.line === "Saved." && !x.on), "beside each: 'Saved.', and nothing left ticked", after);
+      await shot(ana, "12e-ways-saved", () => scrollTo(ana, ".ways-where", 60));
+      // the list cleared, and the first passkey check cancelled (as the phone answers a cancel): the rest aren't asked
+      await ana.tap("#ways .pt-remove");
+      await ana.waitFor("document.querySelector('#ways .pt-save') || null", "Save, with the cleared list to save");
+      await ana.eval("(() => { window.__get = navigator.credentials.get.bind(navigator.credentials); navigator.credentials.get = () => Promise.reject(new DOMException('The operation either timed out or was not allowed.', 'NotAllowedError')); return true; })()");
+      const s1 = await signs(ana);
+      try {
+        await ana.eval("(() => { document.querySelector('#ways .pt-save').click(); return true; })()");
+        const stop = await ana.waitFor<string>("(() => { const s = document.querySelector('#ways-body > .status'); return s && s.classList.contains('error') ? s.textContent.trim() : null; })()", "saving to stop", 60_000);
+        const lines = (await ana.eval<Json[]>(WHERE)).filter((x) => x.kind !== "out").map((x) => x.line);
+        check(
+          lines[0] === "The passkey check was cancelled, so nothing was signed here." && lines.slice(1).every((l: string) => l === "Not asked: you cancelled a passkey check before it.") && (await signs(ana)) === s1 && /^not in /.test(stop),
+          "a cancelled passkey check stops the rest: nothing signed, the others not asked, each said",
+          { stop, lines },
+        );
+      } finally {
+        await ana.eval("(() => { if (window.__get) navigator.credentials.get = window.__get; return true; })()");
+      }
+      const hrefs = await ana.eval<Record<string, string>>(`Object.fromEntries([...document.querySelectorAll('.home-lists li[data-g] a.grouplink')].map((a) => [a.closest('li').dataset.g, a.href]))`);
+      for (const x of open) {
+        must(!!hrefs[x.g], `${x.name} is on the start page`, hrefs);
+        await ana.goto(hrefs[x.g]!);
+        must((await kit.dashboardReady(ana)).ok, `${x.name} verifies`);
+        await openTab(ana, "group");
+        const shown = await ana.waitFor<Json>("(() => { const v = [...document.querySelectorAll('.pt-list .pt-val')].map((e) => e.textContent); return v.length ? { v, all: document.querySelector('.pt-all a')?.getAttribute('href') ?? null } : null; })()", `the ways in ${x.name}`);
+        check(shown.v.length === 1 && /anatravels/.test(shown.v[0]) && shown.all === "/#ways", `${x.name}'s Group tab: the Revolut tag, and the line to the start page`, shown);
+      }
+    });
+
     await step("t10. The same database with both switches off: the tabs read and take entries; closing is refused; /tab says it isn't on", async () => {
       await kit.stopProcess(server);
       server = null;
