@@ -20,6 +20,12 @@
  *   latest expiry it has there. Every stored event passed that check, so the rebuild takes every (key, group).
  * - `sessions` (key -> its first group) is the older index, kept and still filled the same way (first group wins), so
  *   an older server can open this database.
+ * - Memory: the folded states are kept up to STATE_CACHE_BYTES (the least recently used go first), so one large record
+ *   cannot push the others out of the process. What decides rights (members, links, closed) is kept for every group
+ *   folded so far (`facts`): small, and read inside transactions, where nothing may be folded.
+ * - Room: a record takes new entries up to MAX_GROUP_BYTES and just under MAX_EVENTS, at most MEMBER_SHARE of either by
+ *   one member, and a member has at most LIVE_LINKS_PER_MEMBER working links (`checkRoom`). These are this server's rules
+ *   for what it adds, not rules of the record: one that is past them already stays readable.
  * - `onchain_checks` (CHAIN_LOOKUP, src/server/onchain.ts): what the server found on chain for a crypto payment, one
  *   row per payment (group, seq), rewritten at each lookup. Not part of any record: no event, fold or hash depends on
  *   it, and losing it only means looking again. Made at boot only with the switch on; an older server ignores it.
@@ -35,7 +41,9 @@ import { activeSession, applyEvent } from "../core/chain.ts";
 import { canonical, nameKey, unb64 } from "../core/codec.ts";
 import { ed25519Verify, linkReuseMessage } from "../core/crypto.ts";
 import { ChainError } from "../core/errors.ts";
+import { MAX_EVENTS } from "../core/money.ts";
 import type { B64, IsoTime, MemberId, SignedEvent, State } from "../core/types.ts";
+import { LIVE_LINKS_PER_MEMBER, MAX_FOLD_BYTES, MAX_GROUP_BYTES, MEMBER_SHARE, SPARE_EVENTS, STATE_CACHE_BYTES } from "./limits.ts";
 
 export interface Head {
   seq: number;
@@ -63,6 +71,71 @@ export class BrokenError extends Error {
     this.name = "BrokenError";
   }
 }
+
+/** The new group's id is another group's. */
+export class GroupTakenError extends Error {
+  constructor() {
+    super("that group id is taken");
+    this.name = "GroupTakenError";
+  }
+}
+
+/** No room for this entry on this server (checkRoom). Nothing was written; the record stays readable. */
+export class FullError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "FullError";
+  }
+}
+
+/** The record is too large to be folded in this server's memory: the page still reads it, nothing else can. */
+export class TooLargeError extends Error {
+  constructor(bytes: number) {
+    super(`this group's record is too large for this server (${Math.round(bytes / 1024 / 1024)} MB): the dashboard can still read and download it, but nothing can be added. Start a new group`);
+    this.name = "TooLargeError";
+  }
+}
+
+/** The store's limits (limits.ts); tests set them low. */
+export interface StoreLimits {
+  cacheBytes: number;
+  foldBytes: number;
+  groupBytes: number;
+  groupEvents: number;
+  share: number;
+  liveLinks: number;
+}
+
+const STORE_LIMITS: StoreLimits = {
+  cacheBytes: STATE_CACHE_BYTES,
+  foldBytes: MAX_FOLD_BYTES,
+  groupBytes: MAX_GROUP_BYTES,
+  groupEvents: MAX_EVENTS - SPARE_EVENTS,
+  share: MEMBER_SHARE,
+  liveLinks: LIVE_LINKS_PER_MEMBER,
+};
+
+/** A folded group in short: its state without the entries, and how much each member stored in it. */
+interface Facts {
+  /** the state with no entries, cash or notes */
+  state: State;
+  bytes: number;
+  by: Map<MemberId, { events: number; bytes: number }>;
+}
+
+/** A state without its long lists: who is in, which links work, whether it is closed. */
+const light = (st: State): State => ({ ...st, entries: [], cash: [], assumptions: [] });
+
+/** These always find room: they take rights away or end a tab, and a full group may need them most. */
+const ALWAYS = new Set<SignedEvent["type"]>(["revoke", "remove_member", "close"]);
+
+/** The event types indexSessions reads, in an event's stored JSON. A text may hold the same words: it is then parsed for nothing. */
+const BRINGS_KEYS = /"type"\s*:\s*"(?:genesis|join|delegate)"/;
+
+/** Records up to this size are folded side by side; larger ones one at a time. */
+const SMALL_FOLD_BYTES = 1024 * 1024;
+/** Stored events read at once while folding. */
+const FOLD_STEP = 50;
 
 export class NotFoundError extends Error {
   constructor() {
@@ -230,20 +303,28 @@ export class KeyedMutex {
 
 export class Store {
   private readonly db: DatabaseSync;
+  /** folded states, the least recently used first, up to limits.cacheBytes of stored JSON */
   private readonly cache = new Map<string, State>();
+  private cached = 0;
+  /** every group folded so far, in short (reads inside transactions go here: they can't fold) */
+  private readonly facts = new Map<string, Facts>();
+  private readonly limits: StoreLimits;
   /** groups whose stored chain failed to fold, with why (append-only: it stays broken) */
   private readonly broken = new Map<string, string>();
-  /** for a broken group: the state up to its last entry that verifies */
+  /** for a broken group: the state up to its last entry that verifies, in short */
   private readonly lastGood = new Map<string, State>();
   private readonly loading = new Map<string, Promise<State>>();
   private readonly mutex = new KeyedMutex();
+  /** large records are folded one at a time */
+  private readonly folds = new KeyedMutex();
   private readonly appended: AppendListener[] = [];
   /** MEMBER_TABS: the passkey index (member_pkhs) and the tab starts (tab_starts) are kept */
   private readonly tabTables: boolean;
 
-  private constructor(db: DatabaseSync, tabTables: boolean) {
+  private constructor(db: DatabaseSync, tabTables: boolean, limits: StoreLimits) {
     this.db = db;
     this.tabTables = tabTables;
+    this.limits = limits;
   }
 
   /** Told after every stored append (one event or many), with the state before and after. */
@@ -263,7 +344,7 @@ export class Store {
 
   /** Opens (or creates) the database file; ":memory:" works too. `memberTabs`: keep the two tables tabs people start
    * themselves need (made then, and only then; the passkey index is rebuilt from the events at every open). */
-  static open(path: string, opts: { memberTabs?: boolean; onchain?: boolean } = {}): Store {
+  static open(path: string, opts: { memberTabs?: boolean; onchain?: boolean; limits?: Partial<StoreLimits> } = {}): Store {
     if (path !== ":memory:") mkdirSync(dirname(path), { recursive: true });
     const db = new DatabaseSync(path, { timeout: 5_000 });
     db.exec("PRAGMA journal_mode = WAL");
@@ -342,7 +423,7 @@ export class Store {
         CREATE INDEX IF NOT EXISTS onchain_next ON onchain_checks (next_at);
       `);
     }
-    const store = new Store(db, tabTables);
+    const store = new Store(db, tabTables, { ...STORE_LIMITS, ...opts.limits });
     store.rebuildSessionIndex();
     return store;
   }
@@ -351,11 +432,13 @@ export class Store {
     this.db.close();
   }
 
-  /** Re-derives the session index from the events (cheap: a JSON parse per event, no signature checks). */
+  /** Re-derives the session index from the events, a row at a time (the whole database never is in memory; no
+   * signature checks). Only the three types that bring a key or a passkey are parsed. */
   private rebuildSessionIndex(): void {
-    const rows = this.db.prepare("SELECT group_id, json FROM events ORDER BY rowid").all() as Array<{ group_id: string; json: string }>;
     this.transaction(() => {
-      for (const row of rows) this.indexSessions(row.group_id, JSON.parse(row.json) as SignedEvent);
+      for (const row of this.db.prepare("SELECT group_id, json FROM events ORDER BY rowid").iterate() as Iterable<{ group_id: string; json: string }>) {
+        if (BRINGS_KEYS.test(row.json)) this.indexSessions(row.group_id, JSON.parse(row.json) as SignedEvent);
+      }
     });
   }
 
@@ -551,7 +634,7 @@ export class Store {
    * label (none: it works nowhere). Groups whose record does not verify give it nothing.
    */
   async linkReach(key: B64, at: IsoTime, except?: string): Promise<{ expires: IsoTime; label: string } | null> {
-    for (const group of this.groupsOfSession(key)) if (group !== except) await this.state(group).catch(() => undefined);
+    for (const group of this.groupsOfSession(key)) if (group !== except) await this.rights(group).catch(() => undefined);
     return this.reachNow(key, at, except);
   }
 
@@ -559,7 +642,7 @@ export class Store {
   private reachNow(key: B64, at: IsoTime, except?: string): { expires: IsoTime; label: string } | null {
     let best: { expires: IsoTime; label: string } | null = null;
     for (const group of this.groupsOfSession(key)) {
-      const st = group === except ? undefined : this.cache.get(group);
+      const st = group === except ? undefined : this.facts.get(group)?.state;
       const s = st ? activeSession(st, key, at) : undefined;
       if (s && (!best || s.expires > best.expires)) best = { expires: s.expires, label: s.label };
     }
@@ -642,7 +725,7 @@ export class Store {
    */
   private async coveredByPasskey(group: string, event: SignedEvent, state: State): Promise<void> {
     const { key } = (event.type === "genesis" ? event.body.session : event.body) as { key: B64 };
-    for (const other of this.groupsOfSession(key)) await this.state(other).catch(() => undefined);
+    for (const other of this.groupsOfSession(key)) await this.rights(other).catch(() => undefined);
     this.coverageNow(group, event, state);
   }
 
@@ -652,7 +735,7 @@ export class Store {
     const pkh = state.members.find((m) => m.id === event.actor)?.pkh ?? null;
     let until: IsoTime | null = null;
     for (const other of this.groupsOfSession(body.key)) {
-      const st = other === group ? undefined : this.cache.get(other);
+      const st = other === group ? undefined : this.facts.get(other)?.state;
       if (!st) continue;
       const s = activeSession(st, body.key, event.ts);
       if (!s || pkh === null) continue;
@@ -679,7 +762,7 @@ export class Store {
     for (const { group_id: group } of rows) {
       let st: State;
       try {
-        st = await this.state(group);
+        st = await this.rights(group);
       } catch {
         continue; // unknown, or a record that does not verify: never a source
       }
@@ -697,7 +780,7 @@ export class Store {
   private async freshSource(from: { group: string; head: B64 }, pkh: B64): Promise<void> {
     let st: State | null = null;
     try {
-      st = await this.state(from.group);
+      st = await this.rights(from.group);
     } catch {
       // unknown, or a record that does not verify: never a source (said below, like any other)
     }
@@ -728,7 +811,7 @@ export class Store {
    */
   async tabsOf(pkh: B64): Promise<OwnTab[]> {
     if (!this.tabTables) return [];
-    for (const group of this.groupsOfPkh(pkh)) await this.state(group).catch(() => undefined);
+    for (const group of this.groupsOfPkh(pkh)) await this.rights(group).catch(() => undefined);
     return this.tabsNow(pkh);
   }
 
@@ -740,7 +823,7 @@ export class Store {
   private tabsNow(pkh: B64): OwnTab[] {
     const out: OwnTab[] = [];
     for (const group of this.groupsOfPkh(pkh)) {
-      const st = this.cache.get(group);
+      const st = this.facts.get(group)?.state;
       if (!st) continue; // unknown, or a record that does not verify
       const me = st.tab ? st.members.find((m) => m.pkh === pkh && m.joined_seq !== null && m.removed_seq === null) : undefined;
       const other = me ? st.members.find((m) => m.id !== me.id) : undefined;
@@ -756,7 +839,7 @@ export class Store {
     if (!this.tabTables) return null;
     const row = this.db.prepare("SELECT pkh FROM tab_successors WHERE source_group = ?").get(group) as { pkh: string } | undefined;
     if (!row) return null;
-    const st = await this.state(group);
+    const st = await this.rights(group);
     return st.members.find((m) => m.pkh === row.pkh)?.id ?? null;
   }
 
@@ -768,9 +851,66 @@ export class Store {
     return { recent: Number(recent.n), total: Number(total.n) };
   }
 
-  private insertEvent(group: string, event: SignedEvent, hash: B64): void {
-    this.db.prepare("INSERT INTO events (group_id, seq, hash, json) VALUES (?, ?, ?, ?)").run(group, event.seq, hash, canonical(event));
+  private insertEvent(group: string, event: SignedEvent, hash: B64, json: string): void {
+    this.db.prepare("INSERT INTO events (group_id, seq, hash, json) VALUES (?, ?, ?, ?)").run(group, event.seq, hash, json);
     this.indexSessions(group, event);
+  }
+
+  /**
+   * Whether this server takes one more entry in the record (`f`: the group before it, `bytes`: the entry's stored
+   * size), else FullError. Taking rights away and closing a tab always find room (ALWAYS).
+   */
+  private checkRoom(f: Facts, event: SignedEvent, bytes: number): void {
+    if (ALWAYS.has(event.type)) return;
+    const max = this.limits;
+    const mb = (n: number) => `${Math.round(n / 1024 / 1024)} MB`;
+    if (f.state.head.seq >= max.groupEvents || f.bytes + bytes > max.groupBytes) {
+      throw new FullError(`This group is full (${max.groupEvents.toLocaleString("en")} entries or ${mb(max.groupBytes)} at most on this server). It stays readable; start a new group to go on.`);
+    }
+    const mine = f.by.get(event.actor) ?? { events: 0, bytes: 0 };
+    const name = f.state.members.find((m) => m.id === event.actor)?.name ?? event.actor;
+    if (mine.events >= max.groupEvents * max.share || mine.bytes + bytes > max.groupBytes * max.share) {
+      throw new FullError(`${name} has used the room one person can have in a group (${Math.floor(max.groupEvents * max.share).toLocaleString("en")} entries or ${mb(max.groupBytes * max.share)} at most on this server). The others can still add entries.`);
+    }
+    if (event.type === "delegate") {
+      const working = f.state.sessions.filter((s) => s.member === event.actor && s.revoked_seq === null && s.expires > event.ts).length;
+      if (working >= max.liveLinks) throw new FullError(`${name} has ${working} connector links here that still work, the most one person can have in a group. Revoke one you don't use, then make the new one.`);
+    }
+  }
+
+  /** The group in short after one more entry. */
+  private grown(f: Facts, state: State, actor: MemberId, bytes: number): Facts {
+    const mine = f.by.get(actor) ?? { events: 0, bytes: 0 };
+    return { state: light(state), bytes: f.bytes + bytes, by: new Map(f.by).set(actor, { events: mine.events + 1, bytes: mine.bytes + bytes }) };
+  }
+
+  /** Keeps a folded group: in short for good, whole while there is room for it. */
+  private remember(group: string, state: State, facts: Facts): void {
+    this.forget(group);
+    this.facts.set(group, facts);
+    this.makeRoom(facts.bytes);
+    this.cache.set(group, state);
+    this.cached += facts.bytes;
+  }
+
+  /** Drops a group's whole state (`facts` stays): the next read folds it again. */
+  private forget(group: string): void {
+    if (this.cache.delete(group)) this.cached -= this.facts.get(group)?.bytes ?? 0;
+  }
+
+  /** Drops the least recently used states until `bytes` more fit, or none is left. */
+  private makeRoom(bytes: number): void {
+    for (const group of this.cache.keys()) {
+      if (this.cached + bytes <= this.limits.cacheBytes) return;
+      this.forget(group);
+    }
+  }
+
+  /** The group's state without its entries: who is in, which links work, whether it is closed. Folds it once. */
+  async rights(group: string): Promise<State> {
+    const known = this.facts.get(group);
+    if (known) return known.state;
+    return light(await this.state(group));
   }
 
   /** Whether an event is signed by its member's passkey (on the dashboard), not by a connector link. */
@@ -778,34 +918,24 @@ export class Store {
     return this.db.prepare("SELECT 1 FROM events WHERE group_id = ? AND seq = ? AND json_extract(json, '$.sig.alg') = 'webauthn'").get(group, seq) !== undefined;
   }
 
-  /** Folds a group's events once and caches the state. Throws NotFoundError for an unknown group. */
+  /** The group's state: from memory, else folded from its events. Throws NotFoundError for an unknown group,
+   * TooLargeError for a record larger than this server folds. */
   async state(group: string): Promise<State> {
     const cached = this.cache.get(group);
-    if (cached) return cached;
+    if (cached) {
+      // used now: the last one to go
+      this.cache.delete(group);
+      this.cache.set(group, cached);
+      return cached;
+    }
     const broken = this.broken.get(group);
     if (broken !== undefined) throw new BrokenError(broken);
     const pending = this.loading.get(group);
     if (pending) return pending;
-    const load = (async () => {
-      const rows = this.db.prepare("SELECT json FROM events WHERE group_id = ? ORDER BY seq").all(group) as Array<{ json: string }>;
-      if (rows.length === 0) throw new NotFoundError();
-      // the same fold as foldAll, one event at a time, so a group that breaks keeps what verified before the break
-      let state: State | null = null;
-      try {
-        for (const row of rows) state = await applyEvent(state, JSON.parse(row.json) as SignedEvent);
-      } catch (error) {
-        const detail = error instanceof ChainError ? `${error.code}: ${error.message}` : "an event cannot be read";
-        this.broken.set(group, detail);
-        if (state) this.lastGood.set(group, state);
-        throw new BrokenError(detail);
-      }
-      if (!state) throw new NotFoundError();
-      // An append that finished while we folded wins: it holds the newer state.
-      const raced = this.cache.get(group);
-      if (raced && raced.head.seq >= state.head.seq) return raced;
-      this.cache.set(group, state);
-      return state;
-    })();
+    const { n, bytes } = this.db.prepare("SELECT COUNT(*) AS n, COALESCE(SUM(octet_length(json)), 0) AS bytes FROM events WHERE group_id = ?").get(group) as { n: number; bytes: number };
+    if (n === 0) throw new NotFoundError();
+    if (bytes > this.limits.foldBytes) throw new TooLargeError(bytes);
+    const load = bytes <= SMALL_FOLD_BYTES ? this.fold(group, bytes) : this.folds.run("large", () => this.fold(group, bytes));
     this.loading.set(group, load);
     try {
       return await load;
@@ -814,11 +944,48 @@ export class Store {
     }
   }
 
+  /** Folds a group from its stored events, a few at a time, and keeps the state. `bytes`: what it takes, made free first. */
+  private async fold(group: string, bytes: number): Promise<State> {
+    this.makeRoom(bytes);
+    const step = this.db.prepare("SELECT seq, json FROM events WHERE group_id = ? AND seq > ? ORDER BY seq LIMIT ?");
+    const facts: Omit<Facts, "state"> = { bytes: 0, by: new Map() };
+    // the same fold as foldAll, one event at a time, so a group that breaks keeps what verified before the break
+    let state: State | null = null;
+    try {
+      let last = -1;
+      for (;;) {
+        const rows = step.all(group, last, FOLD_STEP) as Array<{ seq: number; json: string }>;
+        if (!rows.length) break;
+        for (const row of rows) {
+          const event = JSON.parse(row.json) as SignedEvent;
+          state = await applyEvent(state, event);
+          const size = Buffer.byteLength(row.json);
+          const mine = facts.by.get(event.actor) ?? { events: 0, bytes: 0 };
+          facts.by.set(event.actor, { events: mine.events + 1, bytes: mine.bytes + size });
+          facts.bytes += size;
+          last = row.seq;
+        }
+      }
+    } catch (error) {
+      const detail = error instanceof ChainError ? `${error.code}: ${error.message}` : "an event cannot be read";
+      this.broken.set(group, detail);
+      if (state) this.lastGood.set(group, light(state));
+      throw new BrokenError(detail);
+    }
+    if (!state) throw new NotFoundError();
+    // An append that finished while we folded wins: it holds the newer state.
+    const raced = this.cache.get(group);
+    if (raced && raced.head.seq >= state.head.seq) return raced;
+    this.remember(group, state, { state: light(state), ...facts });
+    return state;
+  }
+
   /**
    * Creates a group from its genesis event. The caller has checked origin, view hash and time; this verifies the
    * event itself (applyEvent) before anything is written. With `code` (a create code's hash), the code is marked used
    * in the same transaction: the group and the used mark land together or not at all, so a failed creation never
-   * burns a code, and of two creations racing on one code exactly one gets it (the other: CreateCodeError).
+   * burns a code, and of two creations racing on one code exactly one gets it (the other: CreateCodeError). `admit` runs
+   * last of the checks, right before the write (the hour's limit counts only what is written): it refuses by throwing.
    */
   async createGroup(
     genesis: SignedEvent,
@@ -826,12 +993,11 @@ export class Store {
     createdAt: IsoTime,
     code?: { hash: string; at: number },
     tab?: { at: number; caps: TabCaps; once?: boolean },
+    admit?: () => void,
   ): Promise<State> {
     const group = genesis.group;
     return this.mutex.run(group, async () => {
-      if (this.groupExists(group)) throw new ChainError("duplicate", "A group with that id already exists.");
       const state = await applyEvent(null, genesis);
-      await this.checkSessionKeys(group, genesis, undefined, state.tab ? state : undefined);
       // a tab a person starts themselves (MEMBER_TABS): their passkey (the genesis signature proved it) must be a joined
       // member of a record here that is not a tab; found by folding, checked again inside the transaction below
       const pkh = state.members[0]!.pkh!;
@@ -842,6 +1008,10 @@ export class Store {
       if (from) await this.freshSource(from, pkh);
       const source = tab && !from ? await this.tabSource(pkh) : null;
       if (tab && (!state.tab || (!from && !source))) throw new TabStartError("not_eligible", "Only someone who is in a group on this server can start a tab.");
+      // only now: whether an id is taken or a link is known here is no answer for someone who may not start one
+      if (this.groupExists(group)) throw new GroupTakenError();
+      await this.checkSessionKeys(group, genesis, undefined, state.tab ? state : undefined);
+      const json = canonical(genesis);
       const once = !!tab?.once && !from;
       if (once) await this.tabsOf(pkh); // folds them; decided below
       this.transaction(() => {
@@ -858,15 +1028,15 @@ export class Store {
         let sourceSeq = 0;
         if (from) {
           // again inside the transaction: of two starts from one closed tab, exactly one gets past this
-          const now = this.cache.get(from.group);
+          const now = this.facts.get(from.group)?.state;
           this.freshCheck(now, from, pkh);
           this.db.prepare("INSERT INTO tab_successors (source_group, group_id, pkh) VALUES (?, ?, ?)").run(from.group, group, pkh);
           sourceSeq = now!.head.seq;
         } else if (tab && source) {
           // in the same transaction as the creation, so neither a removal since the fold nor a request racing this one
-          // gets past it: the cached state is what every committed append left (single process), and the counts see
+          // gets past it: the state in `facts` is what every committed append left (single process), and the counts see
           // every row committed before. Rolling window: a start at time t counts until t + windowMs (exclusive).
-          const now = this.cache.get(source.group);
+          const now = this.facts.get(source.group)?.state;
           if (!now || !eligible(now, pkh)) {
             throw new TabStartError("not_eligible", "Only someone who is in a group on this server can start a tab.");
           }
@@ -890,10 +1060,12 @@ export class Store {
             .run(code.at, group, code.hash);
           if (Number(used.changes) !== 1) throw new CreateCodeError();
         }
+        admit?.();
         this.db.prepare("INSERT INTO groups (id, view_key, created_at) VALUES (?, ?, ?)").run(group, viewKey, createdAt);
-        this.insertEvent(group, genesis, state.head.hash);
+        this.insertEvent(group, genesis, state.head.hash, json);
       });
-      this.cache.set(group, state);
+      const bytes = Buffer.byteLength(json);
+      this.remember(group, state, { state: light(state), bytes, by: new Map([[genesis.actor, { events: 1, bytes }]]) });
       return state;
     });
   }
@@ -902,11 +1074,12 @@ export class Store {
    * Appends one event, serialised per group. `build` gets the latest state and returns the signed event (or throws,
    * e.g. StaleError); the event is verified by applyEvent BEFORE the INSERT. Nothing is written on any error.
    * `linkProof`: with a delegate of a connector link the person already uses in another group (checkSessionKeys).
+   * `admit`: as in createGroup.
    */
   async append(
     group: string,
     build: (state: State) => Promise<SignedEvent>,
-    opts: { linkProof?: B64; tabCoverage?: boolean } = {},
+    opts: { linkProof?: B64; tabCoverage?: boolean; admit?: () => void } = {},
   ): Promise<{ event: SignedEvent; state: State; previous: State }> {
     return this.mutex.run(group, async () => {
       const previous = await this.state(group);
@@ -915,11 +1088,16 @@ export class Store {
       const state = await applyEvent(previous, event);
       const coverage = opts.tabCoverage ? previous : undefined;
       const { proven } = await this.checkSessionKeys(group, event, opts.linkProof, coverage);
+      const json = canonical(event);
+      const bytes = Buffer.byteLength(json);
+      const before = this.facts.get(group)!; // state() above left it, and the group's lock is ours
+      this.checkRoom(before, event, bytes);
       this.transaction(() => {
         this.sessionKeysNow(group, event, proven, coverage);
-        this.insertEvent(group, event, state.head.hash);
+        opts.admit?.();
+        this.insertEvent(group, event, state.head.hash, json);
       });
-      this.cache.set(group, state);
+      this.remember(group, state, this.grown(before, state, event.actor, bytes));
       this.tell(group, [event], previous, state);
       return { event, state, previous };
     });
@@ -939,7 +1117,8 @@ export class Store {
       const previous = await this.state(group);
       let working = previous;
       let open = true;
-      const done: Array<{ event: SignedEvent; hash: B64 }> = [];
+      const done: Array<{ event: SignedEvent; hash: B64; json: string }> = [];
+      let facts = this.facts.get(group)!;
       const apply = async (event: SignedEvent): Promise<State> => {
         if (!open) throw new Error("appendMany: apply called after build returned");
         if (event.group !== group) throw new ChainError("bad_shape", "The event is for another group.");
@@ -950,8 +1129,12 @@ export class Store {
             if (sessionKeysOf(earlier.event).includes(key)) throw new ChainError("duplicate", "That session key is used twice.");
           }
         }
+        const json = canonical(event);
+        const bytes = Buffer.byteLength(json);
+        this.checkRoom(facts, event, bytes);
+        facts = this.grown(facts, next, event.actor, bytes);
         working = next;
-        done.push({ event, hash: next.head.hash });
+        done.push({ event, hash: next.head.hash, json });
         return next;
       };
       try {
@@ -961,9 +1144,9 @@ export class Store {
       }
       if (done.length > 0) {
         this.transaction(() => {
-          for (const { event, hash } of done) this.insertEvent(group, event, hash);
+          for (const { event, hash, json } of done) this.insertEvent(group, event, hash, json);
         });
-        this.cache.set(group, working);
+        this.remember(group, working, facts);
         this.tell(group, done.map((d) => d.event), previous, working);
       }
       return { events: done.map((d) => d.event), state: working, previous };
@@ -1008,21 +1191,41 @@ export class Store {
   }
 
   /**
-   * One page: at most `limit` events after `after` (seq), in order, the head, and whether more follow. Straight from
-   * the database; never the whole chain at once.
+   * Where one page ends: at most `limit` events after `after` (seq) and about `bytes` bytes of them (always at least
+   * one), the head, and whether more follow. Sizes only: no event is read.
    */
-  eventsAfter(group: string, after: number, limit: number): { events: SignedEvent[]; head: Head; more: boolean } {
-    const last = this.db.prepare("SELECT seq, hash, json FROM events WHERE group_id = ? ORDER BY seq DESC LIMIT 1").get(group) as
-      | { seq: number; hash: string; json: string }
+  pageAfter(group: string, after: number, limit: number, bytes: number): { to: number; head: Head; more: boolean } {
+    const last = this.db.prepare("SELECT seq, hash, json_extract(json, '$.ts') AS ts FROM events WHERE group_id = ? ORDER BY seq DESC LIMIT 1").get(group) as
+      | { seq: number; hash: string; ts: string }
       | undefined;
     if (!last) throw new NotFoundError();
-    const rows = this.db.prepare("SELECT json FROM events WHERE group_id = ? AND seq > ? ORDER BY seq LIMIT ?").all(group, after, limit + 1) as Array<{
-      json: string;
+    const rows = this.db.prepare("SELECT seq, octet_length(json) AS size FROM events WHERE group_id = ? AND seq > ? ORDER BY seq LIMIT ?").all(group, after, limit + 1) as Array<{
+      seq: number;
+      size: number;
     }>;
-    const more = rows.length > limit;
-    const page = more ? rows.slice(0, limit) : rows;
-    const head: Head = { seq: Number(last.seq), hash: last.hash, ts: (JSON.parse(last.json) as SignedEvent).ts };
-    return { events: page.map((row) => JSON.parse(row.json) as SignedEvent), head, more };
+    let n = 0;
+    for (let sum = 0; n < rows.length && n < limit; n++) {
+      sum += rows[n]!.size;
+      if (n > 0 && sum > bytes) break;
+    }
+    return { to: n ? rows[n - 1]!.seq : after, head: { seq: last.seq, hash: last.hash, ts: last.ts }, more: n < rows.length };
+  }
+
+  /** The stored JSON of the events after `after`, up to `to`, a few at a time. */
+  *storedJson(group: string, after: number, to: number): Generator<string> {
+    const step = this.db.prepare("SELECT seq, json FROM events WHERE group_id = ? AND seq > ? AND seq <= ? ORDER BY seq LIMIT 4");
+    for (let at = after; at < to; ) {
+      const rows = step.all(group, at, to) as Array<{ seq: number; json: string }>;
+      if (!rows.length) return;
+      for (const row of rows) yield row.json;
+      at = rows[rows.length - 1]!.seq;
+    }
+  }
+
+  /** One page as events (pageAfter). */
+  eventsAfter(group: string, after: number, limit: number, bytes = Number.MAX_SAFE_INTEGER): { events: SignedEvent[]; head: Head; more: boolean } {
+    const { to, head, more } = this.pageAfter(group, after, limit, bytes);
+    return { events: [...this.storedJson(group, after, to)].map((json) => JSON.parse(json) as SignedEvent), head, more };
   }
 }
 

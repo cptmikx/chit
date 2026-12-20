@@ -216,7 +216,8 @@ export class TickSync {
   async link(group: string, body: unknown): Promise<LinkedDevice> {
     if (!body || typeof body !== "object" || Array.isArray(body)) throw new TickError(400, "body must be {challenge, sig}");
     const b = body as Record<string, unknown>;
-    if (!this.links.take(group)) throw new TickError(429, "too many tries this hour");
+    const slot = this.links.take(group);
+    if (!slot) throw new TickError(429, "too many tries this hour");
     const challenge = this.spend(group, b.challenge);
     const sig = b.sig as SigWebAuthn;
     if (!sig || typeof sig !== "object" || sig.alg !== "webauthn" || typeof sig.cred !== "string") throw new TickError(400, "sig must be a passkey assertion");
@@ -225,7 +226,7 @@ export class TickSync {
     if (!m || !m.passkey) throw new TickError(403, "that passkey isn't a member here", { code: "not_member" });
     if (!(await verifyWebAuthn(sig, m.passkey.spki, challenge, this.origin, this.rpId))) throw new TickError(403, "the passkey's signature doesn't check out");
     const made = this.issue(group, m.id, m.passkey.cred);
-    this.links.refund(group);
+    this.links.refund(group, slot);
     return made;
   }
 

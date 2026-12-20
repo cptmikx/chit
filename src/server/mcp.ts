@@ -110,9 +110,19 @@ import {
   whenText,
   said,
 } from "./format.ts";
-import { DUPLICATE_WINDOW_MS, IMPORTS_PER_HOUR, MAX_AMEND_CHANGES, MAX_IMPORT_ENTRIES, type WriteLimiter } from "./limits.ts";
+import {
+  DUPLICATE_WINDOW_MS,
+  HISTORY_PAGE_BYTES,
+  IMPORTS_PER_HOUR,
+  Lanes,
+  MAX_AMEND_CHANGES,
+  MAX_IMPORT_ENTRIES,
+  MCP_ANSWER_BYTES,
+  RECORD_PAGE_BYTES,
+  type WriteLimiter,
+} from "./limits.ts";
 import { dashboardLink, notifyLinkOf } from "./links.ts";
-import { StaleError, type Store } from "./store.ts";
+import { FullError, StaleError, TooLargeError, type Store } from "./store.ts";
 import { DAYS_PER_CALL, WRITE_BUDGET_MS, type Market, type RateTable } from "./rates.ts";
 import { allConverted, entryIn, marketDays, notConverted, nothingConverts, shareIn, viewIn, viewRatesLine, type DayTables, type ViewRates } from "./convert.ts";
 import { dayRange } from "../core/show.ts";
@@ -292,6 +302,8 @@ export interface McpContext {
   importLimiter: WriteLimiter;
   /** confirmed chit_amend calls (each also counts as one write in `limiter`) */
   amendLimiter: WriteLimiter;
+  /** chit_import and chit_amend calls, previews too */
+  batchLimiter: WriteLimiter;
   /** logs a tool call outcome: tool name and ok/error kind only */
   log: (fields: Record<string, string | number | boolean>) => void;
   /** SAID_BY_WRITES: the write tools take said_by and chit_group says when a link is shared */
@@ -370,8 +382,9 @@ interface Out {
   data: Record<string, unknown>;
   /** the state this result describes (for the fingerprints); default: the group's current state */
   state?: State;
-  /** content blocks that go before the text (chit_record's raw events) */
-  before?: string[];
+  /** JSON that goes out as text before the text, in place of the structured data (chit_record's raw events: every client
+   * shows text, and the record is too large to send twice) */
+  json?: string;
 }
 
 type Draft =
@@ -742,7 +755,7 @@ export function createMcpServer(link: LinkContext): McpServer {
   async function defaultGroup(): Promise<{ g: LinkGroup; wrote: boolean }> {
     // an archived group is over: while any group is open, the default is one of the open ones
     const open: LinkGroup[] = [];
-    for (const g of link.groups) if (!(await link.store.state(g.group)).archived) open.push(g);
+    for (const g of link.groups) if (!(await link.store.rights(g.group)).archived) open.push(g);
     const pool = open.length ? open : link.groups;
     let best: { g: LinkGroup; ts: string; order: number } | undefined;
     for (const g of pool) {
@@ -814,9 +827,24 @@ export function createMcpServer(link: LinkContext): McpServer {
     return { ...detail, content, structuredContent: { groups: rows, ...notNow, default_group: { id: def.group, name: def.name }, ...(detail.structuredContent ?? {}) } };
   }
 
+  // several calls in one request run one after another, and stop once they have answered enough
+  const turns = new Lanes(1);
+  let answered = 0;
+  const inTurn = (name: string, handler: ToolHandler): ToolHandler => (args) =>
+    turns.run("", async () => {
+      if (answered >= MCP_ANSWER_BYTES) {
+        link.log({ tool: name, ok: false, error: "answer_size" });
+        const error = "Not done: this request asked for too much at once. Nothing was read or written by this call; make it again on its own.";
+        return { content: [{ type: "text", text: error }], structuredContent: { status: "error", error }, isError: true };
+      }
+      const result = await handler(args);
+      answered += Buffer.byteLength(JSON.stringify(result));
+      return result;
+    });
+
   const templates = toolsFor(link.groups[0]!, false);
   for (const [name, t] of templates) {
-    server.registerTool(name, { ...t.config, inputSchema: { ...t.config.inputSchema, group: groupField } }, async (args: Record<string, unknown>) => {
+    const handler = inTurn(name, async (args) => {
       const { group: asked, ...rest } = args;
       let pick: { g: LinkGroup; assumed: boolean; wrote: boolean };
       try {
@@ -835,6 +863,7 @@ export function createMcpServer(link: LinkContext): McpServer {
       if (name === "chit_group" && multi && !(typeof asked === "string" && asked.trim()) && !result.isError) return groupList(pick.g, pick.wrote, result);
       return result;
     });
+    server.registerTool(name, { ...t.config, inputSchema: { ...t.config.inputSchema, group: groupField } }, handler);
   }
   if (startTab) registerStartTab(server, link);
   return server;
@@ -890,8 +919,9 @@ function groupTools(ctx: McpContext): ToolSet {
   const requestOn = ctx.requestWrites === true;
   const payToOn = ctx.payToWrites === true;
   const autoOn = ctx.autoRate === true && ctx.market !== undefined;
-  /** the write caps count per group and connector link: busy in one group, a link can still write in another */
-  const limitKey = `${group}:${ctx.sessionKey}`;
+  /** the write caps count per group and member, whichever of their links wrote: busy in one group, a person can still
+   * write in another */
+  const limitKey = `${group}:${me}`;
   const tools: ToolSet = new Map();
   const server = {
     registerTool<A>(name: string, config: ToolConfig, handler: (args: A) => Promise<CallToolResult>): void {
@@ -963,7 +993,14 @@ function groupTools(ctx: McpContext): ToolSet {
     return { tables: (d) => got.get(d) };
   }
 
-  const writeLimit = () => new InputError(`Write limit reached (${ctx.limiter.limit} writes an hour per connector link in this group). Nothing was written; try again later.`);
+  const writeLimit = () => new InputError(`Write limit reached (${ctx.limiter.limit} writes an hour per person in this group, all their connector links together). Nothing was written; try again later.`);
+
+  /** One chit_import or chit_amend call, preview or not: each builds and signs every entry. */
+  function countBatch(): void {
+    if (!ctx.batchLimiter.take(limitKey)) {
+      throw new InputError(`Too many chit_import and chit_amend calls in the last hour (${ctx.batchLimiter.limit} per person in this group, previews too). Nothing was written; try again later.`);
+    }
+  }
 
   /** Takes a write slot (given back when nothing is written), then appends inside the group's lock. */
   async function commit(make: (state: State) => Promise<Draft>): Promise<{ event: SignedEvent; state: State }> {
@@ -1054,14 +1091,14 @@ function groupTools(ctx: McpContext): ToolSet {
       data = { ...data, group_id: group, group_name: ctx.multi.name, ...(ctx.multi.tab ? { tab_with: ctx.multi.tab.other } : {}) };
     }
     try {
-      const s = await stamp(out.state ?? (await store.state(group)));
+      const s = await stamp(out.state ?? (await store.rights(group)));
       text = `${text}\n${s.line}`;
       data = { ...data, head: s.head, group: s.group };
     } catch {
       // no fingerprint rather than no answer
     }
-    const content = [...(out.before ?? []).map((t) => ({ type: "text" as const, text: t })), { type: "text" as const, text }];
-    return { content, structuredContent: data, ...(isError ? { isError: true } : {}) };
+    if (out.json !== undefined) return { content: [{ type: "text", text: out.json }, { type: "text", text }] };
+    return { content: [{ type: "text", text }], structuredContent: data, ...(isError ? { isError: true } : {}) };
   }
 
   function run<A>(tool: string, body: (args: A) => Promise<Out>): (args: A) => Promise<CallToolResult> {
@@ -1091,6 +1128,9 @@ function groupTools(ctx: McpContext): ToolSet {
         } else if (error instanceof ChainError) {
           message = chainMessage(error);
           kind = `chain:${error.code}`;
+        } else if (error instanceof FullError || error instanceof TooLargeError) {
+          message = `${error instanceof FullError ? error.message : `Not possible: ${error.message}.`} Nothing was written.`;
+          kind = "full";
         } else if (error instanceof StaleError) {
           message = "Someone else wrote at the same moment. Nothing was written; call again.";
           kind = "stale";
@@ -2019,19 +2059,33 @@ function groupTools(ctx: McpContext): ToolSet {
         ]
           .filter((r) => r.keep && (args.before_seq === undefined || r.seq < args.before_seq) && (args.include_voided !== false || !r.voided))
           .sort((a, b) => b.seq - a.seq);
-        const page = rows.slice(0, limit);
-        const more = rows.length > page.length;
+        const wanted = rows.slice(0, limit);
         if (viewTo) {
-          const onPage = new Set(page.map((r) => r.seq));
+          const onPage = new Set(wanted.map((r) => r.seq));
           tables = await dayTables(marketDays(state.entries.filter((e) => onPage.has(e.seq)), viewTo, viewRates));
         }
+        // at most `limit` rows and about HISTORY_PAGE_BYTES of them, at least one: the rest is the next page
+        const page: Row[] = [];
+        const lines: string[] = [];
+        const datas: Array<Record<string, unknown>> = [];
+        let size = 0;
+        for (const r of wanted) {
+          const line = r.line();
+          const data = r.data();
+          size += Buffer.byteLength(line) + Buffer.byteLength(JSON.stringify(data));
+          if (page.length && size > HISTORY_PAGE_BYTES) break;
+          page.push(r);
+          lines.push(line);
+          datas.push(data);
+        }
+        const more = rows.length > page.length;
         // notes carry no hash in the folded state: take every row's stored hash from the record itself
         const stored = store.hashesOf(group, page.filter((r) => r.hash === undefined).map((r) => r.seq));
         const fingerprints = page.map((r) => {
           const hash = r.hash ?? stored.get(r.seq);
           return { seq: r.seq, ...(hash ? { hash, fingerprint: ledgerFingerprint(r.seq, hash) } : {}) };
         });
-        const lines = page.length ? page.map((r) => r.line()) : ["Nothing matches."];
+        if (!lines.length) lines.push("Nothing matches.");
         if (more) lines.push(`More: before_seq ${page[page.length - 1]!.seq}`);
         if (viewTo) lines.push(`In ${viewTo}: ${viewRatesLine(viewTo, viewRates, daily)}`);
         const filters = {
@@ -2044,7 +2098,7 @@ function groupTools(ctx: McpContext): ToolSet {
         return {
           text: lines.join("\n"),
           data: {
-            entries: page.map((r) => ({ ...r.data(), ...(r.hash === undefined && stored.has(r.seq) ? { hash: stored.get(r.seq) } : {}) })),
+            entries: page.map((r, i) => ({ ...datas[i]!, ...(r.hash === undefined && stored.has(r.seq) ? { hash: stored.get(r.seq) } : {}) })),
             fingerprints,
             members: state.members.map((m) => ({ id: m.id, name: m.name, confirmed_seq: m.confirmed_seq ?? null })),
             ...(more ? { next_before_seq: page[page.length - 1]!.seq } : {}),
@@ -2066,8 +2120,8 @@ function groupTools(ctx: McpContext): ToolSet {
     {
       title: "The raw signed record, for checking it with code",
       description:
-        "The group's signed events exactly as stored (every entry, note, membership change and passkey confirmation), oldest first, one page at a time: " +
-        "after_seq (default 0) and limit (default 200, at most 200); while more is true, call again with after_seq = next_after_seq. " +
+        "The group's signed events exactly as stored (every entry, note, membership change and passkey confirmation), oldest first, one page at a time, as JSON text: " +
+        "after_seq (default 0) and limit (default 200, at most 200; a page of long entries holds fewer); while more is true, call again with after_seq = next_after_seq. " +
         "Only for verifying the ledger with code (each event's hash is sha256 of its canonical JSON and the next event's prev; scripts/verify.ts in the Chit repo checks every hash and signature). To read entries, use chit_history.",
       inputSchema: {
         after_seq: z.number().int().min(0).optional().describe("Events after this # (default 0: from the start)."),
@@ -2076,17 +2130,16 @@ function groupTools(ctx: McpContext): ToolSet {
       annotations: read,
     },
     run("chit_record", async (args: { after_seq?: number; limit?: number }) => {
-      const state = await store.state(group);
       const after = args.after_seq ?? 0;
-      const page = store.eventsAfter(group, after, args.limit ?? 200);
-      const last = page.events.length ? page.events[page.events.length - 1]!.seq : undefined;
-      const span = last === undefined ? `No events after #${after}` : `Signed events #${page.events[0]!.seq} to #${last} of ${page.head.seq}, exactly as stored`;
-      const record = { events: page.events, more: page.more, head: page.head };
+      const { to, head, more } = store.pageAfter(group, after, args.limit ?? 200, RECORD_PAGE_BYTES);
+      const events = [...store.storedJson(group, after, to)];
+      const span = events.length ? `Signed events #${after + 1} to #${to} of ${head.seq}, exactly as stored` : `No events after #${after}`;
+      const rest = { more, ...(more ? { next_after_seq: to } : {}), record_head: head };
       return {
-        text: `${span} (the JSON is in the block above).${page.more && last !== undefined ? ` More: after_seq ${last}` : ""}`,
-        data: { events: page.events, more: page.more, ...(page.more && last !== undefined ? { next_after_seq: last } : {}), record_head: page.head },
-        before: [JSON.stringify(record)],
-        state,
+        text: `${span} (the JSON is in the block above).${more ? ` More: after_seq ${to}` : ""}`,
+        data: {},
+        // the stored text as it is: no event is parsed and written again
+        json: `{"events":[${events.join(",")}],${JSON.stringify(rest).slice(1)}`,
       };
     }),
   );
@@ -2729,6 +2782,7 @@ function groupTools(ctx: McpContext): ToolSet {
       annotations: write,
     },
     run("chit_import", async (args: ImportArgs) => {
+      countBatch();
       const source = cleanText(args.source, 120);
       if (!source) throw new InputError('source: say where it comes from, e.g. "Splitwise, as of 2026-12-09".');
       const mode: BatchMode = { imported: source };
@@ -2756,7 +2810,7 @@ function groupTools(ctx: McpContext): ToolSet {
       if (!args.confirmed) return preview(await store.state(group));
       const token = args.confirm_token?.trim();
       if (!token) return needsToken(await preview(await store.state(group)), "chit_import");
-      const limitText = `Import limit reached (${ctx.importLimiter.limit} imports an hour per connector link in this group). Nothing was written; try again later.`;
+      const limitText = `Import limit reached (${ctx.importLimiter.limit} imports an hour per person in this group). Nothing was written; try again later.`;
       if (!ctx.importLimiter.available(limitKey)) throw new InputError(limitText);
       let result!: BatchRun;
       let im!: ImportMatches;
@@ -2831,6 +2885,7 @@ function groupTools(ctx: McpContext): ToolSet {
       annotations: write,
     },
     run("chit_amend", async (args: AmendArgs) => {
+      countBatch();
       const given = optText(args.reason, 300);
       const reason = given ? withoutChatQuote(given) || undefined : undefined;
       const plain: BatchMode = { amend: reason ? { reason } : {} };
@@ -2844,7 +2899,7 @@ function groupTools(ctx: McpContext): ToolSet {
       if (!args.confirmed) return preview(await store.state(group));
       const token = args.confirm_token?.trim();
       if (!token) return needsToken(await preview(await store.state(group)), "chit_amend");
-      const limitText = `Amend limit reached (${ctx.amendLimiter.limit} chit_amend calls an hour per connector link in this group). Nothing was written; try again later.`;
+      const limitText = `Amend limit reached (${ctx.amendLimiter.limit} chit_amend calls an hour per person in this group). Nothing was written; try again later.`;
       if (!ctx.amendLimiter.available(limitKey)) throw new InputError(limitText);
       let result!: BatchRun;
       const { events, state: after, previous } = await ctx.limiter.counted(limitKey, writeLimit, () =>

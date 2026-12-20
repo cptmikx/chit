@@ -507,7 +507,9 @@ async function mcp(link: string): Promise<Client> {
 
 async function tool(client: Client, name: string, args: Json = {}): Promise<ToolResult> {
   const res = (await client.callTool({ name, arguments: args })) as { content: Array<{ type: string; text?: string }>; structuredContent?: unknown; isError?: boolean };
-  return { text: res.content.map((c) => c.text ?? "").join("\n"), data: res.structuredContent, isError: res.isError === true };
+  // chit_record sends its events once, as JSON text
+  const data = res.structuredContent ?? (res.content.length > 1 ? JSON.parse(res.content[0]!.text ?? "") : undefined);
+  return { text: res.content.map((c) => c.text ?? "").join("\n"), data, isError: res.isError === true };
 }
 
 async function ok(client: Client, name: string, args: Json = {}): Promise<ToolResult> {

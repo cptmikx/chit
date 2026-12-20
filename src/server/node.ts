@@ -1,7 +1,7 @@
 /** Runs a web-standard handler (Request in, Response out) on node:http. */
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { Readable } from "node:stream";
-import { BODY_DEADLINE_MS, MAX_BODY_BYTES, MCP_MAX_BODY_BYTES } from "./limits.ts";
+import { BODY_DEADLINE_MS, MAX_BODY_BYTES, MCP_MAX_BODY_BYTES, UNREAD_BYTES, UNREAD_MS } from "./limits.ts";
 
 export type Handler = (request: Request) => Promise<Response>;
 
@@ -38,10 +38,31 @@ export function toWebRequest(req: IncomingMessage, signal: AbortSignal): Request
   } as RequestInit);
 }
 
-/** Resolves on drain, or as soon as the socket closes (a client that left never drains). */
-function drained(res: ServerResponse): Promise<void> {
+/** Answers being sent go out in pieces of this size, so a slow reader that still takes some is told from one that
+ * takes nothing. */
+const PIECE = 64 * 1024;
+
+/** Answers whose reader is behind, and what each still holds in memory, the one waiting longest first. */
+const unread = new Map<ServerResponse, number>();
+
+/** Resolves on drain, or as soon as the socket closes (a client that left never drains). `held`: what waits with it. A
+ * reader that takes nothing for UNREAD_MS is cut off, and when all that waits is more than UNREAD_BYTES, those waiting
+ * longest are: connections that are opened and never read must not fill the memory. */
+function drained(res: ServerResponse, held: number): Promise<void> {
   return new Promise<void>((resolve) => {
+    const timer = setTimeout(() => res.destroy(), UNREAD_MS);
+    timer.unref();
+    unread.set(res, held);
+    let sum = 0;
+    for (const n of unread.values()) sum += n;
+    for (const [slow, n] of unread) {
+      if (sum <= UNREAD_BYTES) break;
+      sum -= n;
+      slow.destroy();
+    }
     const done = () => {
+      clearTimeout(timer);
+      unread.delete(res);
       res.off("drain", done);
       res.off("close", done);
       resolve();
@@ -71,7 +92,9 @@ export async function sendWebResponse(response: Response, res: ServerResponse, m
     while (!res.destroyed) {
       const { done, value } = await reader.read();
       if (done) break;
-      if (!res.write(value)) await drained(res);
+      for (let at = 0; at < value.byteLength && !res.destroyed; at += PIECE) {
+        if (!res.write(value.subarray(at, at + PIECE))) await drained(res, value.byteLength - at);
+      }
     }
   } finally {
     reader.cancel().catch(() => {});

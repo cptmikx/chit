@@ -53,15 +53,21 @@ import { ChainError } from "../core/errors.ts";
 import type { SignedEvent, State } from "../core/types.ts";
 import {
   AMENDS_PER_HOUR,
+  BATCH_CALLS_PER_HOUR,
   CLOCK_SKEW_MS,
   CREATE_CODE_BYTES,
   CREATE_CODE_LABEL_MAX,
   EVENTS_PAGE,
+  EVENTS_PAGE_BYTES,
   GROUPS_PER_HOUR,
   IMPORTS_PER_HOUR,
+  Lanes,
   TAB_CAPS,
   MAX_BODY_BYTES,
+  MCP_AT_ONCE,
+  MCP_BATCH,
   MCP_MAX_BODY_BYTES,
+  MCP_WAITING,
   REST_WRITES_PER_HOUR,
   WriteLimiter,
 } from "./limits.ts";
@@ -71,7 +77,19 @@ import { PushError, type Pusher } from "./push.ts";
 import { TickError, type TickSync } from "./ticks.ts";
 import type { ChainLookups } from "./onchain.ts";
 import type { Handler } from "./node.ts";
-import { BrokenError, CreateCodeError, HaveTabError, NotFoundError, StaleError, TabStartError, type Store, type TabCaps } from "./store.ts";
+import {
+  BrokenError,
+  CreateCodeError,
+  FullError,
+  GroupTakenError,
+  HaveTabError,
+  NotFoundError,
+  StaleError,
+  TabStartError,
+  TooLargeError,
+  type Store,
+  type TabCaps,
+} from "./store.ts";
 
 import { isDay, type Market } from "./rates.ts";
 export type LogLine = Record<string, string | number | boolean>;
@@ -186,10 +204,11 @@ function withSecurityHeaders(response: Response): Response {
   return response;
 }
 
-/** Reads a JSON body of at most MAX_BODY_BYTES, counting while it streams. An empty body is `empty` if given. */
-async function readJson(request: Request, empty?: unknown): Promise<unknown> {
+/** Reads a JSON body of at most `limit` bytes, counting while it streams. An empty body is `empty` if given. */
+async function readJson(request: Request, empty?: unknown, limit = MAX_BODY_BYTES): Promise<unknown> {
+  const tooLarge = () => new HttpError(413, `request too large (${limit / 1024} KB at most)`);
   const declared = Number(request.headers.get("content-length") ?? "0");
-  if (declared > MAX_BODY_BYTES) throw new HttpError(413, "request too large (64 KB at most)");
+  if (declared > limit) throw tooLarge();
   if (!request.body) {
     if (empty !== undefined) return empty;
     throw new HttpError(400, "a JSON body is required");
@@ -201,9 +220,9 @@ async function readJson(request: Request, empty?: unknown): Promise<unknown> {
     const { done, value } = await reader.read();
     if (done) break;
     size += value.byteLength;
-    if (size > MAX_BODY_BYTES) {
+    if (size > limit) {
       await reader.cancel().catch(() => {});
-      throw new HttpError(413, "request too large (64 KB at most)");
+      throw tooLarge();
     }
     chunks.push(value);
   }
@@ -245,6 +264,9 @@ export function createApp(options: AppOptions): Handler {
   const amendLimiter = options.amendLimiter ?? new WriteLimiter(AMENDS_PER_HOUR, now);
   const restLimiter = options.restLimiter ?? new WriteLimiter(REST_WRITES_PER_HOUR, now);
   const groupLimiter = options.groupLimiter ?? new WriteLimiter(GROUPS_PER_HOUR, now);
+  const batchLimiter = new WriteLimiter(BATCH_CALLS_PER_HOUR, now);
+  /** MCP requests of one person (their passkey), whichever links they come in on */
+  const mcpLanes = new Lanes(MCP_AT_ONCE, MCP_WAITING);
   const log = options.log ?? defaultLog;
   const webRoot = options.webRoot ?? DEFAULT_WEB_ROOT;
   const createKey = options.createKey?.trim() || undefined;
@@ -339,17 +361,17 @@ export function createApp(options: AppOptions): Handler {
     if (event.body.origin !== publicOrigin) throw new HttpError(400, `origin must be ${publicOrigin}`, "bad_shape");
     if (event.body.view_hash !== b64(await sha256(utf8(viewKey)))) throw new HttpError(400, "view_hash does not match view_key", "bad_shape");
     checkFresh(event, now());
-    if (store.groupExists(event.group)) throw new HttpError(409, "that group id is taken", "duplicate");
-    const state = await groupLimiter.counted(
+    const state = await groupLimiter.admitted(
       "all",
       () => new HttpError(429, `too many groups were created in the last hour (${groupLimiter.limit} at most); try again later`, "rate_limited"),
-      () =>
+      (admit) =>
         store.createGroup(
           event as unknown as SignedEvent,
           viewKey,
           new Date(now()).toISOString(),
           codeHash === undefined ? undefined : { hash: codeHash, at: now() },
           own ? { at: now(), caps: options.tabCaps ?? TAB_CAPS, ...(body.once === true ? { once: true } : {}) } : undefined,
+          admit,
         ),
     );
     // the passkey that just signed this very genesis is its device's (TICK_SYNC), as for any entry (postEvent)
@@ -374,8 +396,35 @@ export function createApp(options: AppOptions): Handler {
     const param = new URL(request.url).searchParams.get("after");
     const after = param === null || param === "" ? 0 : Number(param);
     if (!Number.isSafeInteger(after) || after < 0) throw new HttpError(400, "after must be a whole number >= 0");
-    // One page at a time: {events (at most EVENTS_PAGE), head, more}. The client asks again from the last seq.
-    return json(store.eventsAfter(group, after, EVENTS_PAGE));
+    // One page at a time: {events (at most EVENTS_PAGE, and EVENTS_PAGE_BYTES), more, head}. The client asks again from
+    // the last seq. The stored text goes out an event at a time, as fast as the client reads it.
+    const { to, head, more } = store.pageAfter(group, after, EVENTS_PAGE, EVENTS_PAGE_BYTES);
+    const text = (function* () {
+      let sep = '{"events":[';
+      for (const event of store.storedJson(group, after, to)) {
+        yield sep + event;
+        sep = ",";
+      }
+      yield `${sep === "," ? "" : sep}],"more":${more},"head":${JSON.stringify(head)}}`;
+    })();
+    const body = new ReadableStream<Uint8Array>(
+      {
+        pull(controller) {
+          try {
+            const { done, value } = text.next();
+            if (done) controller.close();
+            else controller.enqueue(utf8(value));
+          } catch (error) {
+            controller.error(error); // cut short: the client sees a failed read, never half a page
+          }
+        },
+        cancel() {
+          text.return();
+        },
+      },
+      { highWaterMark: 0 },
+    );
+    return new Response(body, { headers: { "content-type": "application/json", "cache-control": "no-store" } });
   }
 
   /**
@@ -428,17 +477,17 @@ export function createApp(options: AppOptions): Handler {
     if (typeof event.actor !== "string" || event.actor.length > 16) throw new HttpError(400, "the event has no valid actor", "bad_shape");
     checkFresh(event, now());
     try {
-      const { state } = await restLimiter.counted(
+      const { state } = await restLimiter.admitted(
         `${group}:${event.actor}`,
         () => new HttpError(429, `too many entries from this member in the last hour (${restLimiter.limit} at most); try again later`, "rate_limited"),
-        () =>
+        (admit) =>
           store.append(
             group,
             async (current) => {
               if (typeof event.seq === "number" && event.seq <= current.head.seq) throw new StaleError(current.head);
               return event as unknown as SignedEvent;
             },
-            { ...(linkProof !== undefined ? { linkProof } : {}), ...(tabWrites ? { tabCoverage: true } : {}) },
+            { admit, ...(linkProof !== undefined ? { linkProof } : {}), ...(tabWrites ? { tabCoverage: true } : {}) },
           ),
       );
       // TICK_SYNC: the passkey that signed this new entry proves the device it came from, if that device asks
@@ -512,13 +561,14 @@ export function createApp(options: AppOptions): Handler {
       const groups: LinkGroup[] = [];
       // groups whose stored record does not verify: named to the assistant, never read or written
       const unverified: UnverifiedGroup[] = [];
-      let broken: BrokenError | undefined;
+      let broken: BrokenError | TooLargeError | undefined;
+      let person = "";
       for (const group of store.groupsOfSession(key)) {
         let state: State;
         try {
-          state = await store.state(group);
+          state = await store.rights(group);
         } catch (error) {
-          if (!(error instanceof BrokenError)) throw error;
+          if (!(error instanceof BrokenError) && !(error instanceof TooLargeError)) throw error;
           broken ??= error;
           // named to this link only if it still worked there at the last entry that verifies; a group it was taken
           // out of stays invisible (and does not make a one-group link a several-group one)
@@ -530,6 +580,7 @@ export function createApp(options: AppOptions): Handler {
         const member = session ? state.members.find((m) => m.id === session.member) : undefined;
         if (!session || !member || member.removed_seq !== null) continue;
         // a tab is named by the other person ("just you and Dana")
+        person ||= member.pkh ?? key;
         const other = state.tab ? state.members.find((m) => m.id !== member.id) : undefined;
         groups.push({
           group,
@@ -573,16 +624,31 @@ export function createApp(options: AppOptions): Handler {
         limiter,
         importLimiter,
         amendLimiter,
+        batchLimiter,
         log: (fields) => log({ route: "mcp.tool", ...fields }),
       });
       const transport = new WebStandardStreamableHTTPServerTransport({
         sessionIdGenerator: undefined,
         enableJsonResponse: true,
-        maxRequestBodySize: MCP_MAX_BODY_BYTES,
       });
+      // read here, to count the messages of a batch before any of them runs
+      let parsedBody: unknown;
+      try {
+        parsedBody = await readJson(request, undefined, MCP_MAX_BODY_BYTES);
+      } catch (error) {
+        if (!(error instanceof HttpError)) throw error;
+        return json({ jsonrpc: "2.0", error: { code: error.status === 413 ? -32000 : -32700, message: error.message }, id: null }, error.status);
+      }
+      if (Array.isArray(parsedBody) && parsedBody.length > MCP_BATCH) {
+        return json({ jsonrpc: "2.0", error: { code: -32600, message: `Invalid Request: at most ${MCP_BATCH} messages in one batch` }, id: null }, 400);
+      }
       await server.connect(transport);
       try {
-        return await transport.handleRequest(request);
+        return await mcpLanes.run(
+          person,
+          () => transport.handleRequest(request, { parsedBody }),
+          () => new HttpError(429, "too many requests at once from this person; try again in a moment", "rate_limited"),
+        );
       } finally {
         await transport.close().catch(() => {});
         await server.close().catch(() => {});
@@ -849,6 +915,10 @@ export function createApp(options: AppOptions): Handler {
         response = json({ error: error.message, code: error.code }, 400);
       } else if (error instanceof BrokenError) {
         response = json({ error: error.message, code: "broken" }, 409);
+      } else if (error instanceof GroupTakenError) {
+        response = json({ error: error.message, code: "duplicate" }, 409);
+      } else if (error instanceof FullError || error instanceof TooLargeError) {
+        response = json({ error: error.message, code: "full" }, 400);
       } else if (error instanceof NotFoundError) {
         response = json({ error: "not found" }, 404);
       } else if (error instanceof CreateCodeError) {
