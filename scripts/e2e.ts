@@ -38,6 +38,11 @@ const CHROME = process.env.CHROME ?? (process.platform === "darwin" ? "/Applicat
 const SCREENS = process.argv.includes("--screens") ? join(ROOT, "docs", "screens") : join(tmpdir(), "chit-e2e-screens");
 const MIN_FREE_GB = 2;
 const PHONE = { width: 390, height: 844, deviceScaleFactor: 2, mobile: true };
+/** The README's two phone pictures (dashboard-light/dark.png here, home.png in e2e-tabs.ts): a little taller than PHONE,
+ * so the "You've seen up to here" line under the first rows is in the frame whole, with its room. */
+const README_FRAME = { ...PHONE, height: 880 };
+/** In the frame whole, or not in it at all: the seen line is never cut by the picture's edge. */
+const SEEN_LINE_WHOLE = `(() => { const l = document.querySelector(".seen-line"); if (!l) return true; const b = l.getBoundingClientRect(); return b.bottom <= innerHeight - 4 || b.top >= innerHeight; })()`;
 
 // ---------------------------------------------------------------- reporting
 
@@ -1488,6 +1493,9 @@ async function stepD(ctx: Ctx, s: Seen): Promise<void> {
     // a plain open lands on History (the first tab) with its first two rows whole on a 390 x 844 screen
     const first2 = await ana.eval<Json>(`(() => { const rows = [...document.querySelectorAll('.history-sec .slips .trow')].slice(0, 2).map((r) => { const b = r.getBoundingClientRect(); return [Math.round(b.top), Math.round(b.bottom)]; }); return { tab: document.querySelector('.tabs [aria-selected="true"]')?.dataset.tab, rows, screen: innerHeight, y: Math.round(scrollY) }; })()`);
     check(first2.tab === "history" && first2.y === 0 && first2.rows.length === 2 && first2.rows.every(([t, b]: number[]) => t >= 0 && b <= first2.screen), "a plain open lands on History; at 390 x 844 its first two rows are on screen whole, no scrolling", first2);
+    await ana.send("Emulation.setDeviceMetricsOverride", README_FRAME);
+    await sleep(300);
+    check(await ana.eval<boolean>(SEEN_LINE_WHOLE), "the README picture: the seen line is in it whole, or not at all");
     await ana.screenshot(join(SCREENS, "dashboard-light.png"));
     await reads(ana, "History at the top");
     const light = await ana.eval<string>("getComputedStyle(document.body).backgroundColor");
@@ -1497,6 +1505,8 @@ async function stepD(ctx: Ctx, s: Seen): Promise<void> {
     check(dark !== light, "dark mode changes the page background", { light, dark });
     await ana.screenshot(join(SCREENS, "dashboard-dark.png"));
     await ana.send("Emulation.setEmulatedMedia", { features: [] });
+    await ana.send("Emulation.setDeviceMetricsOverride", PHONE);
+    await sleep(300);
     // History on a phone: the "Add an expense" card leads the list, so the round + stays away until it is scrolled past
     const FAB_STATE = `(() => { const f = document.querySelector('.fab'), c = document.querySelector('.add-sec').getBoundingClientRect(), s = getComputedStyle(f); return { y: Math.round(window.scrollY), cardInView: c.height > 0 && c.bottom > 0 && c.top < innerHeight, shown: s.display !== 'none' && s.visibility !== 'hidden' && s.opacity === '1' }; })()`;
     const PAST_ADD = "(() => { const c = document.querySelector('.add-sec'); window.scrollTo(0, c.getBoundingClientRect().bottom + window.scrollY + 8); return Math.round(window.scrollY); })()";

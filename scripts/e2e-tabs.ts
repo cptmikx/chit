@@ -1019,10 +1019,13 @@ async function readmeHome(
       );
       await shot(ana, "24-readme-home", () => top(ana));
       await ana.send("Emulation.setEmulatedMedia", { features: [{ name: "prefers-color-scheme", value: "light" }] });
+      // the same frame as the README's dashboard picture beside it (scripts/e2e.ts README_FRAME)
+      await ana.send("Emulation.setDeviceMetricsOverride", { width: 390, height: 880, deviceScaleFactor: 2, mobile: true });
       await top(ana);
       await sleep(450);
       await ana.screenshot(join(import.meta.dirname, "..", "docs", "screens", "home.png"));
       await ana.send("Emulation.setEmulatedMedia", { features: [] });
+      await ana.send("Emulation.setDeviceMetricsOverride", { width: 390, height: 844, deviceScaleFactor: 2, mobile: true });
     } finally {
       await kit.stopProcess(server);
     }
