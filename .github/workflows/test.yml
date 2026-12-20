@@ -8,11 +8,15 @@ jobs:
   unit:
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    strategy:
+      matrix:
+        # the oldest Node that runs Chit (package.json engines), and the newest 24
+        node: ["24.2", "24"]
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
         with:
-          node-version: 24
+          node-version: ${{ matrix.node }}
           cache: npm
       - run: npm ci
       - run: npm run typecheck
@@ -22,8 +26,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
         with:
           node-version: 24
           cache: npm
@@ -33,15 +37,27 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
       - run: docker build -t chit .
-      - name: The image starts, keeps its data on the volume and answers
+      - name: The image starts, serves every file, and a new container finds the data the old one wrote
         run: |
-          docker run -d --name chit -p 8080:8080 -v chit_data:/data \
-            -e DB_PATH=/data/chit.sqlite -e PUBLIC_ORIGIN=http://localhost:8080 -e CREATE_KEY="$(openssl rand -hex 32)" chit
-          for i in $(seq 20); do curl -sf http://localhost:8080/health && break; sleep 1; done
-          curl -sf http://localhost:8080/health
-          for f in / /app.js /app.css /sw.js /icon.svg; do curl -sf -o /dev/null "http://localhost:8080$f" || { echo "missing $f"; exit 1; }; done
-          docker exec chit test -s /data/chit.sqlite
+          export KEY="$(openssl rand -hex 32)"
+          start() {
+            docker run -d --name chit -p 8080:8080 -v chit_data:/data \
+              -e DB_PATH=/data/chit.sqlite -e PUBLIC_ORIGIN=http://localhost:8080 -e CREATE_KEY="$KEY" chit
+            for i in $(seq 20); do curl -sf http://localhost:8080/health && return; sleep 1; done
+            exit 1
+          }
+          start
+          for f in / /app.js /app.css /notify.css /sw.js /icon.svg /icon-512.png /apple-touch-icon.png /manifest.webmanifest; do curl -sf -o /dev/null "http://localhost:8080$f" || { echo "missing $f"; exit 1; }; done
+          LINK="$(printf %s "$KEY" | node scripts/sample-group.ts http://localhost:8080 | grep -o 'http://localhost:8080/g/[^ ]*' | head -1)"
+          docker rm -f chit
+          start
+          node scripts/verify.ts "$LINK"
       - if: failure()
         run: docker logs chit

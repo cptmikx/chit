@@ -570,7 +570,7 @@ a:focus-visible,.tabs button:focus-visible{outline:3px solid var(--you);outline-
     <li><button type="button" class="tick" data-step="j3" aria-pressed="false"></button><div><b>Copy your connector link</b><small>It is your key: don't share it. Then add this page to your home screen. It's your dashboard.</small></div></li>
     <li><button type="button" class="tick" data-step="j4" aria-pressed="false"></button><div><b>Add it to Claude</b><small>claude.ai › Customize › Connectors › Add custom connector. Name: Chit. Paste the link. Sign-in: none. No such button in the app? Use claude.ai in your browser once.</small></div></li>
     <li><button type="button" class="tick" data-step="j5" aria-pressed="false"></button><div><b>Say hi to the group</b><small>New chat, then:</small><p class="line" id="l-hi">show the chit group</p><button type="button" class="cp" data-copy="l-hi">Copy</button></div></li>
-    <li><button type="button" class="tick" data-step="j6" aria-pressed="false"></button><div><b>Log something</b><small>Photo, voice or text. Claude shows the split, you say yes.</small><p class="line" id="l-first">Taxi 12,000 ARS, split between all of us, I paid.</p><button type="button" class="cp" data-copy="l-first">Copy</button></div></li>
+    <li><button type="button" class="tick" data-step="j6" aria-pressed="false"></button><div><b>Log something</b><small>Photo, voice or text. A clear one is saved at once; where Claude had to guess the split, it asks first.</small><p class="line" id="l-first">Taxi 12,000 ARS, split between all of us, I paid.</p><button type="button" class="cp" data-copy="l-first">Copy</button></div></li>
   </ol>
 
   <ol class="walk" id="path-new" role="tabpanel" aria-labelledby="tab-new" hidden>
@@ -608,16 +608,16 @@ a:focus-visible,.tabs button:focus-visible{outline:3px solid var(--you);outline-
   <div class="facts">
     <div class="fact"><b>Signed</b><span>Your phone makes your key, once. Every entry is signed and chained to the one before.</span></div>
     <div class="fact"><b>Never deleted</b><span>A fix is a new entry. The old one stays, struck through.</span></div>
-    <div class="fact"><b>Checked twice</b><span>Your phone re-checks every signature. Your Claude compares the check codes on every answer.</span></div>
+    <div class="fact"><b>Checked twice</b><span>Your phone re-checks every signature. Your Claude gets the check codes with each answer.</span></div>
     <div class="fact"><b>Exact</b><span>Whole cents, per currency. No rounding drift.</span></div>
   </div>
   <div class="chit tilt">
     <span class="stamp">verified</span>
     <h3>Two check codes</h3>
-    <p class="meta">on every answer Claude gives you</p>
+    <p class="meta">with every answer your Claude gets</p>
     <div class="row"><span>Record</span><span>#47 · K7Q2-M9XA</span></div>
     <div class="row"><span>Group</span><span>G·A1B2-C3D4</span></div>
-    <p class="fine">Same record code on two phones: same history. The group code moves only when someone is added, joins or is removed, and only by passkey. If either jumps, Claude tells you first.</p>
+    <p class="fine">Same record code on two phones: same history. The group code moves only when someone is added, joins or is removed, and only by passkey. If one Claude saw earlier changes, it is told to say so first.</p>
   </div>
   <p class="sub">The server is just a shelf. It can't rewrite the past or swap anyone's key. Rather not trust it? Run your own.</p>
 </section>

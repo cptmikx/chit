@@ -6,7 +6,7 @@
 // People: Ana (creates the group, invites on the dashboard with her passkey), Ben (joins), Cy (invited; her link is
 // re-issued, then she joins as the same member), Eli (invited, then cancelled), Dana (starts her own group with a
 // one-time create code). A fake Base node (JSON-RPC over node:http, in this process) stands in for the public one the
-// server looks crypto payments up on (CHAIN_LOOKUP, step u). Screenshots go to docs/screens/. Then a second server, in this process, with market rates on
+// server looks crypto payments up on (CHAIN_LOOKUP, step u). Screenshots go to docs/screens/ with --screens, else to the temp folder. Then a second server, in this process, with market rates on
 // and a faked rate source (no network): the add form, Mark paid and a stalled source (steps r0-r5). Then tabs, two
 // people and no group, on a third server with TAB_WRITES and MEMBER_TABS on (scripts/e2e-tabs.ts, steps t0-t10;
 // E2E_ONLY=tabs runs only those).
@@ -32,7 +32,8 @@ import { FakeBase } from "../test/fake-base.ts";
 
 const ROOT = fileURLToPath(new URL("..", import.meta.url));
 const CHROME = process.env.CHROME ?? (process.platform === "darwin" ? "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" : "/usr/bin/google-chrome");
-const SCREENS = join(ROOT, "docs", "screens");
+// the README's screenshots: only `npm run e2e -- --screens` refreshes them, any other run leaves the repo as it is
+const SCREENS = process.argv.includes("--screens") ? join(ROOT, "docs", "screens") : join(tmpdir(), "chit-e2e-screens");
 const MIN_FREE_GB = 2;
 const PHONE = { width: 390, height: 844, deviceScaleFactor: 2, mobile: true };
 
@@ -929,7 +930,10 @@ async function flow(ctx: Ctx): Promise<void> {
     await ben.send("Emulation.setEmulatedMedia", { features: [{ name: "prefers-color-scheme", value: "light" }] });
     await ben.eval("(() => { const w = document.querySelector('.welcome'); window.scrollTo(0, w.getBoundingClientRect().top + window.scrollY - 12); return true; })()");
     await sleep(400);
+    // the link is a key: the picture shows its shape, not one
+    await ben.eval("(() => { const b = document.querySelector('.welcome .linkbox'); b.dataset.was = b.textContent; b.textContent = b.textContent.replace(/[^/]+$/, 'your-secret-key-goes-here'); return true; })()");
     await ben.screenshot(join(SCREENS, "welcome.png"));
+    await ben.eval("(() => { const b = document.querySelector('.welcome .linkbox'); b.textContent = b.dataset.was; delete b.dataset.was; return true; })()");
     await reads(ben, "the welcome");
     if (SHOTS) {
       await ben.send("Emulation.setEmulatedMedia", { features: [{ name: "prefers-color-scheme", value: "dark" }] });

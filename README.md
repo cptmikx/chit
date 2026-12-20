@@ -166,7 +166,8 @@ npm run e2e         # the real server + headless Chrome with a virtual passkey p
 ```
 
 The browser test needs macOS or Linux, Google Chrome (`CHROME=/path/to/chrome` if it is not in the usual place) and 2 GB
-of free disk. It refreshes the screenshots in `docs/screens/`.
+of free disk. With `-- --screens` it also refreshes the pictures
+in `docs/screens/`.
 
 ## Status
 
