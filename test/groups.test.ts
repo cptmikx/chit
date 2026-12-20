@@ -1,0 +1,129 @@
+// A group that invites people in its own first entry (genesis `invites`, MEMBER_GROUPS): the creator's one passkey
+// signature makes the group and invites everyone named, exactly as `invite` events would. Older records fold as before.
+// Fixture people: Ana (m1, starts it), Ben, Cy, Dana, Eli.
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { applyEvent, foldAll, groupFingerprint, MAX_GENESIS_INVITES, membershipLog } from "../src/core/chain.ts";
+import { canonical } from "../src/core/codec.ts";
+import { ChainError } from "../src/core/errors.ts";
+import { balances } from "../src/core/ledger.ts";
+import { signEventWithSeed } from "../src/core/crypto.ts";
+import { makeGroup, makePasskey, pubOf, randomSeed, type GroupBuilder } from "./helpers.ts";
+
+async function rejects(p: Promise<unknown>, code: string, message?: RegExp): Promise<void> {
+  await assert.rejects(p, (err: unknown) => {
+    assert.ok(err instanceof ChainError, `expected a ChainError, got ${String(err)}`);
+    assert.equal(err.code, code, `expected ${code}, got ${err.code}: ${err.message}`);
+    if (message) assert.match(err.message, message);
+    return true;
+  });
+}
+
+const FOUR = ["Ben", "Cy", "Dana", "Eli"];
+
+/** The genesis of `g` with its body changed, signed again by Ana's passkey, folded alone. */
+async function tweak(g: GroupBuilder, change: (body: Record<string, unknown>) => void) {
+  const genesis = g.events[0]!;
+  const body = JSON.parse(JSON.stringify(genesis.body)) as Record<string, unknown>;
+  change(body);
+  const { sig: _sig, ...rest } = genesis;
+  return applyEvent(null, await g.signPasskey({ ...rest, body } as never, g.admin.passkey));
+}
+
+test("genesis invites: Ana is the admin, joined; Ben, Cy, Dana and Eli are m2..m5, invited at #1, not joined", async () => {
+  const g = await makeGroup({ name: "Rio Carnival", invites: FOUR });
+  const st = g.state;
+  assert.equal("tab" in st, false, "an ordinary group");
+  assert.deepEqual(
+    st.members.map((m) => [m.id, m.name, m.admin, m.invited_seq, m.joined_seq, m.pkh === null]),
+    [
+      ["m1", "Ana", true, 1, 1, false],
+      ["m2", "Ben", false, 1, null, true],
+      ["m3", "Cy", false, 1, null, true],
+      ["m4", "Dana", false, 1, null, true],
+      ["m5", "Eli", false, 1, null, true],
+    ],
+  );
+  assert.deepEqual(
+    st.invites,
+    await Promise.all(g.genesisInvites!.map(async (seed, i) => ({ member: `m${i + 2}`, invite_key: await pubOf(seed), seq: 1, used_seq: null }))),
+  );
+  assert.deepEqual(membershipLog(st).map((r) => `#${r.seq} ${r.name} ${r.what}`), ["#1 Ana created", "#1 Ben invited", "#1 Cy invited", "#1 Dana invited", "#1 Eli invited"]);
+  assert.deepEqual(await foldAll(g.events), st, "the same from the raw events");
+  assert.equal(st.sessions.length, 1, "the session in the same genesis");
+});
+
+test("the flights: Ana logs them for Ana, Ben, Cy and Dana (not Eli) before anyone joined; then Ben joins with his link", async () => {
+  const g = await makeGroup({ name: "Rio Carnival", invites: FOUR });
+  // by the connector link of the genesis (an entry may name invited people)
+  await g.expense(g.admin, {
+    desc: "Plane tickets",
+    date: "2026-12-20",
+    currency: "USD",
+    total: 400_000,
+    paid: [{ m: "m1", amt: 400_000 }],
+    owed: ["m1", "m2", "m3", "m4"].map((m) => ({ m, amt: 100_000 })),
+  });
+  assert.deepEqual(balances(g.state), { USD: { m1: 300_000, m2: -100_000, m3: -100_000, m4: -100_000 } });
+  const before = (await groupFingerprint(g.state)).fingerprint;
+  const ben = await g.join("m2", g.genesisInvites![0]!);
+  assert.equal(ben.name, "Ben");
+  assert.notEqual((await groupFingerprint(g.state)).fingerprint, before, "the group check code moves when Ben joins");
+  // Ben's invite is used; the others still wait
+  assert.deepEqual(g.state.invites.map((i) => [i.member, i.used_seq]), [["m2", 3], ["m3", null], ["m4", null], ["m5", null]]);
+  // a seed opens only its own person's place
+  await rejects(g.join("m3", g.genesisInvites![3]!), "bad_sig");
+  // and the group goes on as any other: a later invite is m6, a re-issued one keeps the name
+  const { member } = await g.invite("Ana B");
+  assert.equal(member, "m6");
+  await g.reinvite("m5");
+  await rejects(g.invite("dana"), "duplicate", /already a member called/);
+});
+
+test("genesis invites shapes: strict keys, name rules, 32-byte distinct keys, 1..50 people, never the creator's name, never in a tab", async () => {
+  const g = await makeGroup({ name: "Rio Carnival", invites: FOUR });
+  const inv = (b: Record<string, unknown>) => b.invites as Array<Record<string, unknown>>;
+  await rejects(tweak(g, (b) => (inv(b)[0]!.extra = 1)), "bad_shape", /invites\[0\]: unknown key/);
+  await rejects(tweak(g, (b) => delete inv(b)[1]!.invite_key), "bad_shape", /missing invite_key/);
+  await rejects(tweak(g, (b) => (inv(b)[1]!.invite_key = "AAAA")), "bad_shape", /32 bytes/);
+  await rejects(tweak(g, (b) => (inv(b)[2]!.name = "m7")), "bad_shape", /member id/);
+  await rejects(tweak(g, (b) => (inv(b)[2]!.name = "Dana\u200b")), "bad_shape");
+  await rejects(tweak(g, (b) => (inv(b)[2]!.name = "")), "bad_shape");
+  await rejects(tweak(g, (b) => (inv(b)[3]!.name = "ana")), "duplicate", /already someone called/);
+  await rejects(tweak(g, (b) => (inv(b)[3]!.name = "BEN")), "duplicate", /already someone called/);
+  await rejects(tweak(g, (b) => (inv(b)[3]!.invite_key = inv(b)[0]!.invite_key)), "duplicate", /used twice/);
+  await rejects(tweak(g, (b) => (b.invites = [])), "bad_shape", /1\.\.50/);
+  await rejects(tweak(g, (b) => (b.invites = { name: "Ben" })), "bad_shape", /1\.\.50/);
+  const many = await Promise.all(Array.from({ length: MAX_GENESIS_INVITES + 1 }, async (_, i) => ({ name: `Guest ${i + 1}`, invite_key: await pubOf(randomSeed()) })));
+  await rejects(tweak(g, (b) => (b.invites = many)), "bad_shape", /1\.\.50/);
+  const fifty = await tweak(g, (b) => (b.invites = many.slice(0, MAX_GENESIS_INVITES)));
+  assert.equal(fifty.members.length, 51, "50 people fit in one genesis");
+  // an invite key may not be the genesis's own session key
+  await rejects(tweak(g, (b) => (inv(b)[0]!.invite_key = (b.session as { key: string }).key)), "duplicate", /session key/);
+  // a tab has its own one other person: never invites too
+  const t = await makeGroup({ name: "Ana and Dana", tab: "Dana", session: false });
+  const benKey = await pubOf(randomSeed());
+  await rejects(tweak(t, (b) => (b.invites = [{ name: "Ben", invite_key: benKey }])), "bad_shape", /a tab invites only its other person/);
+});
+
+test("genesis invites are passkey-signed like any genesis: a session key cannot make such a group", async () => {
+  const g = await makeGroup({ name: "Rio Carnival", invites: FOUR });
+  const { sig: _sig, ...rest } = g.events[0]!;
+  await rejects(applyEvent(null, await signEventWithSeed(rest as never, g.admin.seed!)), "not_authorised", /passkey/);
+  // and the body is covered by the signature: another name for Eli breaks it
+  const swapped = JSON.parse(JSON.stringify(g.events[0]!));
+  swapped.body.invites[3].name = "Eve";
+  await rejects(applyEvent(null, swapped), "bad_sig");
+});
+
+test("records without genesis invites fold exactly as before; a genesis without the key has the same bytes", async () => {
+  const passkey = await makePasskey();
+  const g = await makeGroup({ passkey });
+  assert.equal(canonical(g.events[0]).includes('"invites"'), false);
+  assert.deepEqual(g.state.members.map((m) => m.id), ["m1"]);
+  assert.deepEqual(g.state.invites, []);
+  // a tab folds as it always did: m2 invited by its genesis
+  const t = await makeGroup({ passkey, tab: "Dana", session: false });
+  assert.deepEqual(t.state.members.map((m) => [m.id, m.name, m.invited_seq, m.joined_seq]), [["m1", "Ana", 1, 1], ["m2", "Dana", 1, null]]);
+  assert.deepEqual(t.state.invites, [{ member: "m2", invite_key: await pubOf(t.tabInvite!), seq: 1, used_seq: null }]);
+});

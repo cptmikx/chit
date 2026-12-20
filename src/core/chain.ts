@@ -61,6 +61,8 @@ const MAX_GRANT_MS = 400 * 86_400_000;
 const MAX_DEPTH = 16;
 /** Longest event accepted: canonical(signed event).length, in UTF-16 code units. */
 const MAX_EVENT_CHARS = 16_384;
+/** People a genesis may invite itself (`invites`); more are invited later, one `invite` each. */
+export const MAX_GENESIS_INVITES = 50;
 
 // ---------------------------------------------------------------------------------------------------- shape helpers
 
@@ -236,7 +238,7 @@ function checkOrigin(origin: unknown, rpId: unknown): void {
 function checkBody(type: string, body: unknown, ts: string): void {
   switch (type) {
     case "genesis": {
-      const o = fields(body, ["name", "origin", "rp_id", "admin_name", "passkey", "view_hash"], ["session", "main_currency", "tab"], "genesis");
+      const o = fields(body, ["name", "origin", "rp_id", "admin_name", "passkey", "view_hash"], ["session", "main_currency", "tab", "invites"], "genesis");
       name(o.name, "name");
       name(o.admin_name, "admin_name");
       checkOrigin(o.origin, o.rp_id);
@@ -256,6 +258,27 @@ function checkBody(type: string, body: unknown, ts: string): void {
           bytes(f.head, "tab.from.head", 32);
         }
         if (nameKey(t.name as string) === nameKey(o.admin_name as string)) fail("duplicate", "tab.name must not be the creator's own name");
+      }
+      if (o.invites !== undefined) {
+        // an ordinary group that invites people from its first entry: each as an `invite` would (the creator is the
+        // admin, and their passkey signs this very event)
+        if (o.tab !== undefined) fail("bad_shape", "a tab invites only its other person (tab): leave invites out");
+        const list = o.invites;
+        if (!Array.isArray(list) || list.length < 1 || list.length > MAX_GENESIS_INVITES) {
+          fail("bad_shape", `invites must be a list of 1..${MAX_GENESIS_INVITES} people`);
+        }
+        const names = new Set([nameKey(o.admin_name as string)]);
+        const keys = new Set<string>();
+        list.forEach((x: unknown, i: number) => {
+          const v = fields(x, ["name", "invite_key"], [], `invites[${i}]`);
+          name(v.name, `invites[${i}].name`);
+          bytes(v.invite_key, `invites[${i}].invite_key`, 32);
+          const key = nameKey(v.name as string);
+          if (names.has(key)) fail("duplicate", `invites[${i}]: there is already someone called ${q(v.name)}`);
+          names.add(key);
+          if (keys.has(v.invite_key as string)) fail("duplicate", `invites[${i}]: this invite key is used twice`);
+          keys.add(v.invite_key as string);
+        });
       }
       return;
     }
@@ -565,11 +588,22 @@ async function applyGenesis(e: SignedEvent): Promise<State> {
   await checkSig(e, [], b.passkey, b.origin, b.rp_id);
   if (b.tab && b.session && b.session.key === b.tab.invite_key) fail("duplicate", "the invite key is the session key");
   if (b.tab?.from && b.tab.from.group === e.group) fail("bad_target", "a tab cannot start fresh from itself");
+  if (b.invites && b.session && b.invites.some((i) => i.invite_key === b.session!.key)) fail("duplicate", "an invite key is the session key");
   const hash = await hashOf(e);
-  // a tab invites the other person at once: m2, invited by the genesis (seq 1), not joined yet
-  const other: Member[] = b.tab
-    ? [{ id: "m2", name: b.tab.name, admin: false, passkey: null, pkh: null, invited_seq: 1, joined_seq: null, removed_seq: null, confirmed_seq: null }]
-    : [];
+  // a tab invites the other person at once: m2, invited by the genesis (seq 1), not joined yet; a group that names
+  // people in its genesis (`invites`) likewise, m2, m3, ... in order
+  const invited = b.tab ? [{ name: b.tab.name, invite_key: b.tab.invite_key }] : (b.invites ?? []);
+  const other: Member[] = invited.map((x, i) => ({
+    id: `m${i + 2}`,
+    name: x.name,
+    admin: false,
+    passkey: null,
+    pkh: null,
+    invited_seq: 1,
+    joined_seq: null,
+    removed_seq: null,
+    confirmed_seq: null,
+  }));
   return {
     group: e.group,
     name: b.name,
@@ -592,7 +626,7 @@ async function applyGenesis(e: SignedEvent): Promise<State> {
       ...other,
     ],
     sessions: b.session ? [{ ...b.session, member: "m1", granted_seq: 1, revoked_seq: null }] : [],
-    invites: b.tab ? [{ member: "m2", invite_key: b.tab.invite_key, seq: 1, used_seq: null }] : [],
+    invites: invited.map((x, i) => ({ member: `m${i + 2}`, invite_key: x.invite_key, seq: 1, used_seq: null })),
     entries: [],
     cash: [],
     assumptions: [],

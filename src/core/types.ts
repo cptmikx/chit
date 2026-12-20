@@ -80,6 +80,18 @@ export interface GenesisBody {
   /** present only on a tab: a ledger of exactly two people (TAB_WRITES). The genesis invites the other person at once
    * (m2, at seq 1). Left out: an ordinary group, and the event hashes exactly as before. */
   tab?: TabGenesis;
+  /** an ordinary group that invites people from its first entry (MEMBER_GROUPS): m2, m3, ... in this order, each
+   * invited at seq 1, none joined yet. 1..MAX_GENESIS_INVITES; never with `tab`. Left out: the event hashes exactly as
+   * before. */
+  invites?: GenesisInvite[];
+}
+
+/** A person the genesis invites, as an `invite` event would (the admin's passkey signs it, in the genesis). */
+export interface GenesisInvite {
+  /** their name (the same rule as any member's name; not the creator's, not another's here) */
+  name: string;
+  /** ed25519 public key of their one-time invite key (its seed travels in their join link) */
+  invite_key: B64;
 }
 
 /** The other person of a tab, invited by the genesis itself. */

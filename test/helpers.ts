@@ -176,6 +176,8 @@ export interface GroupOptions {
   passkey?: TestPasskey;
   /** a tab started fresh from a closed one: the genesis's `tab.from` */
   tabFrom?: { group: string; head: string };
+  /** a group that invites these people in its genesis (m2, m3, ...; their seeds: GroupBuilder.genesisInvites) */
+  invites?: string[];
 }
 
 type BodyOf<T extends EventBodyOf["type"]> = Extract<EventBodyOf, { type: T }>["body"];
@@ -191,6 +193,8 @@ export interface GroupBuilder {
   admin: MemberCtx;
   /** a tab's invite seed for m2 (made by the genesis), when opts.tab was given */
   tabInvite?: Uint8Array;
+  /** the invite seeds of the people the genesis invites (opts.invites), in order: m2, m3, ... */
+  genesisInvites?: Uint8Array[];
   /** the next event time (1 ms after the last one) */
   tick(): string;
   /** an unsigned event on top of the current head (ts: the next tick unless given) */
@@ -253,6 +257,7 @@ export async function makeGroup(opts: GroupOptions = {}): Promise<GroupBuilder> 
   const passkey = opts.passkey ?? (await makePasskey());
   const seed = randomSeed();
   const tabInvite = opts.tab !== undefined ? randomSeed() : undefined;
+  const genesisInvites = opts.invites?.map(() => randomSeed());
   const ts = tick();
   const genesis: UnsignedEvent = {
     v: 1,
@@ -272,6 +277,7 @@ export async function makeGroup(opts: GroupOptions = {}): Promise<GroupBuilder> 
       ...(opts.session === false ? {} : { session: { key: await pubOf(seed), label: "Claude connector", expires: plusMs(ts, 30 * DAY_MS) } }),
       ...(opts.mainCurrency !== undefined ? { main_currency: opts.mainCurrency } : {}),
       ...(opts.tab !== undefined && tabInvite ? { tab: { name: opts.tab, invite_key: await pubOf(tabInvite), ...(opts.tabFrom ? { from: opts.tabFrom } : {}) } } : {}),
+      ...(opts.invites && genesisInvites ? { invites: await Promise.all(opts.invites.map(async (name, i) => ({ name, invite_key: await pubOf(genesisInvites[i]!) }))) } : {}),
     },
   };
   const signedGenesis = await signWebAuthn(genesis, passkey, origin, rpId);
@@ -286,6 +292,7 @@ export async function makeGroup(opts: GroupOptions = {}): Promise<GroupBuilder> 
     viewKey,
     admin,
     ...(tabInvite ? { tabInvite } : {}),
+    ...(genesisInvites ? { genesisInvites } : {}),
     tick,
     next(actor, type, body, at) {
       const seq = g.state.head.seq + 1;
