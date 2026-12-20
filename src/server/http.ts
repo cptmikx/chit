@@ -5,23 +5,30 @@
  *   GET  /api/rates                   the latest market rates (USD-based); 404 when the server has none
  *   GET  /api/rates?day=YYYY-MM-DD    the market rates of that day (views at an entry's own day's rate, the page's
  *                                     automatic rate); 404 when none is known (a future day, the source down, no file);
- *                                     a past day's table never changes: cached for a year
- *   GET  /api/config                  what this server allows: {said_by, link_reuse, main_currency, auto_rate, market,
- *                                     push_key?, tabs?, member_tabs?} (push_key: the VAPID public key; absent when notifications are off; the tab
- *                                     keys only with TAB_WRITES)
+ *                                     a past day kept for good (corroborated) is cached for a year, one used for an hour
+ *                                     only for an hour
+ *   GET  /api/config                  what this server allows: {said_by, link_reuse, main_currency, archive?, request?,
+ *                                     pay_to?, chain_lookup?, tick_sync?, auto_rate, market, push_key?, tabs?,
+ *                                     member_tabs?} (a key with ? only while its feature is on; push_key: the VAPID
+ *                                     public key; with TAB_WRITES, tabs: true and member_tabs true or false)
+ *   POST /api/link-info               Authorization: Bearer <secret> -> {expires, label} of that connector link (LINK_REUSE
+ *                                     only, else 404): "Use my existing link here too" checks a pasted link
  *   POST /api/groups                  x-create-key, or x-create-code (an unused create code, used up by this);
- *                                     {event: genesis, view_key} -> {group, head}   (GROUPS_PER_HOUR in all); with
- *                                     MEMBER_TABS a tab's genesis needs neither: its passkey must be in a group here;
- *                                     a fresh start (tab.from) only by one of the closed tab's two people, once
- *                                     (409 already_continued)
+ *                                     {event: genesis, view_key, once?, link?} -> {group, head, device?}
+ *                                     (GROUPS_PER_HOUR in all); with MEMBER_TABS a tab's genesis needs neither: its
+ *                                     passkey must be in a group here (once: refused if that person has an open tab
+ *                                     with a friend of that name); a fresh start (tab.from) only by one of the closed
+ *                                     tab's two people, once (409 already_continued). link (TICK_SYNC): the signing
+ *                                     passkey also proves this device, and the answer brings its token (device)
  *   POST /api/create-codes            x-create-key; {label?} -> {code, link, label, created} (the code is shown only here)
  *   GET  /api/create-codes            x-create-key -> {codes: [{label, created, used, group}]} (never a code)
  *   GET  /api/g/:g/events?after=N     x-view-key -> {events (at most EVENTS_PAGE), head, more}
  *   GET  /api/g/:g/continued          x-view-key -> {by: member id | null}: a closed tab started fresh, by whom (never
  *                                     the fresh tab's id or link); always null without MEMBER_TABS
- *   POST /api/g/:g/events             x-view-key; {event, link_proof?} (passkey-signed by the dashboard; never a session-key
- *                                     event; link_proof only with a delegate that reuses the person's link from another group)
- *                                     -> {head} | 409 stale | 400 {error, code} | 429 (REST_WRITES_PER_HOUR per group + actor)
+ *   POST /api/g/:g/events             x-view-key; {event, link_proof?, link?} (passkey-signed by the dashboard; never a
+ *                                     session-key event; link_proof only with a delegate that reuses the person's link
+ *                                     from another group; link as for /api/groups) -> {head, device?} | 409 stale (that
+ *                                     seq is taken) | 400 {error, code} | 429 (REST_WRITES_PER_HOUR per group + actor)
  *   GET  /api/g/:g/onchain            x-view-key -> {checks: [...]} (CHAIN_LOOKUP only, else 404): what the server found on
  *                                     chain for the group's crypto payments; the due lookups run first (at most ~3 s)
  *   POST /api/g/:g/push               x-view-key; {member, endpoint, keys, mode} -> 201 {on, mode, member} (phone
@@ -35,7 +42,8 @@
  *   POST /api/g/:g/ticks/link         x-view-key; {challenge, sig}: the member's passkey signed it -> 201 {member, token,
  *                                     ticks, rev}
  *   GET  /api/g/:g/ticks              x-view-key, x-tick-token -> {member, ticks, rev}
- *   PUT  /api/g/:g/ticks              x-view-key, x-tick-token; {ticks, rev} -> {rev} | 409 {error, ticks, rev}
+ *   PUT  /api/g/:g/ticks              x-view-key, x-tick-token; {ticks, rev, off?, on?} -> {rev, ...} | 409 {error,
+ *                                     ticks, rev} (Undo, `on` and the answer's fields: src/server/ticks.ts)
  *   GET  /api/g/:g/my-tabs            x-view-key, x-tick-token -> {member, tabs} (TICK_SYNC and MEMBER_TABS, else 404):
  *                                     every tab of the person the device was proved for, with its link
  *   POST /mcp/:seed, /mcp + Bearer     MCP streamable HTTP, stateless, as the session's member, in every group the link works in
@@ -138,7 +146,7 @@ export interface AppOptions {
   /** PAY_TO_WRITES: a member's ways to be paid (`pay_to`, passkey-only) and a payment's `via` (default off; reading
    * them is always on) */
   payToWrites?: boolean;
-  /** phone notifications (VAPID_PRIVATE_KEY set); unset = off everywhere: the routes are 404, push_key is null */
+  /** phone notifications (VAPID_PRIVATE_KEY set); unset = off everywhere: the routes are 404, no push_key */
   pusher?: Pusher;
   /** CHAIN_LOOKUP: the chain lookups; unset = off: no route, no lookup, nothing reaches a node */
   chain?: ChainLookups;

@@ -1,4 +1,4 @@
-# An allowlist: only package files, src/, web/ and one repair script go into the image. Everything else stays out, including
+# An allowlist: only package files, tsconfig.json, src/, web/, the entrypoint and one repair script go into the image. Everything else stays out, including
 # node_modules, data/, *.sqlite, .env, fly.toml, tests and docs.
 *
 !package.json

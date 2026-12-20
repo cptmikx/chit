@@ -992,7 +992,7 @@ function memberNo(id: MemberId): number {
 }
 
 /**
- * Who is in the group, with which key, as one short code people can compare out loud ("G·K3QZ-8F_A"): sha256 of
+ * Who is in the group, with which key, as one short code people can compare out loud ("G·K3QZ-8FPA"): sha256 of
  * canonical([group id, [[id, pkh or "" before joining, 1 if removed else 0], ... in member order]]). It changes
  * exactly when a member is invited, joins (gets a key) or is removed; a re-issued invite does not change it.
  */

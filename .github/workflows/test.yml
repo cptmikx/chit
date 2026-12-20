@@ -5,6 +5,16 @@ on:
 permissions:
   contents: read
 jobs:
+  docs:
+    # the docs still match the code: settings, assistant tools, links, screenshots, scripts, licence, nothing private
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+      - run: npm run check:docs
   unit:
     runs-on: ubuntu-latest
     timeout-minutes: 10

@@ -29,7 +29,8 @@
     "typecheck": "tsc --noEmit",
     "test": "node --test \"test/**/*.test.ts\"",
     "e2e": "node scripts/e2e.ts && node scripts/e2e-push.ts",
-    "e2e:screens": "node scripts/e2e.ts --screens"
+    "e2e:screens": "node scripts/e2e.ts --screens",
+    "check:docs": "node scripts/docs-check.ts"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.20.0",

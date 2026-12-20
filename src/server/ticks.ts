@@ -1,7 +1,7 @@
 // Tick sync (TICK_SYNC): a member's History ticks (web/ticks.ts), the same on each of their devices.
 //
-// Ticks are a private reading mark: never part of the record, never read by anyone but the member. Without sync they
-// live in one browser. With it, the server keeps one copy per member of a group, and a device may read and write it
+// Ticks are a reading mark: never part of the record, and no other member sees them. Without sync they live in one
+// browser. With it, the server keeps one copy per member of a group (readable by whoever runs the server), and a device may read and write it
 // once the member proved, with their passkey, that the device is theirs:
 //
 //   POST /ticks/challenge  -> a one-time nonce (good for 5 minutes, used once; proof.ts)
