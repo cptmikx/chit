@@ -51,8 +51,8 @@ Also in the box:
 - **With one friend, no group.** A private tab for two: who paid, split evenly or one owes it all. On a new phone, "Find
   my tabs" on the start page brings them over.
 - **Notifications, if you want them.** One short message when someone changes your balance (or for everything new, your
-  choice), straight from your server to your phone. Off until you tap "Notify me"; your other groups then follow on that
-  phone, and each can be turned off.
+  choice), straight from your server to your phone. Off until you tap "Notify me" (a phone the server doesn't know
+  as yours asks for your passkey once); your other groups then follow on a phone it knows, and each can be turned off.
 - **Tick off what you've seen.** A private mark in History, the same on each of your devices. The others in the
   group never see it.
 - **Ways to pay, and asking for it.** List your Revolut tag, IBAN or USDC address, signed by your passkey. "Ask to pay"
