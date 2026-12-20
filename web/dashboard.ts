@@ -94,7 +94,7 @@ import { SPLIT4, choiceOf, homeSummary, otherOf, split4, split4Label, standingTe
 import { SPLIT_MODES, amountText, readAs, shareWeight, splitByAmounts, splitByShares, stepShares, typedAmount, type SplitMode, type SplitRow } from "./split.ts";
 import { EntryEditor, FieldProblem, lockedMoney, peekAmount, readAmount, showProblem, textOf, type FixOf } from "./entry-edit.ts";
 import { dayField, type DayField } from "./day-field.ts";
-import { endProblem, fixedExpense, goneText, isEven, locksOf, ratesAfter, unchanged, type AutoRate, type MoneyFix } from "./fix.ts";
+import { endProblem, evenParts, fixedExpense, goneText, isEven, locksOf, owedAfter, ratesAfter, unchanged, type AutoRate, type MoneyFix } from "./fix.ts";
 import { afterPaying, afterText, openElsewhere } from "./pay-part.ts";
 import { TICK_KEY, TICK_SYNC_KEY, adoptTicks, compact, mergeSynced, parseTicks, reconcile, seenLine, startTicks, tickAll, tickDelta, tickTargets, ticker, ticksText, undoTicks, unionTicks, withTicks, type TickRow, type Ticks } from "./ticks.ts";
 
@@ -1789,6 +1789,7 @@ class Dashboard {
 
     // what the people chips say; kept across refreshes by member id (someone new starts picked)
     const picked = new Map<MemberId, boolean>();
+    let moneyTouched = false;
     const pickedIds = () => [...chips.querySelectorAll<HTMLElement>(".pchip")].filter((c) => c.getAttribute("aria-pressed") === "true").map((c) => c.dataset.m!);
     const amountOf = (): number | null => {
       const raw = amountText(amt.value, cur.value);
@@ -1971,7 +1972,7 @@ class Dashboard {
         if (total === null) replaceKids(each, choice.endsWith("even") ? "Half each." : choice === "me-all" ? `All of it is ${two.name}'s share.` : "All of it is your share.");
         else {
           const meId = me;
-          const sh = split4(choice, meId, two.other, total).owed;
+          const sh = owedNow(total) ?? split4(choice, meId, two.other, total).owed;
           const mine = sh.find((x) => x.m === meId)?.amt ?? 0;
           const theirs = sh.find((x) => x.m === two!.other)?.amt ?? 0;
           replaceKids(each, "Your share ", h("span", "amt-txt", money(mine, cur.value)), ` · ${two.name}'s `, h("span", "amt-txt", money(theirs, cur.value)));
@@ -1984,8 +1985,11 @@ class Dashboard {
       // what each one's share comes to, as soon as there is an amount
       if (mode !== "even") sayRows(total);
       else if (total !== null && ids.length > 1) {
-        const hi = Math.max(...apportion(total, ids.map(() => 1)));
-        replaceKids(each, h("span", "amt-txt", money(hi, cur.value)), ` each, split evenly between ${ids.length}`);
+        // the shares as they will be signed: who has the odd cent is said
+        const sh = owedNow(total) ?? ids.map((m, i) => ({ m, amt: apportion(total, ids.map(() => 1))[i]! }));
+        const p = evenParts(sh);
+        const more = p.more.length && st ? [` (${andList(p.more.map((m) => nameOf(st, m)))} `, h("span", "amt-txt", money(p.hi, cur.value)), ")"] : [];
+        replaceKids(each, h("span", "amt-txt", money(p.lo, cur.value)), ` each, split evenly between ${sh.length}`, ...more);
       } else if (total !== null && ids.length === 1) {
         replaceKids(each, "All of it on ", st ? nameOf(st, ids[0]!) : "one person", ": ", h("span", "amt-txt", money(total, cur.value)));
       } else {
@@ -2010,6 +2014,19 @@ class Dashboard {
     day.addEventListener("change", summarize);
     day.addEventListener("input", summarize);
     kind.addEventListener("change", summarize);
+    // a fix keeps the entry's money to the byte until the person touches it: a form drawn anew under them (someone left,
+    // the four choices came or went) is no change of theirs. Only a person's own input fires these; on capture, so
+    // what each control redraws already counts it
+    for (const [el, ev] of [[amt, "input"], [cur, "change"], [payer, "change"], [chips, "click"], [seg4, "click"], [modeSeg, "click"], [otherWay, "click"], [rowsEl, "input"], [rowsEl, "click"]] as const) {
+      el.addEventListener(ev, () => (moneyTouched = true), true);
+    }
+    seg4.addEventListener(
+      "keydown",
+      (ev) => {
+        if (ev.key.startsWith("Arrow")) moneyTouched = true;
+      },
+      true,
+    );
     chips.addEventListener("click", (ev) => {
       const chip = (ev.target as Element).closest<HTMLElement>(".pchip");
       if (!chip) return;
@@ -2073,7 +2090,14 @@ class Dashboard {
       } else if (cur.value === curSet && lead !== curSet && curs.includes(lead)) {
         cur.value = curSet = lead; // nothing picked by hand: follow the group's leading currency
       }
-      if (o && !two && mode === "even") choice = choiceOf(payer.value, pickedIds().filter((m) => live.some((x) => x.id === m)), me, o.id); // and back
+      if (o && !two && mode === "even") {
+        // and back. All of it the payer's own is none of the four choices: typed out as amounts, never made half each
+        const picks = pickedIds().filter((m) => live.some((x) => x.id === m));
+        if (picks.length === 1 && picks[0] === payer.value) {
+          if (!typed.amounts.get(payer.value)) typed.amounts.set(payer.value, old && !moneyTouched ? typedAmount(old.total, old.currency) : amt.value.trim());
+          mode = "amounts";
+        } else choice = choiceOf(payer.value, picks, me, o.id);
+      }
       const was = two ? `${two.other}:${two.name}` : "";
       two = o ? { other: o.id, name: o.name } : null;
       if ((two ? `${two.other}:${two.name}` : "") !== was) drawSeg4();
@@ -2200,6 +2224,22 @@ class Dashboard {
 
     // a fix: the parts the add form has no field for, and its own way to save
     const fixed = fix && old ? this.fixParts(fix, old, desc) : null;
+    /** The money as it will be signed: from the form, or (a fix) the entry's own while the person hasn't touched it. */
+    const formMoney = (total: number): MoneyFix => {
+      const c = cur.value;
+      const four = two && mode === "even" ? split4(choice, me, two.other, total) : null;
+      const owed = four ? four.owed : mode === "even" ? evenSplit(total) : rowSplit(total, c);
+      return { currency: c, total, paid: [{ m: four ? four.paid[0]!.m : payer.value, amt: total }], owed, evenly: mode === "even" };
+    };
+    const touchedMoney = (total: number): MoneyFix | undefined => (locks?.money || (fix && !moneyTouched) ? undefined : formMoney(total));
+    /** Who owes what, exactly as it will be signed; null while the form can't say yet. */
+    const owedNow = (total: number): Share[] | null => {
+      try {
+        return fix ? owedAfter(fix.entry, touchedMoney(total)) : formMoney(total).owed;
+      } catch {
+        return null;
+      }
+    };
     const saveFix = () => {
       if (!fix || !fixed) return;
       const e = fix.entry;
@@ -2214,14 +2254,7 @@ class Dashboard {
           const last = fixed.end?.day();
           const off = last === undefined ? null : endProblem(date, last);
           if (off) throw new FieldProblem(fixed.end!.input, off);
-          let money: MoneyFix | undefined;
-          if (!locks?.money) {
-            const c = cur.value;
-            const total = readAmount(amt, c);
-            const four = two && mode === "even" ? split4(choice, me, two.other, total) : null;
-            const owed = four ? four.owed : mode === "even" ? evenSplit(total) : rowSplit(total, c);
-            money = { currency: c, total, paid: [{ m: four ? four.paid[0]!.m : payer.value, amt: total }], owed, evenly: mode === "even" };
-          }
+          const money = locks?.money ? undefined : touchedMoney(readAmount(amt, cur.value));
           const change = { desc: text, date, ...(last === undefined ? {} : { end_date: last }), kind: kind.value, place: fixed.place(), note: fixed.note(), ...(money ? { money } : {}) };
           if (unchanged(e, fixedExpense(e, me, change, () => undefined))) throw new Error("Nothing changed yet, so there is nothing to sign.");
           const { tried, auto } = await this.fixRates(e, money?.currency ?? e.body.currency, date, step);

@@ -7,7 +7,7 @@ import { isAutoRate } from "../src/core/convert.ts";
 import { balances, cashLots } from "../src/core/ledger.ts";
 import { rateFrom } from "../src/core/money.ts";
 import type { Entry, ExpenseBody, Fx, PaymentBody } from "../src/core/types.ts";
-import { fixedExpense, fixedPayment, goneText, isEven, keptParts, locksOf, ratesAfter, saidAfter, unchanged, type AutoRate, type ExpenseFix } from "../web/fix.ts";
+import { evenParts, fixedExpense, fixedPayment, goneText, isEven, keptParts, locksOf, ratesAfter, saidAfter, unchanged, type AutoRate, type ExpenseFix } from "../web/fix.ts";
 import { makeGroup, type GroupBuilder, type MemberCtx } from "./helpers.ts";
 
 type Exp = Extract<Entry, { kind: "expense" }>;
@@ -230,6 +230,20 @@ test("changed or deleted meanwhile: said in words, by whom, and nothing to sign"
   await assert.rejects(save(g, g.admin, "expense", fixedExpense(entry(g, b), "m1", { ...asIs(full), desc: "Late" }, none)), "and the record refuses a late one");
 });
 
+test("an entry with an empty rate list, saved untouched: nothing to sign (the list stays as it was)", async () => {
+  const { g, ben } = await three();
+  const b: ExpenseBody = { ...full, imported: undefined, fx: [] };
+  delete b.imported;
+  const { seq } = await g.expense(g.admin, b);
+  const e = entry(g, seq);
+  assert.deepEqual(e.body.fx, [], "the record keeps the empty list");
+  assert.equal(unchanged(e, fixedExpense(e, "m2", asIs(b), market)), true);
+  assert.deepEqual(fixedExpense(e, "m2", { ...asIs(b), place: "Frutillar" }, market).fx, [], "a fix of another part keeps it too");
+  const p = await save(g, ben, "payment", { from: "m2", to: "m1", currency: "USD", amount: 500, date: "2026-12-05", fx: [] });
+  const pe = entry<Pay>(g, p.seq);
+  assert.equal(unchanged(pe, fixedPayment(pe, "m1", { date: pe.body.date, note: "" }, market)), true);
+});
+
 test("a record replaced meanwhile: the number is another entry, so nothing is signed for it", async () => {
   const name = (m: string) => ({ m1: "Ana", m2: "Ben" })[m]!;
   const one = await three();
@@ -251,4 +265,10 @@ test("a closed tab: nothing more, whoever closed it", async () => {
   await g.add({ id: "m2", passkey: dana.passkey }, "close", {});
   assert.deepEqual(goneText(g.state, seq, "m1", name), { mine: false, text: "Dana closed this tab, so nothing more can be added. Nothing was signed." });
   assert.deepEqual(goneText(g.state, seq, "m2", name), { mine: false, text: "You closed this tab, so nothing more can be added. Nothing was signed." });
+});
+
+test("an even split as it will be signed: who has the odd cent", () => {
+  assert.deepEqual(evenParts([{ m: "m1", amt: 500 }, { m: "m2", amt: 501 }]), { lo: 500, hi: 501, more: ["m2"] });
+  assert.deepEqual(evenParts([{ m: "m1", amt: 334 }, { m: "m2", amt: 333 }, { m: "m3", amt: 333 }]), { lo: 333, hi: 334, more: ["m1"] });
+  assert.deepEqual(evenParts([{ m: "m1", amt: 400 }, { m: "m2", amt: 400 }]), { lo: 400, hi: 400, more: [] });
 });

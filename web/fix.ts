@@ -125,9 +125,12 @@ export function saidAfter(e: Entry, me: MemberId): MemberId | undefined {
 function finish<B extends ExpenseBody | PaymentBody>(e: Entry, body: B, me: MemberId, amount: Minor, auto: AutoRate): B {
   const { kept, fresh } = ratesAfter(e.body, body.currency, body.date);
   const looked = fresh && !kept.length ? auto(body.currency, amount, body.date) : undefined;
-  const fx = looked ? [looked] : kept;
-  if (fx.length) body.fx = fx;
+  // every rate kept and none looked up: the list as it was, an empty one too (else an untouched entry differs)
+  if (looked) body.fx = [looked];
+  else if (kept.length === (e.body.fx?.length ?? 0)) body.fx = structuredClone(e.body.fx);
+  else if (kept.length) body.fx = kept;
   else delete body.fx;
+  if (body.fx === undefined) delete body.fx;
   const said = saidAfter(e, me);
   if (said) body.said_by = said;
   else delete body.said_by;
@@ -150,11 +153,19 @@ export function fixedExpense(e: Extract<Entry, { kind: "expense" }>, me: MemberI
     body.currency = m.currency;
     body.total = m.total;
     if (!sameShares(m.paid, old.paid)) body.paid = m.paid;
-    // the same people share the same total evenly, as before: whoever had the odd cent keeps it
-    const asWas = sameShares(m.owed, old.owed) || (m.evenly && m.total === old.total && isEven(old.owed) && samePeople(m.owed, old.owed));
-    if (!asWas) body.owed = m.owed;
+    const owed = owedAfter(e, m);
+    if (owed !== old.owed) body.owed = owed;
   }
   return finish(e, body, me, body.total, auto);
+}
+
+/** Who owes what once fixed, as it will be signed (the form shows this, not a split of its own). Left out: as it was. */
+export function owedAfter(e: Extract<Entry, { kind: "expense" }>, m: MoneyFix | undefined): Share[] {
+  const old = e.body;
+  if (!m || locksOf(e).money) return old.owed;
+  // the same people share the same total evenly, as before: whoever had the odd cent keeps it
+  const asWas = sameShares(m.owed, old.owed) || (m.evenly && m.total === old.total && isEven(old.owed) && samePeople(m.owed, old.owed));
+  return asWas ? old.owed : m.owed;
 }
 
 function samePeople(a: readonly Share[], b: readonly Share[]): boolean {
@@ -198,6 +209,17 @@ export function goneText(st: State, seq: number, me: MemberId | null, name: (m: 
   const now = v.replaced_by;
   if (mine) return { mine, text: now !== undefined ? `You changed #${seq} already: #${now} is in its place.` : `You deleted #${seq} already.` };
   return { mine, text: `${name(v.actor)} ${now !== undefined ? `changed #${seq} meanwhile: #${now} is in its place` : `deleted #${seq} meanwhile`}. Nothing was signed.` };
+}
+
+// ---------------------------------------------------------------- what is signed, as the form shows it
+
+/** An even split as the record holds it, for the line under the form: the smaller share, the larger one, and who has
+ * the larger (the odd cents). `more` is empty when everyone's share is the same. */
+export function evenParts(owed: readonly Share[]): { lo: Minor; hi: Minor; more: MemberId[] } {
+  const amts = owed.map((s) => s.amt);
+  const lo = Math.min(...amts);
+  const hi = Math.max(...amts);
+  return { lo, hi, more: hi === lo ? [] : owed.filter((s) => s.amt === hi).map((s) => s.m) };
 }
 
 // ---------------------------------------------------------------- what is kept, in words
