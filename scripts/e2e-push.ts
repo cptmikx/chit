@@ -216,6 +216,7 @@ class Phone {
   }
   /** a finger's tap at the centre of the element (after scrolling it into view); fails when something covers it */
   async tap(find: string, label: string): Promise<void> {
+    await this.waitFor(`!!(${find})`, label); // a page may still be drawing when its load event fires
     const box = await this.eval<{ x: number; y: number; ok: boolean } | null>(`(async () => {
       const el = ${find};
       if (!el) return null;
