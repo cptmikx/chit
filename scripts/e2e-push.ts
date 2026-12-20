@@ -138,6 +138,7 @@ class Phone {
   readonly sessionId: string;
   readonly contextId: string;
   readonly errors: string[] = [];
+  private authenticatorId = "";
   private constructor(name: string, cdp: Cdp, sessionId: string, contextId: string) {
     this.name = name;
     this.cdp = cdp;
@@ -162,11 +163,25 @@ class Phone {
     await p.send("Page.addScriptToEvaluateOnNewDocument", { source: o.stub });
     if (o.passkeys) {
       await p.send("WebAuthn.enable", { enableUI: false });
-      await p.send("WebAuthn.addVirtualAuthenticator", {
+      const { authenticatorId } = await p.send("WebAuthn.addVirtualAuthenticator", {
         options: { protocol: "ctap2", transport: "internal", hasResidentKey: true, hasUserVerification: true, isUserVerified: true, automaticPresenceSimulation: true },
       });
+      p.authenticatorId = authenticatorId;
     }
     return p;
+  }
+  private async passkeys(): Promise<Json[]> {
+    return (await this.send("WebAuthn.getCredentials", { authenticatorId: this.authenticatorId })).credentials;
+  }
+  /** how often this phone's passkeys signed: one more for every passkey check the person saw */
+  async signed(): Promise<number> {
+    return (await this.passkeys()).reduce((n, c) => n + c.signCount, 0);
+  }
+  /** the same person's other phone: their passkeys are there too, as a synced passkey is */
+  async syncPasskeysFrom(other: Phone): Promise<void> {
+    for (const { credentialId, rpId, privateKey, userHandle, signCount } of await other.passkeys()) {
+      await this.send("WebAuthn.addCredential", { authenticatorId: this.authenticatorId, credential: { credentialId, isResidentCredential: true, rpId, privateKey, userHandle, signCount } });
+    }
   }
   send(method: string, params: Json = {}): Promise<Json> {
     return this.cdp.send(method, params, this.sessionId);
@@ -405,6 +420,7 @@ async function main(): Promise<void> {
       publicOrigin: origin,
       createKey,
       vapidPrivateKey: vapid.privateKey,
+      tickSync: true, // a phone that signed here has a token: it turns on with no passkey check
       log: (l) => logs.push(l),
       // the fake service is the only extra origin, and only here
       push: { testOrigins: [push.origin], quietMs: 400, maxWaitMs: 4000 },
@@ -452,12 +468,14 @@ async function main(): Promise<void> {
 
     // ------------------------------------------------------------ 2. one tap: on
     await step("2. Ana taps Notify me: subscribed with the server's key, on in both places", async () => {
+      const signed = await ana.signed();
       await cdp!.send("Browser.grantPermissions", { origin, browserContextId: ana.contextId, permissions: ["notifications"] });
       await ana.tap(`document.querySelector('.welcome .notify-card button.btn.primary')`, "Notify me");
       const on = await ana.waitFor<Json>("(() => { const c = document.querySelector('.welcome .notify-card'); return c.dataset.state === 'on' ? c.innerText.replace(/\\s+/g, ' ') : null; })()", "the card to say on");
       check(/This phone gets only what changes your balance in Test trip\./.test(on), "on, with no choice made: what changes your balance; says what this phone gets", on);
       check(/On\. You'll hear when someone else changes something for you\./.test(on), "and confirms in one line", on);
       check((await ana.eval<number>("window.__subscribes")) === 1, "one subscribe, from the tap");
+      check((await ana.signed()) === signed, "no passkey check: this phone's token says it is hers");
       check((await ana.eval<string>("localStorage.getItem('__fake_push_key')")) === vapid.publicKey, "subscribed with the server's VAPID public key (from /api/config)");
       check(running!.pusher!.count(g.id) === 1, "the server has one device for the group");
       check((await ana.eval<string>("document.querySelector('.notify-sec').dataset.state")) === "on", "the Group tab's card says on too");
@@ -484,7 +502,7 @@ async function main(): Promise<void> {
       push!.got.length = 0;
       const r = (await client.callTool({ name: "chit_add_expense", arguments: { desc: "Dinner", currency: "USD", total: "45", paid_by: "me", split_equally: ["Ana", "me"], confirmed: true } })) as Json;
       must(r.structuredContent?.status === "recorded", "Ben's dinner is saved", r.content?.[0]?.text);
-      return { client, seq: r.structuredContent.entry.seq as number };
+      return { client, seq: r.structuredContent.entry.seq as number, phone: benPhone };
     });
 
     // ------------------------------------------------------------ 4. the push arrives, encrypted for Ana's phone
@@ -621,9 +639,15 @@ async function main(): Promise<void> {
       await ana.goto(`${origin}/g/${g.id}#${g.viewKey}`);
       check((await state()) === "off" && running!.pusher!.count(g.id) === 0, "off by hand: still off after a reload");
       check((await ana.eval<number>("[...document.querySelectorAll('.nt-ask')].filter((e) => e.getClientRects().length).length")) === 0, "and History doesn't offer it again");
-      await ana.eval(`localStorage.removeItem('chit:notify:${g.id}')`);
+      const signed = await ana.signed();
+      // the same phone as it was before it had a token: it waits for a tap, and no passkey check opens by itself
+      const kept = await ana.eval<string>(`(() => { localStorage.removeItem('chit:notify:${g.id}'); const k = Object.keys(localStorage).find((x) => /"tick_link"/.test(localStorage.getItem(x))); const was = localStorage.getItem(k); const v = JSON.parse(was); delete v.tick_link; delete v.tabs_link; localStorage.setItem(k, JSON.stringify(v)); return JSON.stringify([k, was]); })()`);
+      await ana.goto(`${origin}/g/${g.id}#${g.viewKey}`);
+      check((await state()) === "off" && running!.pusher!.count(g.id) === 0 && (await ana.signed()) === signed, "no token on this phone: off, and nothing asks for the passkey by itself");
+      await ana.eval(`(() => { const [k, was] = ${kept}; localStorage.setItem(k, was); localStorage.removeItem('chit:notify:${g.id}'); })()`);
       await ana.goto(`${origin}/g/${g.id}#${g.viewKey}`);
       check((await state()) === "on", "never chosen here, notifications allowed, passkey known: on without a tap", await state());
+      check((await ana.signed()) === signed, "and without a passkey check: this phone's token is enough");
       const c = await fetch(`${origin}/api/g/${g.id}/push/check`, { method: "POST", headers: { "x-view-key": g.viewKey, "content-type": "application/json" }, body: JSON.stringify({ endpoint: anaDev.endpoint }) }).then((r) => r.json());
       check(c.on === true && c.mode === "balance" && c.member === "m1", "the server has it: balance only, for Ana", c);
     });
@@ -659,9 +683,10 @@ async function main(): Promise<void> {
     });
 
     // ------------------------------------------------------------ 10. iPhone app from the Home Screen
-    await step("10. The Home Screen app's first start: opens the group at the card, knows it is Ben, one tap turns it on", async () => {
+    await step("10. The Home Screen app's first start: opens the group at the card, knows it is Ben, one tap and one passkey check turn it on", async () => {
       const benDev = device(push!.origin, "ben-iphone");
-      const app = await Phone.open(cdp!, "iPhone app", { stub: stub(benDev, "ios-app"), ua: IPHONE_UA });
+      const app = await Phone.open(cdp!, "iPhone app", { stub: stub(benDev, "ios-app"), ua: IPHONE_UA, passkeys: true });
+      await app.syncPasskeysFrom(ben.phone);
       await cdp!.send("Browser.grantPermissions", { origin, browserContextId: app.contextId, permissions: ["notifications"] });
       await app.goto(`${origin}/g/${g.id}?notify=1&as=m2#${g.viewKey}`);
       const r = await app.waitFor<Json>(
@@ -670,6 +695,8 @@ async function main(): Promise<void> {
         20_000,
       );
       check(/For Ben, on this phone only\./.test(r.text) && /Not Ben\?/.test(r.text), "it knows it is Ben (from the address), and offers 'Not Ben?'", r.text);
+      check(/Asks for your passkey once\./.test(r.text), "and says the tap will ask for the passkey", r.text);
+      const signed = await app.signed();
       check(r.search === "" && r.hash === `#${g.viewKey}`, "the address is cleaned", r);
       const seen = await app.waitFor<Json>("(() => { const t = document.querySelector('.notify-sec .nt-title').getBoundingClientRect(); const tabs = document.querySelector('.tabs').getBoundingClientRect(); return t.top >= tabs.bottom - 1 && t.bottom <= innerHeight ? { title: t.top, tabs: tabs.bottom } : null; })()", "the card's heading in view, below the tabs", 5000);
       check(seen, "opened at the card: its heading is on screen, not under the tabs", seen);
@@ -678,16 +705,18 @@ async function main(): Promise<void> {
       await app.tap(`document.querySelector('.notify-sec button.btn.primary')`, "Notify me");
       await app.waitFor("document.querySelector('.notify-sec').dataset.state === 'on'", "on");
       const c = await fetch(`${origin}/api/g/${g.id}/push/check`, { method: "POST", headers: { "x-view-key": g.viewKey, "content-type": "application/json" }, body: JSON.stringify({ endpoint: benDev.endpoint }) }).then((x) => x.json());
-      check(c.on === true && c.member === "m2", "on for Ben, without a passkey prompt", c);
+      check(c.on === true && c.member === "m2" && (await app.signed()) === signed + 1, "on for Ben, after one passkey check", c);
       // a second start from the same Home Screen address doesn't jump to the card again
       await app.goto(`${origin}/g/${g.id}?notify=1&as=m2#${g.viewKey}`);
       await app.waitFor("document.querySelector('.notify-sec')?.dataset.state === 'on'", "the card on");
       check((await app.eval<string>("document.getElementById('app').dataset.tab")) !== "group", "no jump to the card when it is on already");
+      check((await app.signed()) === signed + 1, "and no second passkey check");
     });
 
     await step("10b. On a phone where it's off, History offers it once: Not now hides it for good, Notify me turns it on", async () => {
       const dev = device(push!.origin, "ben-second");
-      const app = await Phone.open(cdp!, "second phone", { stub: stub(dev, "ios-app"), ua: IPHONE_UA });
+      const app = await Phone.open(cdp!, "second phone", { stub: stub(dev, "ios-app"), ua: IPHONE_UA, passkeys: true });
+      await app.syncPasskeysFrom(ben.phone);
       await cdp!.send("Browser.grantPermissions", { origin, browserContextId: app.contextId, permissions: ["notifications"] });
       const url = `${origin}/g/${g.id}?as=m2#${g.viewKey}`;
       const offer = "(() => { const a = document.querySelector('.nt-ask'); return a && a.getClientRects().length ? a.innerText.replace(/\\s+/g, ' ').trim() : null; })()";
