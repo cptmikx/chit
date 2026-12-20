@@ -301,7 +301,7 @@ export async function tabsFlow(kit: TabKit, tmp: string): Promise<void> {
       const who = await dana.waitFor<string>(`document.querySelector('#e${lunch} .fix-form .edit-who')?.textContent ?? null`, "the fix form");
       check(who === "Ana added this, and sees that you changed it.", "'Ana added this, and sees that you changed it.'", who);
       await noGroupWordIn(dana, `#e${lunch} .fix-form`);
-      await dana.type("#fix-desc", "Lunch at Rita's");
+      await dana.type("#fix-desc", "Lunch by the river");
       await shot(dana, "07b-fix-tab", () => scrollTo(dana, `#e${lunch} .fix-form`, 90));
       const s0 = await signs(dana);
       await dana.tap({ button: "Save with my passkey", within: `#e${lunch}` });
@@ -309,7 +309,7 @@ export async function tabsFlow(kit: TabKit, tmp: string): Promise<void> {
       check(said === `Saved. It takes the place of #${lunch}.` && (await signs(dana)) === s0 + 1, "saved in its place, one signature", said);
       const g = await kit.ok(anaMcp, "chit_history", { group: "Dana", limit: 5 });
       const now = (g.data.entries as Json[]).find((e) => e.replaces === lunch);
-      check(now?.desc === "Lunch at Rita's" && now.total === 2400 && now.actor_name === "Dana", "the record: 'Lunch at Rita's', 24.00 EUR as before, by Dana", now);
+      check(now?.desc === "Lunch by the river" && now.total === 2400 && now.actor_name === "Dana", "the record: 'Lunch by the river', 24.00 EUR as before, by Dana", now);
       const taxi = await dana.waitFor<number>(find("Taxi"), "the taxi in Dana's History");
       await dana.tap(`#e${taxi} > details > summary`);
       await dana.waitFor(`document.querySelector('#e${taxi} .ent-del') || null`, "Delete on the taxi");
