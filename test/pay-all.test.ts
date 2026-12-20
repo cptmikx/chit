@@ -4,7 +4,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import type { PayWay } from "../src/core/types.ts";
-import { alsoNamed, doneLine, picksFor, placeOf, pickLine, saveLine, sameWays, startWays, type Place } from "../web/pay-all.ts";
+import { alsoNamed, doneLine, picksFor, placeOf, pickLine, saveLine, sameWays, settleUnsure, startWays, type Place } from "../web/pay-all.ts";
 import { makeGroup, type GroupBuilder } from "./helpers.ts";
 
 const revolut: PayWay = { kind: "revolut", handle: "anaana" };
@@ -78,6 +78,11 @@ test("what is ticked: none yet and the earlier list are; other ways are not unti
   // Replace was for the ways Lake weekend had then: changed since (on another device), it asks again
   const moved = [place("Lake weekend", [revolut, iban], { at: "2026-12-11T10:00:00Z" }), ...places.slice(1)];
   assert.deepEqual(picksFor(moved, [iban], [start], new Map([["Lake weekend", by(true, places[0]!)]])).map((p) => [p.kind, p.ticked])[0], ["other", false]);
+  // ...even when its new ways are one of her own lists, or none at all: a box ticked by hand needs ticking again
+  const back = [place("Lake weekend", [revolut], { at: "2026-12-11T10:00:00Z" }), place("Flat", [], { at: "2026-12-11T10:00:00Z" })];
+  const hand = new Map([["Lake weekend", by(true, places[0]!)], ["Flat", by(true, places[1]!)]]);
+  assert.deepEqual(picksFor(back, [iban, revolut], [start, []], hand).map((p) => [p.kind, p.ticked]), [["before", false], ["before", false]]);
+  assert.deepEqual(picksFor(back, [iban, revolut], [start, []], new Map()).map((p) => p.ticked), [true, true], "the same places with no box ticked by hand: ticked as hers");
   // unticked by hand stays unticked, whatever happens there since; a closed one can't be ticked
   picks = picksFor(places, draft, [start], new Map([["Flat", by(false, places[1]!)], ["Old trip", by(true, places[3]!)]]));
   assert.deepEqual(picks.map((p) => p.ticked), [false, false, true, false]);
@@ -133,6 +138,14 @@ test("two of the same name are told apart: who else is in a group, else when its
   ]);
 });
 
+test("a write whose answer was lost: saved only when its own entry is in the record", () => {
+  const sent = { seq: 3, hash: "h3-mine" };
+  assert.equal(settleUnsure(sent, ["h1", "h2", "h3-mine", "h4"], [revolut], [revolut]), "saved");
+  assert.equal(settleUnsure(sent, ["h1", "h2", "h3-other", "h4"], [revolut], [revolut]), "has", "the same ways, from another entry: maybe another device");
+  assert.equal(settleUnsure(sent, ["h1", "h2"], [revolut], [revolut]), "has", "not that far yet, the ways there: not from this one");
+  assert.equal(settleUnsure(sent, ["h1", "h2", "h3-other"], [iban], [revolut]), "failed", "neither: it didn't get in");
+});
+
 test("once saved: each outcome counted or named, never one for another", () => {
   const at = (name: string, tab = false) => place(name, [], { tab });
   assert.deepEqual(doneLine([{ place: at("Flat"), outcome: "saved" }, { place: at("Cy", true), outcome: "saved" }]), { ok: true, text: "Saved in all 2." });
@@ -148,6 +161,7 @@ test("once saved: each outcome counted or named, never one for another", () => {
     ]),
     { ok: false, text: "Saved in 1. Not confirmed: Trip. Not saved: Flat. Not asked: your tab with Cy, your tab with Dana. Why is said beside each." },
   );
+  assert.deepEqual(doneLine([{ place: at("Flat"), outcome: "saved" }, { place: at("Trip"), outcome: "has" }]), { ok: true, text: "Saved in 1. Has them now, maybe from another device: Trip." }, "never counted as saved");
 });
 
 test("the same list means the same ways in the same order, as the record compares them", () => {
