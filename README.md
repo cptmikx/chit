@@ -201,17 +201,32 @@ Docs: [docs/README.md](docs/README.md).
 
 Chit is free, and always will be: no plans, no premium, no ads. We made the bill splitter we couldn't find, and we
 love working on it. A star, a bug report or a fix helps a lot. And if Chit made your life a little easier, you can
-chip in. Send only the coin named, on
-its own network (USDC and USDT: on Ethereum):
+chip in. Each address takes only the coins and networks named with it:
 
-| coin | address |
-|---|---|
-| BTC | `bc1qre9l3ee860z39cj2xk6sna92k9zc58xes304ga` |
-| ETH (also USDC, USDT) | `0xEf66b8a2B8b3e777232E336789B7773Ba0d5bEb3` |
-| ADA | `addr1qyr57xz7t7n7td8fgxsfuxdvpl9yech0nvnjmvnqz2n2x8jfpdagr08xhhusyxvl8wgmk96yf3maxefaqnj63gflwvcsmr92aw` |
-| SOL | `AZPHGvMc7NpMENga1aC9VjbNLQ2ZAHKcEXeRjnvU8ZHw` |
-| ZEC | `t1LXdJFbdiAr5PUTaynS98kS22fgs4Cn9zd` |
-| XMR | `45WG7jAmbksfLdrAjsADYBdarKFasaciU8RUvrqmcM8TgKbgTVdVN9P6BUsexqbgrCgNQmDrsoyAj7bdvNaoV3rEDS747Vu` |
+**BTC** (Bitcoin)
+```
+bc1qre9l3ee860z39cj2xk6sna92k9zc58xes304ga
+```
+**ETH, USDC, USDT** on Ethereum, Base, Optimism or Arbitrum
+```
+0xEf66b8a2B8b3e777232E336789B7773Ba0d5bEb3
+```
+**SOL, USDC, USDT** on Solana
+```
+AZPHGvMc7NpMENga1aC9VjbNLQ2ZAHKcEXeRjnvU8ZHw
+```
+**ADA** (Cardano)
+```
+addr1qyr57xz7t7n7td8fgxsfuxdvpl9yech0nvnjmvnqz2n2x8jfpdagr08xhhusyxvl8wgmk96yf3maxefaqnj63gflwvcsmr92aw
+```
+**ZEC** (Zcash)
+```
+t1LXdJFbdiAr5PUTaynS98kS22fgs4Cn9zd
+```
+**XMR** (Monero)
+```
+45WG7jAmbksfLdrAjsADYBdarKFasaciU8RUvrqmcM8TgKbgTVdVN9P6BUsexqbgrCgNQmDrsoyAj7bdvNaoV3rEDS747Vu
+```
 
 Only the addresses in this README at github.com/cptmikx/chit are ours. A fork or a message showing others is not.
 
