@@ -4,9 +4,10 @@
 // live in one browser. With it, the server keeps one copy per member of a group, and a device may read and write it
 // once the member proved, with their passkey, that the device is theirs:
 //
-//   POST /ticks/challenge  -> a one-time challenge (made here, good for 5 minutes, used once)
-//   POST /ticks/link       {challenge, sig}: the member's passkey signed that challenge (a WebAuthn assertion, checked
-//                          against the passkey in the group's record) -> a device token, and the ticks kept so far
+//   POST /ticks/challenge  -> a one-time nonce (good for 5 minutes, used once; proof.ts)
+//   POST /ticks/link       {challenge, sig}: the member's passkey answered that nonce (a WebAuthn assertion over the
+//                          challenge the page made from it, checked against the passkey in the group's record)
+//                          -> a device token, and the ticks kept so far
 //   GET  /ticks            x-tick-token -> {member, ticks, rev}
 //   PUT  /ticks            x-tick-token, {ticks, rev, off?, on?}: kept when rev is the one stored, else 409 with what
 //                          is stored. A row ticked here stays ticked unless `off` names it (the person's own Undo): a
@@ -22,16 +23,14 @@
 // A token stands for the person (their passkey's pkh), not for one group: it opens their ticks in every record that
 // passkey is in. Every call also needs the group's view key, as reads do. The token is stored hashed; it stops working
 // when the member leaves the group it was made in or their passkey in that record changes. Its own file beside the record: a tick never takes the record's lock.
-import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
-import { b64, unb64 } from "../core/codec.ts";
-import { verifyWebAuthn } from "../core/crypto.ts";
+import { b64 } from "../core/codec.ts";
 import { MAX_EXCEPTIONS, compact, ticker, withTicks, type Ticks } from "../core/ticks.ts";
-import type { MemberId, SigWebAuthn, State } from "../core/types.ts";
+import type { MemberId, State } from "../core/types.ts";
 import { WriteLimiter } from "./limits.ts";
+import { Proofs } from "./proof.ts";
 
-/** how long a challenge may be answered */
-export const CHALLENGE_MS = 5 * 60_000;
 /** devices one member may have linked in one group: the oldest unused goes first */
 export const DEVICES_PER_MEMBER = 12;
 /** the stored ticks, as web/ticks.ts writes them: usually a few dozen numbers */
@@ -39,8 +38,9 @@ export const MAX_TICKS_BYTES = 40_000;
 /** the Undos remembered as counted, per member and group: far more than can be waiting for an answer */
 const MAX_UNDONE = 100;
 const UNDO_ID = /^[A-Za-z0-9_-]{8,40}$/;
-/** failed links per group and hour (a link that works gives its slot back) */
-const LINKS_PER_HOUR = 300;
+/** devices one member links in one group per hour: only an answer with their own passkey counts, so nobody can use up
+ * another's */
+const LINKS_PER_HOUR = 60;
 const PUTS_PER_HOUR = 1_200;
 const BUSY_MS = 2_000;
 
@@ -125,11 +125,8 @@ export interface LinkedDevice {
 
 export class TickSync {
   private readonly db: DatabaseSync;
-  private readonly key = randomBytes(32);
-  private readonly used = new Map<string, number>();
   private readonly now: () => number;
-  private readonly rpId: string;
-  private readonly origin: string;
+  private readonly proofs: Proofs;
   private readonly state: (group: string) => Promise<State>;
   private readonly links: WriteLimiter;
   private readonly puts: WriteLimiter;
@@ -137,8 +134,7 @@ export class TickSync {
   constructor(o: { path: string; state: (group: string) => Promise<State>; publicOrigin: string; now?: () => number }) {
     this.now = o.now ?? Date.now;
     this.state = o.state;
-    this.origin = o.publicOrigin;
-    this.rpId = new URL(o.publicOrigin).hostname;
+    this.proofs = new Proofs(o);
     this.links = new WriteLimiter(LINKS_PER_HOUR, this.now);
     this.puts = new WriteLimiter(PUTS_PER_HOUR, this.now);
     this.db = new DatabaseSync(o.path, { timeout: BUSY_MS });
@@ -177,57 +173,17 @@ export class TickSync {
     this.db.close();
   }
 
-  /** `head`: the challenge's time (8 bytes) and its own random bytes (8) */
-  private mac(group: string, head: Buffer): Buffer {
-    return createHmac("sha256", this.key).update(`chit-ticks|${group}|`).update(head).digest().subarray(0, 16);
-  }
-
-  /** A challenge for this group's devices: its time, 8 random bytes and a MAC over both, so nothing is stored until it
-   * is answered. */
+  /** A nonce for a device of this group (proof.ts). */
   challenge(group: string): { challenge: string } {
-    const head = Buffer.alloc(16);
-    head.writeBigUInt64BE(BigInt(this.now()));
-    randomBytes(8).copy(head, 8);
-    return { challenge: b64(new Uint8Array(Buffer.concat([head, this.mac(group, head)]))) };
+    return this.proofs.challenge("device", group);
   }
 
-  /** The challenge was made here for this group, is fresh and was not answered before (then it is spent). */
-  private spend(group: string, challenge: unknown): string {
-    if (typeof challenge !== "string" || challenge.length > 64) throw new TickError(400, "challenge missing");
-    let raw: Buffer;
-    try {
-      raw = Buffer.from(unb64(challenge));
-    } catch {
-      throw new TickError(400, "challenge is not one of ours");
-    }
-    if (raw.length !== 32) throw new TickError(400, "challenge is not one of ours");
-    const head = raw.subarray(0, 16);
-    if (!timingSafeEqual(raw.subarray(16), this.mac(group, head))) throw new TickError(400, "challenge is not one of ours");
-    const at = Number(head.readBigUInt64BE());
-    const t = this.now();
-    if (at > t + 60_000 || t - at > CHALLENGE_MS) throw new TickError(400, "challenge ran out: try again");
-    for (const [c, until] of this.used) if (until < t) this.used.delete(c);
-    if (this.used.has(challenge)) throw new TickError(400, "challenge already used: try again");
-    this.used.set(challenge, at + CHALLENGE_MS);
-    return challenge;
-  }
-
-  /** The member's passkey signed a fresh challenge: this device may keep their ticks from now on. */
+  /** The member's passkey answered a fresh nonce: this device may keep their ticks from now on. */
   async link(group: string, body: unknown): Promise<LinkedDevice> {
     if (!body || typeof body !== "object" || Array.isArray(body)) throw new TickError(400, "body must be {challenge, sig}");
-    const b = body as Record<string, unknown>;
-    const slot = this.links.take(group);
-    if (!slot) throw new TickError(429, "too many tries this hour");
-    const challenge = this.spend(group, b.challenge);
-    const sig = b.sig as SigWebAuthn;
-    if (!sig || typeof sig !== "object" || sig.alg !== "webauthn" || typeof sig.cred !== "string") throw new TickError(400, "sig must be a passkey assertion");
-    const st = await this.state(group);
-    const m = st.members.find((x) => x.passkey?.cred === sig.cred && x.removed_seq === null);
-    if (!m || !m.passkey) throw new TickError(403, "that passkey isn't a member here", { code: "not_member" });
-    if (!(await verifyWebAuthn(sig, m.passkey.spki, challenge, this.origin, this.rpId))) throw new TickError(403, "the passkey's signature doesn't check out");
-    const made = this.issue(group, m.id, m.passkey.cred);
-    this.links.refund(group, slot);
-    return made;
+    const m = await this.proofs.check("device", group, body);
+    if (!this.links.take(`${group}:${m.id}`)) throw new TickError(429, "too many tries this hour");
+    return this.issue(group, m.id, m.passkey!.cred);
   }
 
   /** A device token for this member, and the ticks kept so far. Only after their passkey proved the device theirs. */

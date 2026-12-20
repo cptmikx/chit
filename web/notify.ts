@@ -5,10 +5,14 @@
 // Who a notification is for: the passkey linked on this phone (store.ts `me`); else who this phone said it was
 // before (`chit:notify:<group>`); else, in an app opened from the Home Screen, the `as` its address carries
 // (homeScreenPath); else one passkey check here ("This is me").
+//
+// The server takes a new device only from the person themselves: this device's token (linked for their ticks or tabs)
+// says so quietly; a device with none asks for the passkey once, in the tap that turns notifications on.
 import type { State } from "../src/core/types.ts";
 import { button, copyButton, h, icon, replaceKids, runBusy, setStatus, stamp, statusLine } from "./dom.ts";
 import { DEFAULT_MODE, MODE_TEXT, autoOn, cardState, claudePrompt, homeScreenPath, isIOS, readStart, type CardState, type NotifyMode, type StartAsk } from "./notify-logic.ts";
-import { passkeyErrorMessage, passkeyProblem, pickPasskey } from "./passkey.ts";
+import { proofToken } from "./mytabs.ts";
+import { passkeyErrorMessage, passkeyProblem, provePasskey } from "./passkey.ts";
 import { loadGroup, saveGroup } from "./store.ts";
 import { otherOf } from "./tab-view.ts";
 
@@ -119,12 +123,15 @@ function changed(): void {
   window.dispatchEvent(new Event(CHANGED));
 }
 
-async function pushCall(group: string, viewKey: string, method: "POST" | "DELETE", path: "" | "/check", body: unknown): Promise<Record<string, unknown>> {
+/** The server wants the person's own proof: this device has no token, or the one it has ended. */
+class ProveError extends Error {}
+
+async function pushCall(group: string, viewKey: string, method: "POST" | "DELETE", path: "" | "/check" | "/challenge", body: unknown, token: string | null = null): Promise<Record<string, unknown>> {
   let res: Response;
   try {
     res = await fetch(`/api/g/${encodeURIComponent(group)}/push${path}`, {
       method,
-      headers: { "content-type": "application/json", "x-view-key": viewKey },
+      headers: { "content-type": "application/json", "x-view-key": viewKey, ...(token ? { "x-tick-token": token } : {}) },
       body: JSON.stringify(body),
       cache: "no-store",
     });
@@ -132,6 +139,7 @@ async function pushCall(group: string, viewKey: string, method: "POST" | "DELETE
     throw new Error("Could not reach the server. Check your connection and try again.");
   }
   const out = (await res.json().catch(() => ({}))) as Record<string, unknown>;
+  if (res.status === 401 && out.code === "prove") throw new ProveError(String(out.error));
   if (!res.ok) throw new Error(typeof out.error === "string" ? out.error : `The server said no (${res.status}). Try again in a moment.`);
   return out;
 }
@@ -148,8 +156,38 @@ function keyBytes(b64u: string): Uint8Array<ArrayBuffer> {
   return out;
 }
 
-/** Subscribe in the tap itself (Safari asks only in response to it), then tell the server. */
-async function turnOn(group: string, viewKey: string, member: string, mode: NotifyMode, key: string, r: ServiceWorkerRegistration): Promise<void> {
+/** The person's passkey answers the server's nonce: proof that this phone is theirs. One Face ID. */
+async function provePhone(group: string, viewKey: string, cred?: string): Promise<Proof> {
+  const problem = passkeyProblem();
+  if (problem) throw new Error(problem);
+  const { challenge } = await pushCall(group, viewKey, "POST", "/challenge", {});
+  if (typeof challenge !== "string") throw new Error("The server sent something unexpected. Reload this page and try again.");
+  try {
+    return { challenge, sig: await provePasskey("notify", group, challenge, cred) };
+  } catch (err) {
+    throw new Error(passkeyErrorMessage(err, "turning on notifications"));
+  }
+}
+
+interface Proof {
+  challenge: string;
+  sig: Awaited<ReturnType<typeof provePasskey>>;
+}
+
+/** What the passkey check is for, said before it opens. */
+const PROVE_LINE = "Use your passkey once: it shows this phone is yours…";
+
+/** Subscribe in the tap itself (Safari asks only in response to it), then tell the server. `step` (a tap by the person):
+ * says what comes next, and lets a phone with no token ask for the passkey; without it nothing is ever asked. */
+async function turnOn(
+  group: string,
+  viewKey: string,
+  member: string,
+  mode: NotifyMode,
+  key: string,
+  r: ServiceWorkerRegistration,
+  o: { step?: (text: string) => void; proof?: Proof } = {},
+): Promise<void> {
   const opts = { userVisibleOnly: true, applicationServerKey: keyBytes(key) };
   let sub: PushSubscription;
   try {
@@ -162,7 +200,17 @@ async function turnOn(group: string, viewKey: string, member: string, mode: Noti
     await old.unsubscribe();
     sub = await r.pushManager.subscribe(opts);
   }
-  await pushCall(group, viewKey, "POST", "", { member, mode, ...subBody(sub) });
+  const body = { member, mode, ...subBody(sub), ...o.proof };
+  try {
+    await pushCall(group, viewKey, "POST", "", body, proofToken(group, member));
+  } catch (err) {
+    if (!(err instanceof ProveError) || !o.step) throw err;
+    o.step(PROVE_LINE);
+    const me = loadGroup(group)?.me;
+    const proof = await provePhone(group, viewKey, me?.member === member ? me.cred : undefined);
+    o.step("Turning on…");
+    await pushCall(group, viewKey, "POST", "", { ...body, ...proof });
+  }
   const before = kept(group).endpoint;
   keep(group, { member, endpoint: sub.endpoint, mode });
   // the browser gave a new address: the old one goes from the server too
@@ -371,7 +419,7 @@ export function notifyCard(o: NotifyCardOpts): HTMLElement {
         const sw = r ?? (await registration());
         if (!sw) throw new Error("This page isn't ready for notifications yet. Reload it and try again.");
         step("Waiting for your phone's answer…");
-        await turnOn(o.group, o.viewKey, member, mode, k, sw);
+        await turnOn(o.group, o.viewKey, member, mode, k, sw, { step });
         setStatus(st, "ok", ON_LINE);
         changed();
       }, (err) => {
@@ -403,12 +451,8 @@ export function notifyCard(o: NotifyCardOpts): HTMLElement {
         }
         if (answer !== "granted") throw new Error("Nothing changed: the phone's question was closed. Tap Notify me to try again.");
         step("Pick your Chit passkey…");
-        let cred: string;
-        try {
-          cred = await pickPasskey();
-        } catch (err) {
-          throw new Error(passkeyErrorMessage(err, "looking for your passkey"));
-        }
+        const proof = await provePhone(o.group, o.viewKey);
+        const cred = proof.sig.cred;
         const m = o.state()?.members.find((x) => x.passkey?.cred === cred && x.removed_seq === null);
         if (!m) throw new Error("That passkey isn't a member of this group. Pick the one named after you and this group.");
         saveGroup(o.group, { view_key: o.viewKey, me: { member: m.id, cred } });
@@ -416,7 +460,7 @@ export function notifyCard(o: NotifyCardOpts): HTMLElement {
         const sw = reg ?? (await registration());
         if (key && sw) {
           step("Turning on…");
-          await turnOn(o.group, o.viewKey, m.id, mode, key, sw);
+          await turnOn(o.group, o.viewKey, m.id, mode, key, sw, { proof });
           setStatus(st, "ok", ON_LINE);
         }
         o.onMe?.();
@@ -491,7 +535,7 @@ export function notifyCard(o: NotifyCardOpts): HTMLElement {
               const r = reg ?? (await registration());
               const member = on?.member ?? w?.member;
               if (!r || !key || !member) throw new Error("This phone can't change it right now. Try again in a moment.");
-              await turnOn(o.group, o.viewKey, member, m, key, r);
+              await turnOn(o.group, o.viewKey, member, m, key, r, { step: (text) => setStatus(st, "busy", text) });
               setStatus(st, "ok", `Saved: ${MODE_TEXT[m].label.toLowerCase()}.`);
               changed();
             } catch (err) {
@@ -508,7 +552,7 @@ export function notifyCard(o: NotifyCardOpts): HTMLElement {
       const notYou = w.sure
         ? null
         : h("button", { class: "linkish small", attrs: { type: "button" }, onclick: () => (keep(o.group, {}, ["member", "guessed"]), changed()) }, `Not ${nameIn(o.state(), w.member, o.myName)}?`);
-      parts.push(lede(), choices((m) => ((mode = m), keep(o.group, { mode: m }))), go, h("p", "hint nt-who", `For ${nameIn(o.state(), w.member, o.myName)}, on this phone only. `, notYou));
+      parts.push(lede(), choices((m) => ((mode = m), keep(o.group, { mode: m }))), go, h("p", "hint nt-who", `For ${nameIn(o.state(), w.member, o.myName)}, on this phone only.${proofToken(o.group, w.member) ? "" : " Asks for your passkey once."} `, notYou));
     } else if (state === "need-me") {
       parts.push(lede(), choices((m) => ((mode = m), keep(o.group, { mode: m }))), meButton(), h("p", "hint", "Asks for your passkey once, to know which member you are."));
     } else if (state === "blocked") {

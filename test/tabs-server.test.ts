@@ -12,7 +12,7 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { foldAll } from "../src/core/chain.ts";
 import { b64, sha256, utf8, webauthnChallenge } from "../src/core/codec.ts";
-import { ed25519PublicKey, ed25519Sign, joinMessage, linkReuseMessage, lowS, pkhOf } from "../src/core/crypto.ts";
+import { ed25519PublicKey, ed25519Sign, joinMessage, linkReuseMessage, lowS, pkhOf, proofChallenge } from "../src/core/crypto.ts";
 import type { B64, SignedEvent, SigWebAuthn, UnsignedEvent } from "../src/core/types.ts";
 import { startServer, type Running, type StartOptions } from "../src/server/main.ts";
 import { instructionsFor } from "../src/server/mcp.ts";
@@ -620,7 +620,7 @@ test("a person's tabs on every device: a device proved with their passkey gets a
   const { ana, trip } = await anaInAGroup(env);
   const prove = async (l: Ledger, pk: SoftPasskey): Promise<string> => {
     const ch = await api(env, `/api/g/${l.id}/ticks/challenge`, { method: "POST", headers: { "x-view-key": l.viewKey } });
-    const link = await api(env, `/api/g/${l.id}/ticks/link`, { method: "POST", headers: { "x-view-key": l.viewKey }, json: { challenge: ch.body.challenge, sig: await pk.answer(ch.body.challenge) } });
+    const link = await api(env, `/api/g/${l.id}/ticks/link`, { method: "POST", headers: { "x-view-key": l.viewKey }, json: { challenge: ch.body.challenge, sig: await pk.answer(await proofChallenge("device", l.id, ch.body.challenge)) } });
     assert.equal(link.status, 201, JSON.stringify(link.body));
     return link.body.token;
   };

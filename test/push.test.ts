@@ -13,7 +13,7 @@ import { DatabaseSync } from "node:sqlite";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { b64, sha256, utf8, webauthnChallenge } from "../src/core/codec.ts";
-import { ed25519PublicKey, ed25519Sign, joinMessage, lowS, pkhOf } from "../src/core/crypto.ts";
+import { ed25519PublicKey, ed25519Sign, joinMessage, lowS, pkhOf, proofChallenge } from "../src/core/crypto.ts";
 import { balances } from "../src/core/ledger.ts";
 import { computeShares, formatMinor } from "../src/core/money.ts";
 import type { B64, ExpenseBody, Item, MemberId, SignedEvent, SigWebAuthn, State, UnsignedEvent } from "../src/core/types.ts";
@@ -80,11 +80,13 @@ class SoftPasskey {
     return { cred: this.cred, spki: this.spki };
   }
   async sign(e: UnsignedEvent): Promise<SignedEvent> {
-    const clientData = utf8(JSON.stringify({ type: "webauthn.get", challenge: await webauthnChallenge(e), origin: ORIGIN, crossOrigin: false }));
+    return { ...e, sig: await this.answer(await webauthnChallenge(e)) } as SignedEvent;
+  }
+  async answer(challenge: B64): Promise<SigWebAuthn> {
+    const clientData = utf8(JSON.stringify({ type: "webauthn.get", challenge, origin: ORIGIN, crossOrigin: false }));
     const authData = concat(await sha256(utf8(RP_ID)), new Uint8Array([0x05, 0, 0, 0, 1]));
     const signed = new Uint8Array(await crypto.subtle.sign({ name: "ECDSA", hash: "SHA-256" }, this.key, concat(authData, await sha256(clientData))));
-    const sig: SigWebAuthn = { alg: "webauthn", cred: this.cred, auth_data: b64(authData), client_data: b64(clientData), sig: b64(lowS(der(signed))) };
-    return { ...e, sig } as SignedEvent;
+    return { alg: "webauthn", cred: this.cred, auth_data: b64(authData), client_data: b64(clientData), sig: b64(lowS(der(signed))) };
   }
 }
 
@@ -146,7 +148,7 @@ interface Env {
 }
 
 async function boot(
-  o: { vapid?: boolean; db?: string; quietMs?: number; maxWaitMs?: number; retryMs?: number[]; sendTimeoutMs?: number; t?: number; push?: FakePush; testOrigins?: string[]; chain?: StartOptions["chain"]; chainLookup?: boolean; requests?: boolean } = {},
+  o: { vapid?: boolean; db?: string; quietMs?: number; maxWaitMs?: number; retryMs?: number[]; sendTimeoutMs?: number; t?: number; push?: FakePush; testOrigins?: string[]; chain?: StartOptions["chain"]; chainLookup?: boolean; requests?: boolean; tickSync?: boolean } = {},
 ): Promise<Env> {
   const clock = { t: o.t ?? Date.UTC(2026, 11, 16, 12) };
   const logs: Array<Record<string, unknown>> = [];
@@ -168,6 +170,7 @@ async function boot(
     ...(o.chain ? { payToWrites: true, chain: o.chain, chainLookup: o.chainLookup ?? true } : {}),
     // payment requests, with ways to pay so the message can list them
     ...(o.requests ? { requestWrites: true, payToWrites: true } : {}),
+    ...(o.tickSync ? { tickSync: true } : {}),
     push: {
       fetch: push.fetch,
       quietMs: o.quietMs ?? 60,
@@ -211,6 +214,8 @@ interface Group {
   anaSeed: Uint8Array;
   count: number;
   name: string;
+  /** everyone's passkey, by member id */
+  keys: Map<string, SoftPasskey>;
 }
 
 async function createGroup(env: Env, name = "Patagonia"): Promise<Group> {
@@ -238,7 +243,7 @@ async function createGroup(env: Env, name = "Patagonia"): Promise<Group> {
   } as UnsignedEvent);
   const res = await api(env, "/api/groups", { method: "POST", headers: { "x-create-key": CREATE_KEY }, json: { event, view_key: viewKey } });
   assert.equal(res.status, 201, JSON.stringify(res.body));
-  return { id, viewKey, ana, anaSeed, count: 1, name };
+  return { id, viewKey, ana, anaSeed, count: 1, name, keys: new Map([["m1", ana]]) };
 }
 
 async function head(env: Env, g: Group): Promise<{ seq: number; hash: string }> {
@@ -279,6 +284,7 @@ async function join2(env: Env, g: Group, member: string, inviteSeed: Uint8Array)
   );
   const res = await postEvent(env, g, event);
   assert.equal(res.status, 200, JSON.stringify(res.body));
+  g.keys.set(member, passkey);
   return { passkey, seed, member };
 }
 
@@ -307,8 +313,16 @@ async function add(client: Client, args: Record<string, unknown>) {
   return r.data.entry.seq as number;
 }
 
+/** `by`'s passkey answers the server's nonce, as the page does: the proof that a phone is theirs. */
+async function prove(env: Env, g: Group, by: string): Promise<{ challenge?: string; sig?: SigWebAuthn }> {
+  const { body } = await api(env, `/api/g/${g.id}/push/challenge`, { method: "POST", headers: { "x-view-key": g.viewKey } });
+  if (typeof body.challenge !== "string") return {}; // notifications off on this server
+  return { challenge: body.challenge, sig: await g.keys.get(by)!.answer(await proofChallenge("notify", g.id, body.challenge)) };
+}
+
 async function subscribe(env: Env, g: Group, member: string, p: Phone, mode: "all" | "balance" = "all") {
-  return api(env, `/api/g/${g.id}/push`, { method: "POST", headers: { "x-view-key": g.viewKey }, json: { member, endpoint: p.endpoint, keys: p.keys, mode } });
+  const proof = await prove(env, g, member);
+  return api(env, `/api/g/${g.id}/push`, { method: "POST", headers: { "x-view-key": g.viewKey }, json: { member, endpoint: p.endpoint, keys: p.keys, mode, ...proof } });
 }
 
 /** The three of them, each with a phone subscribed. */
@@ -466,7 +480,7 @@ test("subscribing: only with the view key, only a member who is in, only readabl
     assert.equal(res.status, 400, JSON.stringify(body));
     assert.match(res.body.error, why);
   }
-  const ok = await post(good);
+  const ok = await post({ ...good, ...(await prove(env, g, "m2")) });
   assert.equal(ok.status, 201);
   assert.deepEqual(ok.body, { on: true, mode: "all", member: "m2" });
   const check = (endpoint: string) => api(env, `/api/g/${g.id}/push/check`, { method: "POST", headers: { "x-view-key": g.viewKey }, json: { endpoint } });
@@ -481,6 +495,47 @@ test("subscribing: only with the view key, only a member who is in, only readabl
   assert.equal(env.running.pusher!.count(g.id), 0);
   // none of this is in the record
   assert.deepEqual(await head(env, g), h0);
+});
+
+test("a new device needs its member's own proof: a passkey's answer, or this device's token; one that is on needs none to change its choice", async (t) => {
+  const env = await boot({ tickSync: true });
+  t.after(() => env.running.close());
+  const g = await createGroup(env);
+  const ben = await inviteAndJoin(env, g, "Ben");
+  const p = phone();
+  const headers = { "x-view-key": g.viewKey };
+  const post = (json: Record<string, unknown>, token?: string) => api(env, `/api/g/${g.id}/push`, { method: "POST", headers: { ...headers, ...(token ? { "x-tick-token": token } : {}) }, json });
+  const mine = { member: "m2", endpoint: p.endpoint, keys: p.keys, mode: "all" };
+  // the view key alone, as everyone in the group has it: told what to do, in words an older page shows as they are
+  const bare = await post(mine);
+  assert.deepEqual([bare.status, bare.body.code], [401, "prove"]);
+  assert.match(bare.body.error, /Reload this page/);
+  // Ana can't turn them on for Ben, and using up the hour's calls takes nothing from him
+  for (let i = 0; i < SUBSCRIBES_PER_HOUR + 1; i++) assert.equal((await post({ ...mine, endpoint: phone().endpoint })).status, 401);
+  assert.equal((await post({ ...mine, ...(await prove(env, g, "m1")) })).status, 403);
+  // a page that signed the nonce itself is told to reload
+  const { body: n } = await api(env, `/api/g/${g.id}/push/challenge`, { method: "POST", headers });
+  const raw = await post({ ...mine, challenge: n.challenge, sig: await ben.passkey.answer(n.challenge) });
+  assert.deepEqual([raw.status, raw.body.code], [400, "reload"]);
+  assert.equal(env.running.pusher!.count(g.id), 0);
+  // a proof made for his ticks is none for notifications
+  const { body: d } = await api(env, `/api/g/${g.id}/ticks/challenge`, { method: "POST", headers });
+  const sig = await ben.passkey.answer(await proofChallenge("device", g.id, d.challenge));
+  assert.equal((await post({ ...mine, challenge: d.challenge, sig })).status, 400);
+  // his own passkey, once; the same answer again is none
+  const proof = await prove(env, g, "m2");
+  assert.equal((await post({ ...mine, ...proof })).status, 201);
+  assert.equal((await post({ ...mine, endpoint: phone().endpoint, ...proof })).status, 400);
+  // that phone, with its own keys: another choice, no proof; for someone else: theirs
+  assert.deepEqual((await post({ ...mine, mode: "balance" })).body, { on: true, mode: "balance", member: "m2" });
+  assert.equal((await post({ ...mine, member: "m1" })).status, 401);
+  // a device linked for his ticks says who it is by itself: nothing is asked
+  const { body: link } = await api(env, `/api/g/${g.id}/ticks/link`, { method: "POST", headers, json: { challenge: d.challenge, sig } });
+  const second = phone();
+  assert.equal((await post({ ...mine, endpoint: second.endpoint, keys: second.keys }, link.token)).status, 201);
+  assert.equal((await post({ ...mine, member: "m1", endpoint: phone().endpoint }, link.token)).status, 403);
+  assert.equal((await post({ ...mine, endpoint: phone().endpoint }, "not-a-token")).body.code, "prove");
+  assert.equal(env.running.pusher!.count(g.id), 2);
 });
 
 test("one message per burst, never to the one who did it; said_by names who did it; the text is the reader's", async (t) => {
@@ -1129,23 +1184,20 @@ test("caps: a member's eleventh device is refused, nobody's pushed out; a group 
   for (const d of devices) assert.equal((await check(d)).body.on, true, "nothing was pushed out");
   assert.equal(env.running.pusher!.count(g.id), DEVICES_PER_MEMBER);
 
-  // enough members to pass the group's cap; the hourly limit counts every subscribe call
+  // the hourly limit is each member's own, and counts every call proved theirs
+  for (let i = DEVICES_PER_MEMBER + 1; i < SUBSCRIBES_PER_HOUR; i++) assert.equal((await subscribe(env, g, "m1", devices[0]!)).status, 201);
+  const limited = await subscribe(env, g, "m1", devices[0]!);
+  assert.equal(limited.status, 429);
+  assert.match(limited.body.error, /Too many changes to notifications/);
+
+  // enough members to pass the group's cap
   const members = Math.ceil(DEVICES_PER_GROUP / DEVICES_PER_MEMBER) + 1;
   for (let i = 2; i <= members; i++) await inviteAndJoin(env, g, `Friend ${i}`);
   let made = env.running.pusher!.count(g.id);
-  let calls = DEVICES_PER_MEMBER + 1;
   let refused: { status: number; body: any } | null = null;
   outer: for (let m = 2; m <= members; m++) {
     for (let i = 0; i < DEVICES_PER_MEMBER; i++) {
-      if (calls === SUBSCRIBES_PER_HOUR) {
-        const limited = await subscribe(env, g, `m${m}`, phone());
-        assert.equal(limited.status, 429);
-        assert.match(limited.body.error, /Too many changes to notifications/);
-        env.clock.t += 3_600_000;
-        calls = 0;
-      }
       const res = await subscribe(env, g, `m${m}`, phone());
-      calls++;
       if (res.status !== 201) {
         refused = res;
         break outer;
@@ -1165,7 +1217,7 @@ test("nobody takes over another device: its row changes only with its own keys; 
   const check = (p: { endpoint: string }) => api(env, `/api/g/${g.id}/push/check`, { method: "POST", headers: { "x-view-key": g.viewKey }, json: { endpoint: p.endpoint } });
   // Cy names Ben's endpoint (say she saw it) with keys of her own: refused, Ben's device untouched
   const hers = phone();
-  const take = await api(env, `/api/g/${g.id}/push`, { method: "POST", headers: { "x-view-key": g.viewKey }, json: { member: "m3", endpoint: phones.ben.endpoint, keys: hers.keys, mode: "all" } });
+  const take = await api(env, `/api/g/${g.id}/push`, { method: "POST", headers: { "x-view-key": g.viewKey }, json: { member: "m3", endpoint: phones.ben.endpoint, keys: hers.keys, mode: "all", ...(await prove(env, g, "m3")) } });
   assert.equal(take.status, 409);
   assert.equal(take.body.error, "Notifications on this device were turned on with other keys. Turn them off, then on again.");
   assert.deepEqual((await check(phones.ben)).body, { on: true, mode: "all", member: "m2" });

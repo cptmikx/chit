@@ -2,7 +2,7 @@
 import type { B64, MemberId, PasskeyRef, SignedEvent, SigWebAuthn, State, UnsignedEvent } from "../src/core/types.ts";
 import { saveLink } from "./store.ts";
 import { b64, unb64, webauthnChallenge } from "../src/core/codec.ts";
-import { ed25519PublicKey, ed25519Sign, isP256Spki, linkReuseMessage, lowS } from "../src/core/crypto.ts";
+import { ed25519PublicKey, ed25519Sign, isP256Spki, linkReuseMessage, lowS, proofChallenge, type ProofFor } from "../src/core/crypto.ts";
 
 /** A copy whose buffer is a plain ArrayBuffer (what the DOM BufferSource types want). */
 function bs(u: Uint8Array): Uint8Array<ArrayBuffer> {
@@ -122,12 +122,13 @@ export async function signWithPasskey(event: UnsignedEvent, cred: B64): Promise<
   } as SignedEvent;
 }
 
-/** Ask the phone for any Chit passkey it has for this site; returns its credential id. */
 /**
- * The person's passkey signs a challenge the server made (tick sync, src/server/ticks.ts): with `cred`, only that
- * passkey is offered; without, the person picks one (a device that doesn't know them yet). One Face ID.
+ * The person's passkey proves this device is theirs (src/server/proof.ts): it signs a challenge this page works out
+ * from what the proof is for, the group and the server's one-time `nonce`, never bytes the server chose. With `cred`,
+ * only that passkey is offered; without, the person picks one (a device that doesn't know them yet). One Face ID.
  */
-export async function provePasskey(challenge: B64, cred?: B64): Promise<SigWebAuthn> {
+export async function provePasskey(what: ProofFor, group: string, nonce: string, cred?: B64): Promise<SigWebAuthn> {
+  const challenge = await proofChallenge(what, group, nonce);
   const a = (await navigator.credentials.get({
     publicKey: {
       challenge: bs(unb64(challenge)),
@@ -148,6 +149,7 @@ export async function provePasskey(challenge: B64, cred?: B64): Promise<SigWebAu
   };
 }
 
+/** Ask the phone for any Chit passkey it has for this site; returns its credential id. */
 export async function pickPasskey(): Promise<B64> {
   const a = (await navigator.credentials.get({
     publicKey: {

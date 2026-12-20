@@ -131,6 +131,19 @@ export function linkReuseMessage(key: B64, group: string, actor: MemberId, ts: s
   return utf8(canonical(["chit-link-reuse/v2", key, group, actor, ts]));
 }
 
+/** What a passkey proves outside the record: this device keeps the person's ticks (and lists their tabs), or gets their
+ * notifications. */
+export type ProofFor = "device" | "notify";
+
+/**
+ * The challenge a passkey signs to prove that, from the server's `nonce`: b64url(sha256(canonical(["chit-proof/v1",
+ * what, group, nonce]))). The page works it out itself, so the server never chooses the bytes that get signed: an
+ * entry's challenge is the hash of a JSON object (signingBytes), this one of a JSON array.
+ */
+export async function proofChallenge(what: ProofFor, group: string, nonce: string): Promise<B64> {
+  return b64(await sha256(utf8(canonical(["chit-proof/v1", what, group, nonce]))));
+}
+
 /** P-256 group order n, and n/2 rounded down: the largest s a (low-S) signature may have. */
 const N_P256 = 0xffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551n;
 const HALF_N_P256 = N_P256 >> 1n;

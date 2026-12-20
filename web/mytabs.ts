@@ -18,6 +18,15 @@ function tokenOf(s: GroupStore): string | null {
   return l?.token ?? null;
 }
 
+/** A token that proves this device is `member`'s in `group` with no passkey check: that record's own, or one the same
+ * person's passkey got here in another record (the server goes by the passkey). null: none. */
+export function proofToken(group: string, member: string): string | null {
+  const here = loadGroup(group);
+  if (!here?.me || here.me.member !== member) return null;
+  const cred = here.me.cred;
+  return tokenOf(here) ?? listAll().map((g) => (g.store.me?.cred === cred ? tokenOf(g.store) : null)).find((t) => t !== null) ?? null;
+}
+
 /** A record whose person (by passkey) this device has no token for yet: where "Find my tabs" proves it. Not one that
  * already said this passkey isn't in it any more (the person left that group). */
 function unproven(): Known | null {
@@ -131,7 +140,7 @@ export async function findMyTabs(step: (text: string) => void): Promise<number> 
   step("Use your passkey…");
   let sig: Awaited<ReturnType<typeof provePasskey>>;
   try {
-    sig = await provePasskey(challenge, me.cred);
+    sig = await provePasskey("device", g.group, challenge, me.cred);
   } catch (err) {
     throw new Error(passkeyErrorMessage(err, "looking for your tabs"));
   }

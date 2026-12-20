@@ -8,7 +8,8 @@
  *   hash changes, and losing the file only means phones turn notifications on again.
  * - Subscriptions (`push_subs`): one row per group + endpoint (a device), for a member of that group, with the
  *   member's choice: "all" (everything new) or "balance" (only what changes my balance). Reached with the group's
- *   view key, as reads are; no call ever removes or takes over another device's row (see subscribe). At most
+ *   view key, as reads are; a new device also needs the member's own proof (a device token, or one passkey check:
+ *   proof.ts); no call ever removes or takes over another device's row (see subscribe). At most
  *   DEVICES_PER_MEMBER per member and DEVICES_PER_GROUP per group: past that, a new device is refused. Removed from
  *   the device itself (its exact endpoint), when the member is removed, or when the push service answers 404/410.
  * - The endpoint is a URL a client hands us and the server POSTs to, so only https to the push services browsers use
@@ -60,7 +61,7 @@ export const LATE_MS = 3 * 3_600_000;
 export const PUSH_TTL_S = 12 * 3600;
 export const DEVICES_PER_MEMBER = 10;
 export const DEVICES_PER_GROUP = 60;
-/** Subscribe calls per group per hour. */
+/** Subscribe calls per member and group per hour, each proved theirs (or from their own device). */
 export const SUBSCRIBES_PER_HOUR = 30;
 export const ENDPOINT_MAX = 1024;
 /** The push file's busy timeout (ms): push waits at most this long for a lock, then tries again later. */
@@ -112,10 +113,12 @@ export function pushService(endpoint: unknown, testOrigins: readonly string[] = 
 /** A refusal the page shows as it is (status + plain sentence). */
 export class PushError extends Error {
   status: number;
-  constructor(status: number, message: string) {
+  code?: string;
+  constructor(status: number, message: string, code?: string) {
     super(message);
     this.name = "PushError";
     this.status = status;
+    if (code !== undefined) this.code = code;
   }
 }
 
@@ -364,13 +367,15 @@ export class Pusher {
   /**
    * POST /api/g/:g/push: {member, endpoint, keys: {p256dh, auth}, mode}. The view key was checked by the caller.
    *
-   * The view key is shared by everyone in the group, so it is no proof of who someone is. Nothing here may therefore
-   * remove or take over another device: a new device past a cap is refused (never someone else's pushed out), and a
-   * device's row changes only when the request carries that subscription's own keys (`p256dh`, `auth`), which only
-   * the browser holding it has (and this server). With them it may change its mode, or its member: one phone shared
-   * by two members gets the notifications of whoever turned them on last there.
+   * The view key is shared by everyone in the group, so it is no proof of who someone is: a new device needs the
+   * member's own proof (`prove`: the member this request's device token or passkey answer stands for, null without
+   * one), so nobody fills up another's devices. Nothing here removes or takes over another device: a new device past a
+   * cap is refused (never someone else's pushed out), and a device's row changes only when the request carries that
+   * subscription's own keys (`p256dh`, `auth`), which only the browser holding it has (and this server). With them it
+   * may change its mode with no other proof, and with the proof its member: one phone shared by two members gets the
+   * notifications of whoever turned them on last there.
    */
-  async subscribe(group: string, body: unknown): Promise<{ on: true; mode: NotifyMode; member: MemberId }> {
+  async subscribe(group: string, body: unknown, prove: () => Promise<MemberId | null>): Promise<{ on: true; mode: NotifyMode; member: MemberId }> {
     if (!isObj(body) || !isObj(body.keys)) throw new PushError(400, "body must be {member, endpoint, keys: {p256dh, auth}, mode}");
     const { member, endpoint, mode } = body;
     const keys = body.keys;
@@ -385,19 +390,27 @@ export class Pusher {
     const authText = keys.auth as string;
     let state: State;
     try {
-      state = await this.store.state(group);
+      state = await this.store.rights(group);
     } catch {
       throw new PushError(409, "This group can't take notifications now.");
     }
     const m = state.members.find((x) => x.id === member);
     if (!m || m.joined_seq === null || m.removed_seq !== null) throw new PushError(400, "Only someone who is in the group can get its notifications.");
-    if (!this.limiter.take(group)) throw new PushError(429, "Too many changes to notifications in this group in the last hour. Try again later.");
+    // the same device (its own push keys) for the same person changes only its choice; anything else needs that person
+    const same = (row: { member: string; p256dh: string; auth: string } | undefined) => row?.member === member && row.p256dh === p256dhText && row.auth === authText;
+    const here = () => this.db.prepare("SELECT id, member, p256dh, auth FROM push_subs WHERE group_id = ? AND endpoint = ?").get(group, target.url.href) as { id: number; member: string; p256dh: string; auth: string } | undefined;
+    let known: ReturnType<typeof here>;
+    this.storage(() => (known = here()));
+    if (!same(known)) {
+      const who = await prove();
+      if (who === null) throw new PushError(401, "Turning notifications on now asks for your passkey once. Reload this page, then tap Notify me again.", "prove");
+      if (who !== member) throw new PushError(403, `That passkey isn't ${m.name}'s in this group.`);
+    }
+    if (!this.limiter.take(`${group}:${member}`)) throw new PushError(429, "Too many changes to notifications in this group in the last hour. Try again later.");
     const url = target.url.href;
     this.storage(() =>
       this.tx(() => {
-        const had = this.db.prepare("SELECT id, p256dh, auth FROM push_subs WHERE group_id = ? AND endpoint = ?").get(group, url) as
-          | { id: number; p256dh: string; auth: string }
-          | undefined;
+        const had = here();
         if (had) {
           // the device's own row: only with its own keys (an endpoint seen somewhere is not enough)
           if (had.p256dh !== p256dhText || had.auth !== authText) {

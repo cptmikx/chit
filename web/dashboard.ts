@@ -3191,7 +3191,7 @@ class Dashboard {
     step(cred ? "Use your passkey…" : "Pick your Chit passkey…");
     let sig: Awaited<ReturnType<typeof provePasskey>>;
     try {
-      sig = await provePasskey(challenge, cred);
+      sig = await provePasskey("device", this.data.group, challenge, cred);
     } catch (err) {
       throw new Error(passkeyErrorMessage(err, "looking for your passkey"));
     }

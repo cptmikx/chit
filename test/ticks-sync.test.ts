@@ -6,9 +6,13 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { CHALLENGE_MS, DEVICES_PER_MEMBER, TickError, TickSync, ticksShape } from "../src/server/ticks.ts";
+import { webauthnChallenge } from "../src/core/codec.ts";
+import { proofChallenge } from "../src/core/crypto.ts";
+import { CHALLENGE_MS, ProofError } from "../src/server/proof.ts";
+import { DEVICES_PER_MEMBER, TickError, TickSync, ticksShape } from "../src/server/ticks.ts";
 import { startServer } from "../src/server/main.ts";
-import type { State } from "../src/core/types.ts";
+import { applyEvent } from "../src/core/chain.ts";
+import type { SignedEvent, State } from "../src/core/types.ts";
 import { assertWebAuthn, makeGroup, makePasskey, type GroupBuilder, type TestPasskey } from "./helpers.ts";
 import { applyDelta, mergeSynced, parseTicks, reconcile, spans, ticker, tickDelta, ticksText, unionTicks, type TickRow, type Ticks } from "../web/ticks.ts";
 
@@ -32,15 +36,15 @@ function sync(g: GroupBuilder, clock: { t: number }, states?: Map<string, () => 
 
 async function proof(g: GroupBuilder, ts: TickSync, passkey: TestPasskey, group = g.group, over?: { origin?: string; rpId?: string }) {
   const { challenge } = ts.challenge(group);
-  const sig = await assertWebAuthn(challenge, passkey, over?.origin ?? g.origin, over?.rpId ?? g.rpId);
+  const sig = await assertWebAuthn(await proofChallenge("device", group, challenge), passkey, over?.origin ?? g.origin, over?.rpId ?? g.rpId);
   return { challenge, sig };
 }
 
-async function refused(p: Promise<unknown>, status: number, pattern?: RegExp): Promise<TickError> {
+async function refused(p: Promise<unknown>, status: number, pattern?: RegExp): Promise<TickError & { code?: string }> {
   try {
     await p;
   } catch (err) {
-    assert.ok(err instanceof TickError, String(err));
+    assert.ok(err instanceof TickError || err instanceof ProofError, String(err));
     assert.equal(err.status, status, err.message);
     if (pattern) assert.match(err.message, pattern);
     return err;
@@ -442,7 +446,7 @@ test("tick sync over HTTP: on with TICK_SYNC (config says so, the view key is ne
       assert.equal((await fetch(`${url}/api/g/${g.group}/ticks/challenge`, { method: "POST" })).status, 401);
       assert.equal((await fetch(`${url}/api/g/${g.group}/ticks/challenge`, { method: "GET", headers: vk })).status, 405);
       const { challenge } = (await ch.json()) as { challenge: string };
-      const sig = await assertWebAuthn(challenge, g.admin.passkey, g.origin, g.rpId);
+      const sig = await assertWebAuthn(await proofChallenge("device", g.group, challenge), g.admin.passkey, g.origin, g.rpId);
       const link = await fetch(`${url}/api/g/${g.group}/ticks/link`, { method: "POST", headers: { ...vk, "content-type": "application/json" }, body: JSON.stringify({ challenge, sig }) });
       assert.equal(link.status, 201);
       const { token, member, rev } = (await link.json()) as { token: string; member: string; rev: number };
@@ -540,4 +544,40 @@ test("tick merge: a page behind another tab of its browser invents no ticks on r
   // the union keeps the copy that saw more as its base
   const u = unionTicks(t(2, 3), local, rows, 3);
   assert.ok(!ticker(u)(4) && !ticker(u)(5) && ticker(u)(3), ticksText(u));
+});
+
+test("tick sync: only a member's own good answer uses up anything, so nobody can keep another from linking", async () => {
+  const g = await makeGroup();
+  const ts = sync(g, { t: Date.now() });
+  // wrong answers of every kind, more than any hour's limit: the last of them to Ana's own nonce
+  const { challenge } = ts.challenge(g.group);
+  const sig = await assertWebAuthn(await proofChallenge("device", g.group, challenge), g.admin.passkey, g.origin, g.rpId);
+  const stranger = await makePasskey();
+  const forged = { ...(await assertWebAuthn(await proofChallenge("device", g.group, challenge), stranger, g.origin, g.rpId)), cred: g.admin.passkey.cred };
+  for (let i = 0; i < 400; i++) {
+    await refused(ts.link(g.group, i % 4 === 0 ? {} : i % 4 === 1 ? { challenge: "AAAA", sig } : i % 4 === 2 ? { challenge } : { challenge, sig: forged }), i % 4 === 3 ? 403 : 400);
+  }
+  assert.equal((await ts.link(g.group, { challenge, sig })).member, g.admin.id);
+  ts.close();
+});
+
+test("a nonce is never signed as it comes: one that is an entry's own challenge gives no signature for that entry, and an older page is told to reload", async () => {
+  const g = await makeGroup();
+  const ts = sync(g, { t: Date.now() });
+  // what a page signs for a nonce a server chose to be the hash of an entry it would like signed
+  const entry = g.next("m1", "confirm", {});
+  const wanted = await webauthnChallenge(entry);
+  assert.notEqual(await proofChallenge("device", g.group, wanted), wanted);
+  const sig = await assertWebAuthn(await proofChallenge("device", g.group, wanted), g.admin.passkey, g.origin, g.rpId);
+  await assert.rejects(applyEvent(g.state, { ...entry, sig } as SignedEvent), /signature/);
+  // the same nonce for another use or group is another challenge
+  const all = await Promise.all([proofChallenge("device", g.group, "n"), proofChallenge("notify", g.group, "n"), proofChallenge("device", "other", "n"), proofChallenge("device", g.group, "o")]);
+  assert.equal(new Set(all).size, 4);
+  // a page from before this signed the nonce itself: told to reload, and the nonce is still good after it
+  const { challenge } = ts.challenge(g.group);
+  const old = await refused(ts.link(g.group, { challenge, sig: await assertWebAuthn(challenge, g.admin.passkey, g.origin, g.rpId) }), 400, /[Rr]eload/);
+  assert.equal(old.code, "reload");
+  const now = await assertWebAuthn(await proofChallenge("device", g.group, challenge), g.admin.passkey, g.origin, g.rpId);
+  assert.equal((await ts.link(g.group, { challenge, sig: now })).member, g.admin.id);
+  ts.close();
 });

@@ -52,6 +52,8 @@ async function call(url: string, init: RequestInit, what: string): Promise<Json>
   const serverMsg = typeof body.error === "string" ? body.error : typeof body.message === "string" ? body.message : "";
   const code = typeof body.code === "string" ? body.code : undefined;
   if (res.status === 400) {
+    // these say the whole thing themselves
+    if (code === "full" && serverMsg) throw new ApiError(400, serverMsg, code);
     throw new ApiError(400, `The server refused this: ${serverMsg || "bad request"}.`, code);
   }
   if (res.status === 401 || res.status === 403) {
@@ -355,7 +357,7 @@ function ticksUrl(group: string, sub = ""): string {
   return `/api/g/${encodeURIComponent(group)}/ticks${sub}`;
 }
 
-/** A one-time challenge for the passkey to sign (good for five minutes). */
+/** A one-time nonce for the passkey's proof (passkey.ts provePasskey; good for five minutes). */
 export async function tickChallenge(group: string, viewKey: string): Promise<string> {
   const b = await call(ticksUrl(group, "/challenge"), { method: "POST", headers: { "x-view-key": viewKey } }, "start syncing ticks");
   if (typeof b.challenge !== "string") throw new ApiError(500, "The server sent no challenge.");

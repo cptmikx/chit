@@ -25,7 +25,10 @@
  *   GET  /api/g/:g/onchain            x-view-key -> {checks: [...]} (CHAIN_LOOKUP only, else 404): what the server found on
  *                                     chain for the group's crypto payments; the due lookups run first (at most ~3 s)
  *   POST /api/g/:g/push               x-view-key; {member, endpoint, keys, mode} -> 201 {on, mode, member} (phone
- *                                     notifications, src/server/push.ts; 404 without a VAPID key)
+ *                                     notifications, src/server/push.ts; 404 without a VAPID key). A new device needs
+ *                                     the member's own proof: x-tick-token, or {challenge, sig} in the body (proof.ts);
+ *                                     without one 401 {code: "prove"}
+ *   POST /api/g/:g/push/challenge     x-view-key -> {challenge}, for that proof
  *   DELETE /api/g/:g/push             x-view-key; {endpoint} -> {on: false} (this device, this group)
  *   POST /api/g/:g/push/check         x-view-key; {endpoint} -> {on, mode?, member?}
  *   POST /api/g/:g/ticks/challenge    x-view-key -> {challenge} (TICK_SYNC only, else 404; src/server/ticks.ts)
@@ -73,6 +76,7 @@ import {
 } from "./limits.ts";
 import { parseSeed, secretEquals, seedFromAuthorization } from "./links.ts";
 import { createMcpServer, type LinkGroup, type UnverifiedGroup } from "./mcp.ts";
+import { ProofError, Proofs } from "./proof.ts";
 import { PushError, type Pusher } from "./push.ts";
 import { TickError, type TickSync } from "./ticks.ts";
 import type { ChainLookups } from "./onchain.ts";
@@ -267,6 +271,8 @@ export function createApp(options: AppOptions): Handler {
   const batchLimiter = new WriteLimiter(BATCH_CALLS_PER_HOUR, now);
   /** MCP requests of one person (their passkey), whichever links they come in on */
   const mcpLanes = new Lanes(MCP_AT_ONCE, MCP_WAITING);
+  /** a member's passkey proves a phone theirs, for its notifications */
+  const proofs = new Proofs({ state: (g) => store.rights(g), publicOrigin, now });
   const log = options.log ?? defaultLog;
   const webRoot = options.webRoot ?? DEFAULT_WEB_ROOT;
   const createKey = options.createKey?.trim() || undefined;
@@ -506,15 +512,28 @@ export function createApp(options: AppOptions): Handler {
   }
 
   /** The phone-notification routes (push.ts): the view key opens them, as it opens the group's reads. */
-  async function pushRoute(request: Request, group: string, action: "subscribe" | "unsubscribe" | "check"): Promise<Response> {
+  async function pushRoute(request: Request, group: string, action: "subscribe" | "unsubscribe" | "check" | "challenge"): Promise<Response> {
     const pusher = options.pusher!;
     viewAuth(request, group);
+    if (action === "challenge") return json(proofs.challenge("notify", group));
     const body = await readJson(request);
+    /** whose device this is: a linked device's token says it quietly, else a passkey that answered a nonce */
+    const prove = async (): Promise<string | null> => {
+      if (isObject(body) && body.challenge !== undefined) return (await proofs.check("notify", group, body)).id;
+      const token = request.headers.get("x-tick-token");
+      if (!token || !options.ticks) return null;
+      try {
+        return (await options.ticks.person(group, token)).member;
+      } catch (error) {
+        if (error instanceof TickError) return null; // that link ended: the passkey is asked for
+        throw error;
+      }
+    };
     try {
-      if (action === "subscribe") return json(await pusher.subscribe(group, body), 201);
+      if (action === "subscribe") return json(await pusher.subscribe(group, body, prove), 201);
       return json(action === "unsubscribe" ? pusher.unsubscribe(group, body) : pusher.check(group, body));
     } catch (error) {
-      if (error instanceof PushError) return json({ error: error.message }, error.status);
+      if (error instanceof PushError) return json({ error: error.message, ...(error.code ? { code: error.code } : {}) }, error.status);
       throw error;
     }
   }
@@ -829,11 +848,12 @@ export function createApp(options: AppOptions): Handler {
       if (read) return { name: "api.create-codes.get", run: () => listCreateCodes(request) };
       return notAllowed("api.create-codes", "GET, POST");
     }
-    const push = /^\/api\/g\/([^/]+)\/push(\/check)?$/.exec(path);
+    const push = /^\/api\/g\/([^/]+)\/push(?:\/(check|challenge))?$/.exec(path);
     if (push) {
       if (!options.pusher) return { name: "notfound", run: () => json({ error: "not found" }, 404) };
       const group = push[1]!;
-      if (push[2] !== undefined) return method === "POST" ? { name: "api.push.check", run: () => pushRoute(request, group, "check") } : notAllowed("api.push.check", "POST");
+      const sub = push[2] as "check" | "challenge" | undefined;
+      if (sub) return method === "POST" ? { name: `api.push.${sub}`, run: () => pushRoute(request, group, sub) } : notAllowed(`api.push.${sub}`, "POST");
       if (method === "POST") return { name: "api.push.post", run: () => pushRoute(request, group, "subscribe") };
       if (method === "DELETE") return { name: "api.push.delete", run: () => pushRoute(request, group, "unsubscribe") };
       return notAllowed("api.push", "POST, DELETE");
@@ -909,7 +929,7 @@ export function createApp(options: AppOptions): Handler {
       name = r.name;
       response = await r.run();
     } catch (error) {
-      if (error instanceof HttpError) {
+      if (error instanceof HttpError || error instanceof ProofError) {
         response = json({ error: error.message, ...(error.code ? { code: error.code } : {}) }, error.status);
       } else if (error instanceof ChainError) {
         response = json({ error: error.message, code: error.code }, 400);
