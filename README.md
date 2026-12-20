@@ -148,7 +148,7 @@ Things to say:
 | "ask Cy to pay me back" | a request on Cy's page, with your ways to be paid: a message if Cy has notifications on, and Cy's assistant says it next time it looks. Withdraw it any time |
 | "who owes what?" · "simplify debts" | balances in the group's main currency (each currency on request) and suggested payments that settle everyone |
 | "what did we spend on food last week?" | history by kind, place and dates; your assistant can chart it |
-| "here's our Splitwise export, bring it over" | up to 500 entries at once: a preview with the balances to compare, then one yes |
+| "here's our Splitwise CSV, bring it over" | the whole history, up to 500 entries at once: a preview with the balances to compare with the file's last row, then one yes. Get the file on splitwise.com: the group › settings › Export as spreadsheet |
 | "show everything in EUR" | a converted view: each entry at its own rate, the market rate of its own day where it has none; an entry with neither is listed apart |
 
 ## Self-host

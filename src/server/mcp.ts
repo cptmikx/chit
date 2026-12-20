@@ -210,6 +210,7 @@ export function instructionsFor(o: { saidBy: boolean; multi: boolean; mainCurren
 const INSTRUCTIONS_TEXT = `Chit: a shared expense ledger for one group of friends. You act for one member of it ("me"). Every write is a signed, permanent entry: nothing is edited or deleted; a fix is a new entry on top.
 - In a new chat, call chit_group first, once, before the first write (not needed for chit_balances or chit_history alone): members, me, the group's notes (its agreements and standing defaults), parties in force, kinds in use, cash sources, the default currency, the last 5 entries, the membership log and the dashboard link.{{MULTI}}
 - Write only what the person asked for: one entry per thing they said. Never reorganise, merge, re-split, void, replace, amend or import entries, and never write a note, on your own initiative: only when the person in this chat explicitly asks. If something looks wrong, say so and ask.
+- When you have to ask, ask one short question at a time and offer the two to four likeliest answers, as choices to tap if this app can show them ("The water: yours, or shared?"). Take them from the receipt, the notes and the recent entries, never out of thin air; the person can always answer in their own words.
 - Fill what the person did not say from the notes and the recent pattern, and say which defaults you assumed. A standing default the person states ("from now on ...") goes into chit_note.
 - Split whichever way fits: split_equally, split_by_weight ("2:1"), items (a receipt), owed (exact amounts). split_equally lists everyone who shares it, the payer too ("split three ways, I paid" = ["me", "Ben", "Cy"]). Receipt: one item per line or group of lines, \`for\` = who shares it ("the rest is Ben and Cy together" = one item for both); tip/tax: pass tip, or total = what was paid. Logged at less detail than the receipt: put the assumption you used in note.
 - Amounts: decimal strings as on the receipt ("140000", "12.50"); never round. People: a name (any letter case), a member id ("m2") or "me". Currency: leave it out when the person names none (the group default).
@@ -225,7 +226,7 @@ const INSTRUCTIONS_TEXT = `Chit: a shared expense ledger for one group of friend
 - To show everything in a currency the group did not record rates for, look up today's rate, pass it in \`rates\` with its source, and say which rate you used.
 - Who owes what: chit_balances (per currency; in_currency converts at the recorded rates; parties show as one line, e.g. "Ben + Cy"). Positive = the group owes them, negative = they owe.
 - Starting from an old app, balances so far: one chit_add_expense per debt ("Ben owes Ana 230 EUR" = desc "Opening balance", total 230, paid by Ana, owed by Ben) with imported: "<app>, as of <day>".
-- Or its full history: chit_import with every entry (each with its date); the person checks the preview's balances of the imported entries against the old app before saying yes.
+- Or its full history: chit_import with every entry (each with its date), best from the old app's own export file. From Splitwise, ask for its CSV first: on splitwise.com, open the group, its settings (the gear), "Export as spreadsheet", then attach the file here. Read the app in a browser only when there is no file. The person checks the preview's balances of the imported entries against the old app before saying yes.
 - Charts or custom views: build them in this chat from chit_history (limit up to 200, page with before_seq until next_before_seq is gone). The dashboard link from chit_group is the shared default picture: point to it, don't rebuild it.{{NOTIFY}}{{SHARED}}
 - Expense results carry my_share (what "me" owes on it). If the person asks to also log their share in another tool they have connected, use exactly my_share; never do it unasked.
 - Adding or removing people needs the admin's passkey on the dashboard; chit_invite says how. No connector link can change who is in the group.
@@ -2767,6 +2768,11 @@ function groupTools(ctx: McpContext): ToolSet {
         "An import whose entries are mostly in the record already (sent twice) is refused. " +
         `Up to ${MAX_IMPORT_ENTRIES} entries; ${IMPORTS_PER_HOUR} confirmed imports an hour. ` +
         "For balances so far only, use one chit_add_expense per debt with imported instead. " +
+        "A Splitwise CSV (Date, Description, Category, Cost, Currency, then a column per person): a person's number is what they paid minus their share of that row. " +
+        "One person above 0: they paid the whole Cost (paid_by); each number below 0, without its minus, is that person's share (owed), and the payer's share is the rest of Cost (none when nothing is left). " +
+        "Category Payment (in the account's language): a payment from the person above 0 to the one below 0. " +
+        "Several above 0: the file doesn't say who paid how much. Write paid_by = each number above 0 and owed = each number below 0, with no total: the balances stay exact, and tell the person which rows these are and that their total is lower than the cost. " +
+        "Leave out rows where everyone has 0, empty rows and the last one, Total balance: the preview's balances must equal it, to a cent or so of the old app's rounding; if not, find the row before asking for the yes. " +
         TWO_STEPS,
       inputSchema: {
         source: z.string().min(1).max(240).describe('Where it comes from, e.g. "Splitwise, as of 2026-12-09". Stored on every entry.'),

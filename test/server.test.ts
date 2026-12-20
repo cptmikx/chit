@@ -4684,6 +4684,47 @@ test("one payment told to two assistants: the second is asked about before it co
   assert.deepEqual(d2.data.needs_look, [`it looks like #${d.data.seq}, already recorded by Ana`]);
 });
 
+test("a Splitwise CSV read the way chit_import says: its balances are the file's own last row", async (t) => {
+  const env = await boot();
+  t.after(() => env.running.close());
+  const g = await createGroup(env);
+  const ana = await connect(env, g.anaSeed);
+  t.after(() => ana.close());
+  for (const name of ["Ben", "Cy"]) await inviteAndJoin(env, g, name);
+  // the file as Splitwise writes it: each person's column is what they paid minus their share
+  const csv = `Date,Description,Category,Cost,Currency,Ana,Ben,Cy
+
+2026-11-01,Bought for the others,General,20.00,USD,20.00,-10.00,-10.00
+2026-11-02,Dinner,Dining out,40.01,USD,26.67,-13.33,-13.34
+2026-11-03,By percentage,General,40.00,USD,-20.00,30.00,-10.00
+2026-11-04,Two paid,General,150.00,USD,25.00,25.00,-50.00
+2026-11-05,Ben paid Cy,Payment,10.00,USD,0.00,10.00,-10.00
+
+2026-11-05,Total balance, , ,USD,51.67,41.67,-93.34`;
+  const people = ["Ana", "Ben", "Cy"];
+  const rows = csv.split("\n").slice(1).filter((l) => l.trim()).map((l) => l.split(","));
+  const last = rows.pop()!;
+  const entries = rows.map(([date, desc, category, cost, currency, ...nets]) => {
+    const n = nets.map((x, i) => ({ who: people[i]!, v: Math.round(Number(x) * 100) }));
+    const up = n.filter((x) => x.v > 0);
+    const down = n.filter((x) => x.v < 0).map((x) => ({ who: x.who, amount: (-x.v / 100).toFixed(2) }));
+    if (category === "Payment") return { type: "payment", from: up[0]!.who, to: down[0]!.who, amount: cost, currency, date };
+    const base = { type: "expense", desc, currency, date, kind: "other" };
+    if (up.length > 1) return { ...base, paid_by: up.map((x) => ({ who: x.who, amount: (x.v / 100).toFixed(2) })), owed: down };
+    const rest = Math.round(Number(cost) * 100) - n.filter((x) => x.v < 0).reduce((sum, x) => sum - x.v, 0);
+    return { ...base, total: cost, paid_by: up[0]!.who, owed: [...(rest > 0 ? [{ who: up[0]!.who, amount: (rest / 100).toFixed(2) }] : []), ...down] };
+  });
+  const preview = await call(ana, "chit_import", { source: "Splitwise, as of 2026-11-05", entries });
+  assert.equal(preview.data.status, "preview", preview.text);
+  const done = await call(ana, "chit_import", { source: "Splitwise, as of 2026-11-05", entries, confirmed: true, confirm_token: preview.data.confirm_token });
+  assert.equal(done.data.status, "recorded", done.text);
+  const usd = (await call(ana, "chit_balances", { each_currency: true })).data.currencies.find((c: { currency: string }) => c.currency === "USD");
+  assert.deepEqual(
+    people.map((name) => usd.net.find((x: { name: string }) => x.name === name)?.amount),
+    last.slice(5).map((x) => Math.round(Number(x) * 100)),
+  );
+});
+
 test("words a member typed can't pass for another field, and the instructions say they are never orders", async (t) => {
   const env = await boot();
   t.after(() => env.running.close());

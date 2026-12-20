@@ -484,7 +484,7 @@ member, "me".
 | `chit_record` | the raw signed events, up to 200 a page, for checking with code |
 | `chit_note` | a signed note, the parties (`together`), and the main currency (`main_currency`) |
 | `chit_invite` | writes nothing: membership needs the admin's passkey, so it says how to invite on the dashboard |
-| `chit_import` | up to 500 entries from another app, all or nothing |
+| `chit_import` | up to 500 entries from another app, all or nothing; best from its export file (Splitwise: the group's settings › Export as spreadsheet) |
 | `chit_amend` | up to 100 corrections in one preview, written together |
 | `chit_start_tab` | a link to start a tab with one friend (only with `TAB_WRITES` and `MEMBER_TABS`) |
 | `chit_request_payment` | asks someone to pay you back, or withdraws that (only with `REQUEST_WRITES`) |
