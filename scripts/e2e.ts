@@ -866,7 +866,10 @@ async function flow(ctx: Ctx): Promise<void> {
     check(pk.signCount >= 1, "the passkey signed (signCount >= 1)", pk);
     const welcome = await ana.eval<string>("document.querySelector('.welcome')?.innerText.replace(/\\s+/g, ' ') ?? ''");
     check(/Welcome, Ana/.test(welcome), "the welcome panel greets Ana", welcome.slice(0, 200));
-    check(/Invite someone/.test(welcome) && /this page/.test(welcome) && /Claude can't/.test(welcome), "the welcome panel says to invite people further down this page (Claude can't)", welcome.slice(0, 300));
+    check(/Test trip is set up\. Next, invite the others\. Only your passkey can invite: Claude can't\./.test(welcome), "the welcome says to invite the others next (only the passkey can: Claude can't)", welcome.slice(0, 300));
+    // the creator's welcome: Invite someone first (the one primary button), then the Claude link and its steps
+    const first = await ana.eval<Json>(`(() => { const w = document.querySelector('.welcome'); const t = w?.querySelector('.talk'); const inv = [...(w?.querySelectorAll('button') ?? [])].find((b) => b.textContent.trim() === 'Invite someone'); return { primaries: [...(w?.querySelectorAll('.btn.primary') ?? [])].map((b) => b.textContent.trim()), order: !!inv && !!t && !!(inv.compareDocumentPosition(t) & 4), reuse: !!w?.querySelector('.w-reuse') }; })()`);
+    check(same(first.primaries, ["Invite someone"]) && first.order && !first.reuse, "the creator's welcome leads with Invite someone (the one primary), the Claude steps after it; a first group has no 'already use Chit'", first);
     check(/Share → Add to Home Screen/.test(welcome) && /Android: ⋮ → Add to Home screen/.test(welcome), "the home screen tip gives the iPhone and the Android wording", welcome);
     // a new group opens on History, and History is not a blank list: it starts with the first expense to add
     const start = await ana.eval<Json>(`(() => { const c = document.querySelector('.history-sec .first-run'); return { tab: document.querySelector('.tabs [aria-selected="true"]')?.dataset.tab, shown: !!c && c.getClientRects().length > 0, text: c ? c.innerText.replace(/\\s+/g, ' ').trim() : '' }; })()`);
@@ -944,10 +947,42 @@ async function flow(ctx: Ctx): Promise<void> {
     check(pk.count === 1 && pk.signCount >= 1, "one passkey made and used on Ben's phone", pk);
     const r = await dashboardReady(ben);
     check(r.ok, "Ben's dashboard after joining is verified", r.badge);
-    // the welcome: "Add your first expense" first; the assistant is a second, optional card; docs/screens/welcome.png
-    const wl = await ben.eval<Json>(`(() => { const w = document.querySelector('.welcome'); const t = w?.querySelector('.talk'); return { first: w?.querySelector('button')?.textContent.trim() ?? '', talk: t ? t.innerText.replace(/\\s+/g, ' ') : '', order: !!t && !!w.querySelector('.first-add') && !!(w.querySelector('.first-add').compareDocumentPosition(t) & 4) }; })()`);
-    check(wl.first === "Add your first expense" && wl.order, "the welcome offers 'Add your first expense' first, the assistant after it", wl);
-    check(/Log by talking/.test(wl.talk) && /optional/.test(wl.talk) && /your assistant \(Claude, ChatGPT, …\)/.test(wl.talk) && /Add custom connector/.test(wl.talk) && /what do I owe\?/.test(wl.talk) && /anyone with this link can add entries as you/.test(wl.talk), "'Log by talking (optional)': any assistant, Claude's steps as the example, a first thing to say, the link is secret", wl.talk.slice(0, 400));
+    // the welcome, agent first: the Claude link with one Copy button, where to paste it, what to say; adding by hand is
+    // one quiet line under it; no round + over it; docs/screens/welcome.png
+    const wl = await ben.eval<Json>(`(() => {
+      const w = document.querySelector('.welcome');
+      const t = w?.querySelector('.talk');
+      const hand = w?.querySelector('.w-hand button');
+      return {
+        primaries: [...(w?.querySelectorAll('.btn.primary') ?? [])].map((b) => b.textContent.trim()),
+        title: t?.querySelector('h3')?.textContent.trim() ?? '',
+        steps: [...(t?.querySelectorAll('.w-steps > li') ?? [])].map((l) => l.innerText.replace(/\\s+/g, ' ').trim()),
+        hand: hand?.closest('p')?.innerText.replace(/\\s+/g, ' ').trim() ?? '',
+        handAfter: !!t && !!hand && !!(t.compareDocumentPosition(hand) & 4),
+        red: !!w?.querySelector('.warnbox'),
+        reuse: !!w?.querySelector('.w-reuse'),
+        firstButton: w?.querySelector('button')?.textContent.trim() ?? '',
+      };
+    })()`);
+    check(same(wl.primaries, ["Copy link"]) && wl.firstButton === "Copy link" && !wl.reuse, "a fresh phone's welcome: the one primary button is Copy link, and it comes first (no 'already use Chit')", wl);
+    check(wl.title === "Log by talking to Claude" && wl.steps.length === 3, "one card, 'Log by talking to Claude', three short steps", wl);
+    check(
+      /^1 Copy your Claude link /.test(wl.steps[0]) && wl.steps[0].endsWith("Copy link Keep it to yourself: it works like a key. Leaked? Revoke it in Group › My links.") && !wl.red,
+      "step 1: the link, Copy link, 'Keep it to yourself: it works like a key', how to revoke it as a small link (no red box)",
+      wl.steps[0],
+    );
+    check(
+      wl.steps[1] === "2 Paste it into Claude claude.ai › Customize › Connectors › Add custom connector. Name it Chit. No such button in the Claude app? Use claude.ai in a browser, once.",
+      "step 2: where to paste it in claude.ai, its name, the one line for the phone app",
+      wl.steps[1],
+    );
+    check(wl.steps[2] === "Done. Tell Claude what you paid: I paid 60 for dinner, split evenly", "then: tell Claude what you paid, with one example", wl.steps[2]);
+    check(wl.hand === "No assistant? Add an expense by hand" && wl.handAfter, "adding by hand is one quiet line under the Claude steps", wl);
+    const fabOff = await ben.waitFor<boolean>(
+      "(() => { const f = document.querySelector('.fab'); return !!f && !f.hidden && getComputedStyle(f).visibility === 'hidden' || null; })()",
+      "no round + over the welcome",
+    );
+    check(fabOff, "no round + over the welcome (the page has one: it just stays out of the way)");
     mkdirSync(SCREENS, { recursive: true });
     await ben.send("Emulation.setEmulatedMedia", { features: [{ name: "prefers-color-scheme", value: "light" }] });
     await ben.eval("(() => { const w = document.querySelector('.welcome'); window.scrollTo(0, w.getBoundingClientRect().top + window.scrollY - 12); return true; })()");
@@ -969,9 +1004,9 @@ async function flow(ctx: Ctx): Promise<void> {
       await ben.screenshot(join(SHOTS, "welcome-top-light.png"));
     }
     await ben.send("Emulation.setEmulatedMedia", { features: [] });
-    await ben.tap({ button: "Add your first expense" });
-    const opened = await ben.waitFor<Json>(`(() => { const f = document.querySelector('.add-card'); return f && f.open ? { tab: document.querySelector('.tabs [aria-selected="true"]')?.dataset.tab, focus: document.activeElement?.id } : null; })()`, "the add form to open from 'Add your first expense'");
-    check(opened.tab === "history" && opened.focus === "add-desc", "'Add your first expense' opens the add form where Ben is (History, the first tab), cursor in 'What was it?'", opened);
+    await ben.tap({ button: "Add an expense by hand", within: ".welcome" });
+    const opened = await ben.waitFor<Json>(`(() => { const f = document.querySelector('.add-card'); return f && f.open ? { tab: document.querySelector('.tabs [aria-selected="true"]')?.dataset.tab, focus: document.activeElement?.id } : null; })()`, "the add form to open from 'Add an expense by hand'");
+    check(opened.tab === "history" && opened.focus === "add-desc", "'Add an expense by hand' opens the add form where Ben is (History, the first tab), cursor in 'What was it?'", opened);
     await ben.eval("(() => { document.querySelector('.add-card').open = false; window.scrollTo(0, 0); return true; })()");
     await reviewShot(ben, "after-join");
     const benMcp = await connect(ctx, link);
@@ -2433,7 +2468,7 @@ async function stepD(ctx: Ctx, s: Seen): Promise<void> {
   });
 
   // ------------------------------------------------------------ n. one connector link for all of a person's groups
-  const n = await step("n. Ana starts a second group, 'Ski week'; on its Group tab she pastes her laptop link into 'Use my existing link here too' (one passkey tap); that link then lists both groups and writes to the one named", async () => {
+  const n = await step("n. Ana starts a second group, 'Ski week': its welcome leads with 'Already use Chit in Claude?' (this phone knows Test trip); she pastes her laptop link there (one passkey tap), and the Group tab's 'Use my existing link here too' says it works too; that link then lists both groups and writes to the one named", async () => {
     await ana.goto(`${ctx.origin}/new#${ctx.env.createKey}`);
     await ana.waitFor("document.querySelector('#g-name') && document.querySelector('#me-name')", "the create form");
     await ana.type("#g-name", "Ski week");
@@ -2456,6 +2491,37 @@ async function stepD(ctx: Ctx, s: Seen): Promise<void> {
     );
     check(await ana.eval<boolean>(hasButton("New connector link")), "'New connector link' stays beside it");
     check(await ana.eval<boolean>("(() => { const i = document.querySelector('#reuse-link'); return !!i && !i.getClientRects().length; })()"), "the paste field stays closed until she asks for it");
+    // the welcome: Invite someone first (she made the group), then the link Claude already has, open; a new link folded
+    const wr = await ana.eval<Json>(`(() => {
+      const w = document.querySelector('.welcome');
+      const c = w?.querySelector('.w-reuse');
+      const i = document.querySelector('#w-reuse-link');
+      const more = w?.querySelector('details.w-more');
+      const inv = [...(w?.querySelectorAll('button') ?? [])].find((b) => b.textContent.trim() === 'Invite someone');
+      return {
+        title: c?.querySelector('h3')?.textContent.trim() ?? '',
+        lede: c?.querySelector('.talk-lede')?.textContent.trim() ?? '',
+        field: i && i.getClientRects().length ? { type: i.type, auto: i.autocomplete, label: i.closest('label')?.textContent.trim() } : null,
+        more: more ? { open: more.open, summary: more.querySelector('summary')?.textContent.trim(), link: !!more.querySelector('.linkbox'), title: !!more.querySelector('h3') } : null,
+        order: !!inv && !!c && !!more && !!(inv.compareDocumentPosition(c) & 4) && !!(c.compareDocumentPosition(more) & 4),
+        primaries: [...(w?.querySelectorAll('.btn.primary') ?? [])].map((b) => b.textContent.trim()),
+        hand: w?.querySelector('.w-hand')?.innerText.replace(/\\s+/g, ' ').trim() ?? '',
+      };
+    })()`);
+    check(wr.title === "Already use Chit in Claude?" && wr.lede === "Paste the link Claude already has. One Face ID, and Claude sees Ski week too.", "a phone that knows another of her groups: the welcome asks for the link Claude already has", wr);
+    check(wr.field && wr.field.type === "password" && wr.field.auto === "off" && wr.field.label === "The link Claude has", "its field is open, masked, autocomplete off: 'The link Claude has'", wr.field);
+    check(wr.more && !wr.more.open && wr.more.summary === "Or make a new link for another assistant" && wr.more.link && !wr.more.title, "the new link is folded under 'Or make a new link for another assistant'", wr.more);
+    check(wr.order && same(wr.primaries, ["Invite someone", "Add it here with my passkey"]) && wr.hand === "No assistant? Add an expense by hand", "Invite someone first, then the link she already has, then the folded new link; adding by hand stays one quiet line", wr);
+    await reads(ana, "the welcome that leads with the link Claude already has");
+    if (SHOTS) {
+      await ana.eval("(() => { const w = document.querySelector('.welcome'); window.scrollTo(0, w.getBoundingClientRect().top + window.scrollY - 12); return true; })()");
+      for (const scheme of ["light", "dark"]) {
+        await ana.send("Emulation.setEmulatedMedia", { features: [{ name: "prefers-color-scheme", value: scheme }] });
+        await sleep(300);
+        await ana.screenshot(join(SHOTS, `welcome-reuse-admin-${scheme}.png`));
+      }
+      await ana.send("Emulation.setEmulatedMedia", { features: [] });
+    }
     const shots = async (name: string) => {
       if (!SHOTS) return;
       await ana.eval(`(() => { document.querySelector('.tabs [data-tab="group"]').click(); return true; })()`);
@@ -2480,16 +2546,27 @@ async function stepD(ctx: Ctx, s: Seen): Promise<void> {
       "the button that opened it is out of the way",
     );
     await shots("reuse-link-paste");
+    // she pastes it where the welcome asks (the same form as the Group tab's, open)
     const before = await ana.passkeys();
-    await ana.type("#reuse-link", e2.link2);
-    await ana.tap({ button: "Add it here with my passkey" });
-    const done = await ana.waitFor<string>(
-      errorOr(".reuse-card", "document.querySelector('.reuse-card.done')?.textContent.replace(/\\s+/g, ' ').trim() || null"),
-      "the link working in Ski week too",
+    await ana.type("#w-reuse-link", e2.link2);
+    await ana.tap({ button: "Add it here with my passkey", within: ".welcome" });
+    const said = await ana.waitFor<string>(
+      errorOr(".welcome .w-reuse", "document.querySelector('.welcome .w-done')?.parentElement.innerText.replace(/\\s+/g, ' ').trim() || null"),
+      "the welcome saying Claude sees Ski week too",
       30_000,
     );
-    must(!done.startsWith("ERROR"), "using her link in Ski week worked", done);
-    check(/^Your link works here too/.test(done) && /It adds entries here as Ana\./.test(done) && /say its name/.test(done), "it says the link works here too, as Ana, and to name the group in the chat", done);
+    must(!said.startsWith("ERROR"), "using her link in Ski week worked", said);
+    check(said === "Done: Claude sees Ski week too. Tell it what you paid: Ski week: I paid 60 for dinner, split evenly", "the welcome: 'Done: Claude sees Ski week too. Tell it what you paid', with the group named in the example", said);
+    check(await ana.eval<boolean>("document.activeElement?.classList.contains('w-done') ?? false"), "the focus moves to what it says (the button it pressed is gone)");
+    if (SHOTS) {
+      await ana.send("Emulation.setEmulatedMedia", { features: [{ name: "prefers-color-scheme", value: "light" }] });
+      await ana.eval("(() => { const w = document.querySelector('.welcome'); window.scrollTo(0, w.getBoundingClientRect().top + window.scrollY - 12); return true; })()");
+      await sleep(300);
+      await ana.screenshot(join(SHOTS, "welcome-reuse-done.png"));
+      await ana.send("Emulation.setEmulatedMedia", { features: [] });
+    }
+    const done = await ana.waitFor<string>("document.querySelector('.reuse-card.done')?.textContent.replace(/\\s+/g, ' ').trim() || null", "the Group tab's card saying the link works here too");
+    check(/^Your link works here too/.test(done) && /It adds entries here as Ana\./.test(done) && /say its name/.test(done), "the Group tab's card says the link works here too, as Ana, and to name the group in the chat", done);
     const after = await ana.passkeys();
     check(after.signCount === before.signCount + 1, "one passkey signature", { before: before.signCount, after: after.signCount });
     check(await ana.eval<boolean>(`!!JSON.parse(localStorage.getItem('chit:g:${ski}')).tick_link && !document.querySelector('.tick-sync')`), "that same signature linked this phone's ticks in Ski week too");
@@ -2777,6 +2854,21 @@ async function stepD(ctx: Ctx, s: Seen): Promise<void> {
     await ben.tap({ button: "Join" });
     const benLink = await ben.waitFor<string>(errorOr("#app", "document.querySelector('.welcome .linkbox')?.textContent.trim() || null"), "Ben's connector link for Lake weekend", 30_000);
     must(!benLink.startsWith("ERROR"), "Ben joined Lake weekend", benLink);
+    // Ben's phone knows Test trip: his welcome leads with the link Claude already has; docs/screens/welcome-reuse.png
+    const bw = await ben.eval<Json>(`(() => { const w = document.querySelector('.welcome'); return { title: w?.querySelector('.w-reuse h3')?.textContent.trim() ?? '', lede: w?.querySelector('.w-reuse .talk-lede')?.textContent.trim() ?? '', primaries: [...(w?.querySelectorAll('.btn.primary') ?? [])].map((b) => b.textContent.trim()), more: w?.querySelector('details.w-more:not([open]) summary')?.textContent.trim() ?? '' }; })()`);
+    check(
+      bw.title === "Already use Chit in Claude?" && bw.lede === "Paste the link Claude already has. One Face ID, and Claude sees Lake weekend too." && same(bw.primaries, ["Add it here with my passkey"]) && bw.more === "Or make a new link for another assistant",
+      "joining from a phone that knows another of his groups: the welcome leads with the link Claude already has, a new link folded",
+      bw,
+    );
+    await ben.eval("(() => { const w = document.querySelector('.welcome'); window.scrollTo(0, w.getBoundingClientRect().top + window.scrollY - 12); return true; })()");
+    for (const scheme of SHOTS ? ["light", "dark"] : ["light"]) {
+      await ben.send("Emulation.setEmulatedMedia", { features: [{ name: "prefers-color-scheme", value: scheme }] });
+      await sleep(300);
+      // (this step's own `join` is the invite link)
+      await ben.screenshot(scheme === "light" ? `${SCREENS}/welcome-reuse.png` : `${SHOTS}/welcome-reuse-dark.png`);
+    }
+    await ben.send("Emulation.setEmulatedMedia", { features: [] });
     const benDash = await ben.eval<string>("location.href");
     const lake = await connect(ctx, link);
     await ok(lake, "chit_add_expense", { desc: "Boat rental", currency: "EUR", total: "80", paid_by: "me", split_equally: ["me", "Ben"], confirmed: true });

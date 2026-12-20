@@ -335,8 +335,8 @@ export function secretPanel(o: SecretPanelOpts): HTMLElement {
 
 /**
  * Adding a connector link, with Claude as the worked example (other assistants take the same link wherever they add a
- * custom connector); the last step is a first thing to say, as a chat bubble. One source for the welcome's "Log by
- * talking" card and the Group tab's "New connector link" panel.
+ * custom connector); the last step is a first thing to say, as a chat bubble. The Group tab's "New connector link"
+ * panel (the welcome has its own, shorter steps: web/welcome.ts).
  */
 export function connectorSteps(): Kid[] {
   return [

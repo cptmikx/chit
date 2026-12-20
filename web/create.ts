@@ -11,7 +11,7 @@ import { GroupData, describeError } from "./groupdata.ts";
 import { addDays, dashboardUrl } from "./links.ts";
 import { createPasskey, ED25519_MISSING, ed25519Supported, newEd25519Key, passkeyErrorMessage, passkeyProblem, randomB64, rememberLink, signWithPasskey } from "./passkey.ts";
 import { mountDashboard } from "./dashboard.ts";
-import { welcomePanel } from "./welcome.ts";
+import { leadWithReuse, welcomePanel } from "./welcome.ts";
 import { forgetGroup, loadGroup, myCurrency, rememberMyCurrency, saveGroup } from "./store.ts";
 import { messageView } from "./home.ts";
 
@@ -112,7 +112,9 @@ export async function renderCreate(root: HTMLElement, fragment: string): Promise
     h("p", { class: "hint", attrs: { id: "g-cur-hint" } }, "The currency you want totals in. You can change it later."),
   );
   let curOn = false;
-  void getConfig().then((c) => {
+  // what the server allows: the main currency field now; LINK_REUSE for the welcome after Create group
+  const config = getConfig();
+  void config.then((c) => {
     curOn = c.main_currency;
     curField.hidden = !curOn;
   });
@@ -275,7 +277,9 @@ export async function renderCreate(root: HTMLElement, fragment: string): Promise
         data.adoptAll([signed.event], signed.state, [signed.state.head.hash]);
         const url = dashboardUrl(location.origin, ids.group, ids.viewKey);
         history.replaceState(null, "", url.slice(location.origin.length));
-        const welcome = welcomePanel({ name: person, group: groupName, seed: session!.seed, dashboard: url, admin: true });
+        // a phone that knows another of this person's groups: the welcome leads with the link Claude already has
+        const reuse = await leadWithReuse(config, ids.group);
+        const welcome = welcomePanel({ name: person, group: groupName, seed: session!.seed, dashboard: url, admin: true, reuse });
         session = null;
         await mountDashboard(root, { data, welcome, preloaded: true });
         window.scrollTo(0, 0);

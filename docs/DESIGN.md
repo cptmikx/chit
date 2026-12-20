@@ -793,6 +793,12 @@ Phone-first, one page app, no framework. Views by path:
   question (a `proof` an earlier build stored there is stripped on load).
 - `/join/<group>#<view key>.<member>.<invite seed>`: "You join as <name>.", "Join" -> passkey create -> sign join (with a session
   grant) -> connector link + steps to add it in claude.ai -> dashboard.
+- The welcome on top of the dashboard after create or join (`web/welcome.ts`): the Claude link with one Copy button,
+  where to paste it, what to say first; "No assistant? Add an expense by hand" opens the add form; the admin gets
+  "Invite someone" first; no round + over it. With `LINK_REUSE` on and this phone knowing another group the person is in
+  (`knownElsewhere`: a link it made or added there, or a group, not a tab, their passkey is signed in to; the same test
+  as the Group tab's "Use my existing link here too"), it leads with "Already use Chit in Claude?" (that card's paste
+  form, open) and folds the new link under "Or make a new link for another assistant".
 
 **Fix and Delete on the page** (`web/entry-edit.ts`, `web/fix.ts`; added Dec 2026). An opened History card of a live
 expense or payment ends with **Fix** and **Delete** for someone who can sign on this phone, while the record checks out
