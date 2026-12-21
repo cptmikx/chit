@@ -22,6 +22,7 @@ primary_region = "iad"
   TICK_SYNC = "on"
   TAB_WRITES = "on"
   MEMBER_TABS = "on"
+  MEMBER_GROUPS = "on"
   LINK_REUSE = "on"
   SAID_BY_WRITES = "on"
   # Looks up payments made in USDC on public Ethereum, Base and Solana nodes (sends the payee's address out):

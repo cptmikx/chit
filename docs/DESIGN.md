@@ -80,8 +80,12 @@ read every group: the view keys and the entries are in it.
 - *A leaked connector link* (the admin's too) can write entries, payments, voids, notes and cash sources as that
   member, and revoke or unbox what that member may, until it expires or is revoked. It cannot invite, remove, add a
   link or confirm: those are passkey-only.
-- *Invites* are made only on the dashboard, signed by the admin's passkey; the invite seed is generated on the phone.
-  `chit_invite` writes nothing and says how to invite there.
+- *Invites* are made only in the browser (the dashboard, or the page that starts a group), signed by the admin's
+  passkey; the invite seed is generated on the phone. `chit_invite` writes nothing and says how to invite there.
+- *A join link pasted to Claude to join* (`chit_join`, with `MEMBER_GROUPS`): the whole link, view key and invite
+  seed, goes through Claude and the server for that join. The server checks it and hands it back, and stores and logs
+  none of it; a malicious operator could keep the seed and join first. Opening the link yourself keeps the seed off
+  the server.
 - *A removed member who kept the dashboard link* can still read: the view key does not change on the server (no
   read-key rotation yet). Their connector links stop at once.
 - *Showing two people two different histories* works only until they compare check codes.
@@ -120,7 +124,7 @@ Per type:
 |---|---|---|---|
 | genesis | m1 | seq 1, prev "", actor "m1"; name/admin_name 1..80 chars; origin is an https URL (or http://localhost[:port]) with no path, rp_id = its hostname; webauthn sig by `body.passkey`; optional session (expires > ts, at most 400 days ahead); optional `main_currency` (the creator's choice: the same rule as on a note) | state created; member m1 admin, joined; `state.mainCurrency` = `main_currency` when present |
 | invite | admin, passkey | `member` = "m"+(members.length+1); name 1..80, not equal (ASCII case-insensitive) to a non-removed member's name; invite_key 32 bytes, unused. **Re-issue:** `member` may instead be an existing member who has not joined and is not removed, with the same name: their old invite is used up and the new key replaces it (same id, their entries stay) | member added (no passkey yet) + invite |
-| join | the invited member | actor = body.member; an unused invite for that member; member not removed; `invite_sig` valid; webauthn sig by `body.passkey`; passkey cred and pkh not used by another member; optional session | member gets passkey/pkh, joined_seq; invite used |
+| join | the invited member | actor = body.member; an unused invite for that member; member not removed; `invite_sig` valid (left out only by the passkey a genesis invite names in `pkh`; such an invite takes that passkey only); webauthn sig by `body.passkey`; passkey cred and pkh not used by another member; optional session | member gets passkey/pkh, joined_seq; invite used |
 | delegate | self | webauthn only; key 32 bytes, never seen before in this group; label 1..80; expires > ts, at most 400 days ahead | session added |
 | revoke | session owner or admin | key is a non-revoked session | session revoked |
 | remove_member | admin, passkey | member exists, not removed, not m1 | member removed; their sessions revoked; their unused invites used up; their device boxes dropped |
@@ -187,11 +191,13 @@ browser normalises before posting), so one signature has one encoding and one ev
   person's own business (ticking off, below).
 - **Ticking off History (the dashboard only, nothing in the record):** each person ticks off, on their own phone,
   what they have seen. A History row not ticked off yet has a quiet ring on its kind tile's corner (the tile is the
-  button, never the card's own tap); a tap ticks that row and every row under it down to "You've seen up to here", a
+  button, never the card's own tap); a tap ticks that row and every row under it down to "You've seen up to here" (below
+  that line, a backdated row for one, it ticks that row and the unticked rows right under it, up to the next ticked one), a
   pencil line drawn by hand, the one rule in the list (days are plain labels), in a gap of its own between two rows; when
   rows come in or the line moves, the row being read stays put on screen. "Tick off all N" sits on History's
   title line; on a phone that has never ticked, one quiet line under it says "Tap a circle: seen from here down. Only
-  you see it." (gone for good after the first tick, `chit:ticked-once`). No row is drawn grey in a group until the
+  you see it." (it stays for the visit it was shown in, so the list doesn't move, and is gone for good from the next
+  visit after the first tick, `chit:ticked-once`). No row is drawn grey in a group until the
   person has ticked in that group, here or on another device of theirs whose ticks came down (`tickedInGroup`): whoever
   never ticks keeps a normal History, and a group opened for the first time stays in full colour. Such a row someone else added says the
   person's part, "your share 4,500.00" (never "you owe": one row is not a balance). Each tick shows "Ticked off 5 ·
@@ -210,7 +216,8 @@ browser normalises before posting), so one signature has one encoding and one ev
 - **The same ticks on each device (`TICK_SYNC`; added Dec 2026; `src/server/ticks.ts`):** without it, ticks live in
   one browser, so a laptop opened after weeks on a phone shows nothing seen. With it, a device is linked by the
   person's passkey, in one of two ways. **By what they sign there anyway:** an entry signed on the page (an expense, an
-  invite, a seal, joining) is posted with `link: true`, and once the record took it as new the answer brings the
+  invite, a seal, joining) is posted with `link: true` (not a list saved from the start page's "Ways to pay me", nor a
+  join link made again on the panel right after starting a group), and once the record took it as new the answer brings the
   device's token (`grant`): that signature is over this very place in the record, so one read from the record and sent
   again is refused (409) and gives nothing. **Or by one passkey check** ("Same on all my devices" on top of History,
   "This is me"): the server makes a one-time nonce (its time, 8 random bytes and an HMAC under a key made at boot;
@@ -544,7 +551,8 @@ and off again without touching a record):
   `POST /api/link-info` answers. Off: a key another group holds is refused exactly as before (`duplicate`), any
   `link_proof` is ignored, `/api/link-info` is a 404, and the dashboard shows no "Use my existing link here too" card.
   Links added already keep working where they are, and with `TAB_WRITES` a tab may still take its own person's link
-  ("Tabs" below).
+  ("Tabs" below); with `MEMBER_GROUPS` so may a group the person starts, or joins through Claude, by their passkey alone
+  ("Groups people start" below).
 - `MAIN_CURRENCY_WRITES`: a note may carry `main_currency`: `chit_note` takes it, the instructions carry the
   main-currency bullet, `chit_group`'s "not set" line ends "say which currency you want to make it a choice", a
   one-currency `chit_import` preview says it may be the group's choice, and the dashboard's Group tab has Choose /
@@ -557,7 +565,8 @@ and off again without touching a record):
   this server: create the group without it"; nothing is made, a create code stays unused).
 
 Reading a link that is already in several groups (granted while `LINK_REUSE` was on) is always on: turning the switch
-off stops new reuse, not the groups a link is already in. `GET /api/config` tells the dashboard which switches are on
+off stops new reuse, not the groups a link is already in (nor a person's own link coming into a tab, or into a group
+they start or join through Claude, by passkey alone). `GET /api/config` tells the dashboard which switches are on
 (its full answer is in the HTTP table below).
 
 Tables: `groups(id PRIMARY KEY, view_key, created_at)`, `events(group_id, seq, hash, json, PRIMARY KEY(group_id, seq))`,
@@ -608,8 +617,9 @@ delegate only and never stored: it cannot be replayed into another group, by ano
 - a bad proof, or the earlier one-per-link format, is `not_authorised` ("The proof that this link is yours does not
   check out. Paste your connector link again, or make a new one.").
 
-Only someone who has the seed can make the proof. The dashboard has the person paste their connector link (it lives
-in their assistant), asks `POST /api/link-info` (the seed as `Authorization: Bearer`, like an assistant; answers
+A tab, and with `MEMBER_GROUPS` a group a person starts or joins through Claude, take the person's own link by their
+passkey alone, with no proof ("Tabs", "Groups people start" below). Only someone who has the seed can make the proof.
+The dashboard has the person paste their connector link (it lives in their assistant), asks `POST /api/link-info` (the seed as `Authorization: Bearer`, like an assistant; answers
 `{expires, label}` from the groups where it works, 401 if none) so the delegate can copy its name and stay within its
 expiry, signs the proof right before the passkey signs the delegate, and wipes the seed. Nothing of the pasted link is
 stored. Each group keeps its own grant: revoked or expired in one group, the link stops there only.
@@ -653,11 +663,13 @@ together, so someone busy in one group can still write in another.
 
 Links the server hands out: dashboard `PUBLIC_ORIGIN/g/<group>#<view_key>`; join
 `PUBLIC_ORIGIN/join/<group>#<view_key>.<member>.<invite seed b64>`; connector `PUBLIC_ORIGIN/mcp/<seed>` (built in the
-browser, the server never returns a seed).
+browser; the server never makes a seed, and returns one only in `chit_join`'s answer: the invite seed it was just sent,
+in the same link).
 
 ### MCP tools (all scoped to the caller's group and member)
 
-**A link in several groups:** every tool takes an optional `group` (a group's name in any letter case, or its id).
+**A link in several groups:** every tool but `chit_start_tab`, `chit_start_group` and `chit_join` (which only give a
+link to open) takes an optional `group` (a group's name in any letter case, or its id).
 `chit_group` with no `group` lists the link's groups (who the person is there, members, default currency, last
 activity) and the default, then the default in full. The default is the group with this link's newest entry (none
 yet: the group it was first added to, never one it has not written to while it has written somewhere), skipping
@@ -665,8 +677,8 @@ archived groups while any is open. With `TAB_WRITES` on, or a tab among the link
 refused and saves nothing ("Tabs" below). Otherwise a write with
 no `group` goes to the default, but a `confirmed: true` always comes back as a preview ("Not saved: needs a look (group
 assumed: Ski week)"); its `confirm_token` is bound to that group. The instructions say to pass `group` on every write
-and to ask once per chat when it is not clear which group is meant. Every result names the group (`Group: Ski week`,
-`group_id`, `group_name`). A `group` the link is not in is refused with the same text whether that group exists or not.
+and to ask once per chat when it is not clear which group is meant. Every result of those names the group
+(`Group: Ski week`, `group_id`, `group_name`). A `group` the link is not in is refused with the same text whether that group exists or not.
 A link in one group behaves exactly as before (no `Group:` line, no assumed-group preview).
 
 **A shared assistant account** (`SAID_BY_WRITES`): the write tools (`chit_add_expense`, `chit_record_payment`,
@@ -716,8 +728,8 @@ double send is not an error: it answers `status: "already_saved"` with the entry
 | `chit_record` | `after_seq?, limit?` (default and at most 200) | the raw signed events as stored, plus `more`, `next_after_seq` and `record_head`, as JSON text only (every client shows text; no structured copy), about 256 KB a page, for an assistant that verifies the chain itself (`scripts/verify.ts`) |
 
 Every result about a group carries `head: {seq, hash, fingerprint}` and `group: {fingerprint}` and ends with the line
-`Record #47 · K7Q2-M9XA · Group G·A1B2-C3D4` (`chit_record`: the line only; `chit_start_tab`, which reads no record,
-and a write refused before any group is picked carry neither).
+`Record #47 · K7Q2-M9XA · Group G·A1B2-C3D4` (`chit_record`: the line only; `chit_start_tab`, `chit_start_group` and
+`chit_join`, which only give a link to open, and a write refused before any group is picked carry neither).
 
 Rates are shown the way round that reads as a number (`rateText` in `src/core/show.ts`: "1 EUR = 2,500 ARS", never "0.0004"); the stored direction is unchanged. A write is one call for a clear ask; after a preview (when Claude guessed, and always for import and amend) the assistant shows it and ends with "OK?", then confirms with the preview's `confirm_token`.
 
@@ -801,7 +813,8 @@ Phone-first, one page app, no framework. Views by path:
   "Invite someone" first; no round + over it. With `LINK_REUSE` on and this phone knowing another group the person is in
   (`knownElsewhere`: a link it made or added there, or a group, not a tab, their passkey is signed in to; the same test
   as the Group tab's "Use my existing link here too"), it leads with "Already use Chit in Claude?" (that card's paste
-  form, open) and folds the new link under "Or make a new link for another assistant".
+  form, open) and folds the new link under "Or make a new link for another assistant". Whether the server takes reuse
+  is waited for 1.5 seconds at most; no answer by then, the new link leads as usual.
 
 **Fix and Delete on the page** (`web/entry-edit.ts`, `web/fix.ts`; added Dec 2026). An opened History card of a live
 expense or payment ends with **Fix** and **Delete** for someone who can sign on this phone, while the record checks out
@@ -830,7 +843,9 @@ you changed it.").
   by the group's rebuilt one: the form is bound to the entry's hash, not just its number ("#12 is another entry now: the
   record was replaced. Nothing was signed.").
 
-**Mark paid** (Settle up, any view): the confirm has the amount (the row's whole, prefilled) and the day (today; another
+**Mark paid** (Settle up, any view; for a member signed in on this phone, on every row, one between two other people
+too: any member may log a payment, as any entry, and it is signed as theirs; Pay is only on a row they or their party
+pay): the confirm has the amount (the row's whole, prefilled) and the day (today; another
 day may be picked, a day to come is pointed out: "That day hasn't come yet."), and says what that leaves ("20.00 EUR left
 after this.", or "That's 5.00 EUR more than owed: Ana then owes you 5.00 EUR."; with more people, when Settle up then
 pairs anew, no pair is named, only where the payer then stands: "You then owe 9.00 EUR in all; Settle up works out anew
@@ -903,7 +918,9 @@ amounts ("for Olive oil + ½ Parmesan + …"), then the biggest names and "+ 13 
 that count fit (a name alone would read as the whole share). Not when the only item is named like the entry, nor in a
 message about several entries. The day and the group's name always stay whole: a long body is cut before them. Joined with "+", as labels and amounts
 (CLP, ARS) hold commas. Invites, links, confirmations and boxes say nothing. The group's
-name is added when that phone follows several groups. Tapping opens `/g/<group>?entry=<seq>`.
+name is added when that phone follows several groups. Tapping opens `/g/<group>?entry=<seq>`. One message of another
+kind: someone added to a new group by their passkey gets "Ana (Patagonia) added you to Rio Carnival" on each device
+their passkey proved theirs, on either choice below, and it opens the start page ("Groups people start" below).
 
 **Two choices, off is off.** "Only what changes my balance" (the default) or "Everything new". On without a tap only where
 this phone already allows Chit's notifications, its passkey says who reads, and nothing was chosen for this group
@@ -1120,7 +1137,8 @@ gets the 409 before anything else is signed, so their browser writes no balance 
 "Closed on 16 Dec" (its balance lives on in the fresh one).
 
 Not in this build: a "same Dana" hint across records, and automatic quieting. Passkey coverage reaches an ordinary
-group only in its genesis, with `MEMBER_GROUPS` (below); a `delegate` into a group still needs `LINK_REUSE` and its proof.
+group only in its genesis or a join, with `MEMBER_GROUPS` (below); a `delegate` into a group still needs `LINK_REUSE`
+and its proof.
 
 ## Groups people start (`MEMBER_GROUPS`; added Dec 2026)
 
@@ -1134,9 +1152,10 @@ joined yet, and that is fine: an entry may name invited members (the fold has al
 when they join.
 
 **Fold rule** (`src/core/chain.ts`; additive: every earlier log folds to the same state and fingerprints).
-`genesis.invites = [{name, invite_key}]`, optional, strict shape: 1..50 people (`MAX_GENESIS_INVITES`), each name
-1..80 and checked as any member's name, no two the same (letter case and spacing ignored, the admin's own name
-included), each `invite_key` 32 bytes, none twice, none the genesis `session` key, never with `tab` (a tab invites
+`genesis.invites = [{name, invite_key, pkh?}]` (`pkh`: "Added by passkey" below), optional, strict shape: 1..50 people
+(`MAX_GENESIS_INVITES`), each name 1..80 and checked as any member's name, no two the same (ASCII letter case ignored,
+the admin's own name included; the page also makes runs of spaces one and trims the ends before it compares), each
+`invite_key` 32 bytes, none twice, none the genesis `session` key, never with `tab` (a tab invites
 only its other person). The fold makes `m2`, `m3`, … in that order, invited at #1 with their keys, exactly the members
 and invites that a genesis followed by one `invite` each would make, but under the one passkey signature of the
 genesis. A genesis is passkey-only, so only the admin's passkey can sign it; a session key never can.
@@ -1157,7 +1176,7 @@ record (`member_pkhs` only suggests candidates), checked again inside the creati
 anyone eligible. Refused: 403 `not_eligible` "Only someone who is in a group on this server can start a group this
 way." The key and code routes work as before and may carry `invites` too while the switch is on. The passkey is
 checked by the fold before anything else is looked at, so a request with someone else's public key learns nothing.
-A group started this way makes its members eligible too (Ben, invited to Rio Carnival, can start his own). So one
+A group started this way makes its members eligible too (Ben, once he has joined Rio Carnival, can start his own). So one
 person could invite made-up names, join them with new passkeys and start more from those: the per-passkey caps don't
 bound that, the server's 30 a day and 20 an hour do. An admin of a group made with the key could do the same already.
 
@@ -1180,14 +1199,18 @@ The connector reads its groups on every call, so the new group is there at the n
 20, a name twice, "me" or the person's own name, a member id). A name that `group` would already take for one of this
 link's ledgers (a group's name, or a tab's other person) is refused as `exists`: the assistant asks the person once
 whether they mean that one or a new group with another name, and is never told to log there. A link that is only in
-tabs is told to start it on the page by hand. After "done", a name not found sends the assistant to `chit_group` (the
+tabs is refused as `not_eligible`: only someone in a group here can start one this way, so it says to ask someone in a
+group to start it. After "done", a name not found sends the assistant to `chit_group` (the
 person may have renamed it on the page, or left Claude out). The
 instructions get one bullet, only with the switch on: only when the person asks; only the people they name or the chat
 makes plain; if unsure who is in, ask once with the likeliest names as choices; never on your own; then log what they
 asked with `group` set to the new name. `chit_invite` says that a new group with people comes from
 `chit_start_group`; inviting into an existing group still needs the admin's passkey on the dashboard.
 
-**The page** (`/new#name=…&with=…&link=…`, `web/group-start.ts`; pure parts in `web/group-start-view.ts`). The name
+**The page** (`/new#name=…&with=…&link=…`, `web/group-start.ts`; pure parts in `web/group-start-view.ts`). It can
+also be opened by hand, `/new#name=Trip` with no `link=`: the same form, which may name nobody yet (people are invited
+later under Members), with the person's longest-running live Claude link this phone knows ticked; bare `/new` stays the
+create page for a key or a code. The name
 and the people filled in, each a row that can be fixed, taken out or added ("Add someone"); "You are Ana, its admin."
 (a select when this phone has passkeys of more than one person); "Claude can log here too", ticked, with the same
 words as for a tab, when the asking link is one of this person's (else one line that Claude won't see it yet, and
@@ -1211,10 +1234,12 @@ who can read both can tell it is the same person. Everyone invited sees the grou
 open their link, as with any invite.
 
 **Join through Claude** (same switch). Someone who already uses Chit gets a join link from a friend and pastes it into
-Claude: "join me to this". `chit_join {link}` writes nothing; it checks the link against the record (this server, the
-view key compared as digests, the invite still open and this seed's; a tab's link is told to be opened as it is) and
+Claude: "join me to this". `chit_join {link}` (at most 400 characters) writes nothing; it checks the link against the
+record (this server, the view key compared as digests, the invite still open and this seed's; a tab's link is told to be opened as it is) and
 answers with the same link plus `&link=<this connector link's public key>`, and "Join Rio Carnival as Cy. One Face ID:
-<link>." It logs only whether it went, never the link. The join page then joins with the passkey the person already
+<link>." It logs only whether it went, never the link. That is the price of joining this way: the whole link, view key and
+invite seed, goes through Claude (it stays in that chat) and this server for that join. Opened directly, the seed stays
+in the fragment and never reaches the server. The join page then joins with the passkey the person already
 uses in Chit, and the join's `session` is that Claude link (its expiry as it is), one passkey signature, only when this
 phone holds that link as the person's own (the records on this device say which passkey made it). The server takes
 such a join (no link proof) by the rule above: the joining passkey's pkh is the link owner's pkh in a record where the
@@ -1257,8 +1282,9 @@ broken link): the page takes the invite again through a record this phone proved
 passkey (one Face ID; their longest-running Claude link in by the rule above, ticked and said first) and sends it to
 `POST …/my-invites/join {group, event}` with the same proof. The server takes it only for an open invite naming that
 pkh, a join for that very member whose passkey is that pkh (the fold checks again), and only then answers with the
-group's view key. The phone asks through each record it holds a proof in, one after another until one answers, and
-keeps the cards it had when none does. Decline: `POST …/my-invites/decline {group}` takes it off their start page on
+group's view key. Asked again once that join is in (a lost answer, a reloaded page), with or without the event, it
+answers the view key and head again with `already: true`, while that passkey is still the member who joined there. The
+phone asks through each record it holds a proof in, one after another until one answers, and keeps the cards it had when none does. Decline: `POST …/my-invites/decline {group}` takes it off their start page on
 every device (`invite_declines`); the record is untouched and the creator is not told (they see "invited" until they
 cancel it). With notifications on, each of the person's devices gets one message ("Ana (Patagonia) added you to Rio
 Carnival"), only a device the person's own passkey proved theirs (`push_subs.proved`; rows from before the proof rule
@@ -1269,7 +1295,9 @@ their invite (it then names no passkey), and their row gets Share and Copy like 
 
 Rollback floor: a Chit from before this build can't read a group whose first entry named a passkey (it refuses it at
 #1, loudly; a test folds such a record with the core of 862d5e7); with the switch off, a stored one still reads and
-takes entries on this build, and no new one is made.
+takes entries on this build, and no new one is made. With `MEMBER_GROUPS` or `TICK_SYNC` off, `/my-invites` and its two
+POSTs answer 404, so someone added by passkey who hasn't joined yet sees no card: they join once both are on again, or
+with a join link the admin makes ("New join link" under Members).
 
 What this protects: a creator can name only passkeys of people they are in a group with (the server checks, by
 folding), and only by an explicit choice per person; a stale or replaced passkey (a new phone) is never offered the
@@ -1300,7 +1328,10 @@ Where a person stands across all their groups and tabs, at a glance. Two blocks 
   entry at the rates of their days: a debt paid back would then leave a few dollars that nobody owes. Closed tabs have
   none. Money with no rate into the currency is named, never added; a record that could not be loaded is named too.
 - **Under the lists: what you spent.** The person's own shares (never the group's totals), over time, by kind and by
-  record, for 30 days, 12 months or all (a range is offered only when it says something else). Not spending: payments,
+  record, for 30 days, 12 months or all (a range is offered only when it says something else). "30 days" and "12
+  months" end tomorrow when something is dated tomorrow (a friend in a later time zone, while it is still today here),
+  else today; they stay 30 days and 12 months long, so the start moves a day later too. Anything dated further ahead
+  is only in "All". Not spending: payments,
   entries that only moved money (a settlement or an opening balance brought in as an expense), and the balance a fresh
   tab took over from the closed one. Tap a kind or a place to see its part of each column; a column under the finger (or
   the arrow keys) is read out on top. "As a table" has the same numbers.
@@ -1436,8 +1467,9 @@ person's passkey, never invent one, record the payment with a neutral note ("Pai
   times, once for each."; "up to": a place found to have the list already, or moved on, isn't asked). It starts from
   the list set most recently, an emptied one too. A place never set, or holding one of the person's own lists (that
   one, or one saved from the form since), is ticked; one with other ways is not, and says what Replace overwrites
-  ("Lake weekend has others now: Revolut @ana."); one emptied on purpose stays so unless ticked; one that has the list
-  already has nothing to sign. A box unticked by hand stays unticked through saves and looks; one ticked by hand (or
+  ("Lake weekend has others now: Revolut @ana."); one emptied on purpose stays so unless ticked by hand, also once a
+  way is added (an empty list never counts as one of the person's own); one that has the list already has nothing to
+  sign. A box unticked by hand stays unticked through saves and looks; one ticked by hand (or
   by Replace) holds only while the place has the ways it had then. Two of the same name show who else is in them, or
   when their last entry was ("with Ben, Cy", "last entry 6 Dec"). Left out, with why: a
   closed tab, a record that doesn't check out, one this device can't sign in (not known there, another passkey,

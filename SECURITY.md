@@ -23,8 +23,9 @@ what is valid.
 
 Known limits, documented and not vulnerabilities by themselves (see [docs/DESIGN.md](docs/DESIGN.md), "What it does
 not prove"): whoever runs a server sees connector links as they pass and so could add entries as that member until
-the link expires or is revoked; the dashboard's code comes from the server; a removed member who kept the dashboard
-link can still read.
+the link expires or is revoked; a join link pasted to the assistant to join (`chit_join`) passes through the server
+too, invite seed included, so they could join with it first; the dashboard's code comes from the server; a removed
+member who kept the dashboard link can still read.
 
 ## Supported versions
 

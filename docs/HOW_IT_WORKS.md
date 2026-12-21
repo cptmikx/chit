@@ -76,7 +76,11 @@ is not sent with the page request; the page sends it as the `x-view-key` header.
 `invite` naming the member and an `invite_key` (the public half of a fresh Ed25519 seed). The person who joins makes a
 passkey and signs `chit-join:<group>:<member>:<pkh>` with the invite seed. So the admin lets in whoever holds the
 invite link, and that person binds their own passkey to it. The seed stays in the link (after `#`), so the server
-can't join with a passkey of its own, and it never sees which passkey will come until it does.
+can't join with a passkey of its own, and it never sees which passkey will come until it does. That holds when the
+person opens the link themselves. Pasted to Claude to join (`chit_join`, with `MEMBER_GROUPS`), the whole link, view
+key and invite seed, goes through Claude and the server for that join: the server checks it against the record and
+hands it back with the connector link named in it, and it stores and logs none of it. A server that wanted to could
+keep the seed and join first, as it could keep a connector link.
 
 **Check codes.** Two short strings that people and assistants can compare:
 
@@ -252,9 +256,9 @@ member's passkey or one of their live connector links.
 
 | type | signed by | body | what the fold does |
 |---|---|---|---|
-| `genesis` | passkey | `name, origin, rp_id, admin_name, passkey, view_hash, session?, main_currency?, tab?, invites?` | creates the group and `m1`, the admin; `main_currency`: the creator's choice of currency for totals; `tab: {name, invite_key, from?}` makes a tab: `m2` invited at #1, and nobody else ever; `from: {group, head}` names the closed tab it starts fresh from (the server allows one per closed tab, by one of its two people); `invites: [{name, invite_key}]` (1..50, never with `tab`) invites `m2`, `m3`, … at #1 in that order, exactly as an `invite` each would, under the admin's one signature |
+| `genesis` | passkey | `name, origin, rp_id, admin_name, passkey, view_hash, session?, main_currency?, tab?, invites?` | creates the group and `m1`, the admin; `main_currency`: the creator's choice of currency for totals; `tab: {name, invite_key, from?}` makes a tab: `m2` invited at #1, and nobody else ever; `from: {group, head}` names the closed tab it starts fresh from (the server allows one per closed tab, by one of its two people); `invites: [{name, invite_key, pkh?}]` (1..50, never with `tab`) invites `m2`, `m3`, … at #1 in that order, exactly as an `invite` each would, under the admin's one signature; `pkh` names the passkey that alone may take that seat |
 | `invite` | passkey, admin only | `member, name, invite_key` | adds a not-yet-joined member; `member` must be the next id. Re-issue: same id and name, new key, the old invite is used up |
-| `join` | passkey (the new one) | `member, passkey, invite_sig, session?` | checks the invite signature; the passkey must not belong to another member |
+| `join` | passkey (the new one) | `member, passkey, invite_sig?, session?` | checks the invite signature; only the passkey a genesis invite names (`pkh`) may leave it out, and such an invite takes no other passkey, signature or not; the passkey must not belong to another member |
 | `delegate` | passkey | `key, label, expires` | a new connector link; the key must be new to this group; label 1..80 characters; expiry after `ts`, at most 400 days ahead |
 | `revoke` | any key | `key` | ends a link; by its owner or the admin (in a tab: by its owner only) |
 | `remove_member` | passkey, admin only | `member` | not `m1`; revokes their links, uses up their invites, drops their device boxes, takes them out of parties |
@@ -502,7 +506,7 @@ member, "me".
 | `chit_note` | a signed note, the parties (`together`), the main currency (`main_currency`), and archiving or reopening the group (`archive`, only with `ARCHIVE_WRITES`) |
 | `chit_invite` | writes nothing: membership needs the admin's passkey, so it says how to invite on the dashboard |
 | `chit_start_group` | writes nothing: a link for the person to start a new group with the people they name, one Face ID (only with `MEMBER_GROUPS`) |
-| `chit_join` | writes nothing: the friend's join link the person pasted, made to bring this connector link in with the join, one Face ID with their own passkey (only with `MEMBER_GROUPS`) |
+| `chit_join` | writes nothing: the friend's join link the person pasted (at most 400 characters), made to bring this connector link in with the join, one Face ID with their own passkey (only with `MEMBER_GROUPS`); the link, invite seed included, passes through Claude and the server |
 | `chit_import` | up to 500 entries from another app, all or nothing; best from its export file (Splitwise: the group's settings › Export as spreadsheet) |
 | `chit_amend` | up to 100 corrections in one preview, written together |
 | `chit_start_tab` | a link to start a tab with one friend (only with `TAB_WRITES` and `MEMBER_TABS`) |
@@ -578,7 +582,8 @@ in a group where it already lives, and its new expiry is no later than its lates
 one delegate and never stored, so it cannot be replayed into another group, by another member or later. The phone
 wipes the seed afterwards.
 
-With the link in several groups, each tool takes a `group` argument and each result names the group. Where tabs are
+With the link in several groups, each tool takes a `group` argument and each result names the group (not
+`chit_start_tab`, `chit_start_group` and `chit_join`, which only give a link to open). Where tabs are
 about (`TAB_WRITES` on, or a tab among the link's ledgers), a write that names no group is refused and nothing is
 written. Otherwise it goes to the default (the group with this link's newest entry, else the one it was first added
 to), and comes back as a preview ("group assumed").
@@ -601,7 +606,8 @@ Group tab shows the same row with Choose / Change; saving signs the note "Main c
 **Rollout switches.** Eleven settings, all off unless set to `on`; [SELF_HOST.md](SELF_HOST.md) lists them. Three as examples. With `SAID_BY_WRITES` off, the tools do not mention `said_by`, and the passkey route refuses
 an entry that carries it, so an older server version, which could not read such an entry, never meets one after a
 rollback. With `LINK_REUSE` off, no link is added to a second group; links already in several keep working there,
-and a tab may still take its own person's link (with `TAB_WRITES`).
+and a tab may still take its own person's link (with `TAB_WRITES`), as may a group the person starts or joins through
+Claude (with `MEMBER_GROUPS`).
 With `MAIN_CURRENCY_WRITES` off, `chit_note` has no `main_currency`, the passkey route refuses a note that carries it,
 `POST /api/groups` refuses a genesis that carries it, and the dashboard and the create page hide their fields; a main currency a note already set is still read and followed everywhere.
 `GET /api/config` tells the dashboard which are on.
