@@ -19,7 +19,9 @@ want it.
 
 In scope: anything that lets someone change, hide or forge a group's record, sign as another member, read a group
 without its dashboard link, get a seed or a key out of the server, or make the server and a phone disagree about
-what is valid.
+what is valid. With `STATS_KEY` set, the server counts page opens per day: no IP, no device, no group except the
+showcase ones. A way to tie a count to a person, a device or another group, or to do anything but read counts with
+that key, is in scope too.
 
 Known limits, documented and not vulnerabilities by themselves (see [docs/DESIGN.md](docs/DESIGN.md), "What it does
 not prove"): whoever runs a server sees connector links as they pass and so could add entries as that member until

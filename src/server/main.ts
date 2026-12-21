@@ -68,6 +68,15 @@
  *                   nothing about them). On: they keep a second file beside DB_PATH (chit.sqlite -> chit-push.sqlite).
  *                   The contact claim pushes carry is PUBLIC_ORIGIN, never an email. Never logged; changing it makes
  *                   every phone turn notifications on again.
+ *   STATS_KEY       usage counts (src/server/usage.ts): a secret of 32+ characters, not the CREATE_KEY, that reads
+ *                   GET /api/stats (x-stats-key) and the page /stats#<key>, and nothing else. Set, the server counts
+ *                   page opens per UTC day (one integer per day and kind: no IP, no device, no group but the
+ *                   showcase ones, no time of day) in a table of its own (stat_days); the rest is worked out from
+ *                   what it stores anyway.
+ *                   Unset (default): both routes are 404 and nothing is counted.
+ *   STATS_SHOWCASE  comma-separated group ids (a public sample group) whose page opens are counted on their own line
+ *                   too, all of them together, with those on a device that had no copy of the group yet. Only with
+ *                   STATS_KEY.
  */
 import { existsSync, realpathSync } from "node:fs";
 import type { Server } from "node:http";
@@ -82,6 +91,7 @@ import { endpointsFromEnv, type ChainOptions } from "./chainscan/index.ts";
 import { ChainLookups, foundMessage } from "./onchain.ts";
 import { vapidKeys } from "./webpush.ts";
 import { Store } from "./store.ts";
+import { statsSettings, Usage } from "./usage.ts";
 
 import { DAYS_PER_CALL, latestOnly, market, type Market, type RateTable } from "./rates.ts";
 import { mainCurrencyOf } from "../core/ledger.ts";
@@ -147,6 +157,10 @@ export interface StartOptions {
   groupCaps?: AppOptions["groupCaps"];
   /** the caps on tabs people start themselves (default limits.TAB_CAPS) */
   tabCaps?: AppOptions["tabCaps"];
+  /** STATS_KEY: usage counts on, read with this key (unset: off, nothing counted) */
+  statsKey?: string;
+  /** STATS_SHOWCASE: the groups whose page opens are counted on their own line too */
+  statsShowcase?: string[];
 }
 
 /** An on/off switch from the environment: "on", "1", "true" or "yes" (any case) is on; anything else is off. */
@@ -161,6 +175,8 @@ export interface Running {
   pusher?: Pusher;
   /** CHAIN_LOOKUP: the chain lookups */
   chain?: ChainLookups;
+  /** STATS_KEY: the usage counts */
+  usage?: Usage;
   /** http://host:port the server listens on */
   url: string;
   close(): Promise<void>;
@@ -173,6 +189,7 @@ export async function startServer(options: StartOptions): Promise<Running> {
     memberTabs: options.tabWrites === true && options.memberTabs === true,
     memberGroups: options.memberGroups === true,
     onchain: options.chainLookup === true,
+    stats: !!options.statsKey,
   });
   try {
     // A port of 0 is only known after listen; links need the origin, so resolve the app lazily.
@@ -270,6 +287,10 @@ export async function startServer(options: StartOptions): Promise<Running> {
         };
       }
     }
+    // STATS_KEY: page opens counted per day, in memory and written once a minute (and at the stop below)
+    const usage = options.statsKey
+      ? new Usage({ store, showcase: options.statsShowcase ?? [], now, log })
+      : undefined;
     handler = createApp({
       store,
       publicOrigin,
@@ -298,6 +319,7 @@ export async function startServer(options: StartOptions): Promise<Running> {
       ...(options.tabCaps ? { tabCaps: options.tabCaps } : {}),
       memberGroups: options.memberGroups === true,
       ...(options.groupCaps ? { groupCaps: options.groupCaps } : {}),
+      ...(usage ? { stats: { key: options.statsKey!, usage } } : {}),
     });
     // what a stopped machine left: handed over from each group's cursor and sent now (older than a day: dropped)
     pusher?.start();
@@ -307,6 +329,7 @@ export async function startServer(options: StartOptions): Promise<Running> {
       store,
       ...(pusher ? { pusher } : {}),
       ...(chain ? { chain } : {}),
+      ...(usage ? { usage } : {}),
       url,
       close: async () => {
         // before the stop, within 3 s: open windows handed over, every waiting message tried once; the rest waits
@@ -316,6 +339,7 @@ export async function startServer(options: StartOptions): Promise<Running> {
           server.closeAllConnections();
           server.close(() => {
             ticks?.close();
+            usage?.close();
             store.close();
             resolve();
           });
@@ -337,6 +361,8 @@ async function main(): Promise<void> {
   // on unless switched off: an entry with no rate of its own takes its day's market rate
   const autoRate = env.AUTO_RATE?.trim().toLowerCase() !== "off";
   if (createKey && createKey.length < 32) throw new Error("CREATE_KEY must be at least 32 characters (openssl rand -hex 32)");
+  // STATS_KEY: a key that only reads counts (a short one, or the create key, stops the start here)
+  const stats = statsSettings(env.STATS_KEY, env.STATS_SHOWCASE, createKey);
   // CHAIN_LOOKUP: another node per network, read (and a typo refused) only with the switch on
   const chainLookup = envSwitch(env.CHAIN_LOOKUP);
   const endpoints = chainLookup ? endpointsFromEnv(env) : {};
@@ -362,6 +388,7 @@ async function main(): Promise<void> {
     memberGroups: envSwitch(env.MEMBER_GROUPS),
     chainLookup,
     ...(chainLookup ? { chain: { endpoints } } : {}),
+    ...(stats ? { statsKey: stats.key, statsShowcase: stats.showcase } : {}),
   });
   process.stdout.write(
     `${JSON.stringify({
@@ -384,6 +411,7 @@ async function main(): Promise<void> {
       auto_rate: autoRate && marketOn ? "on" : "off",
       notifications: running.pusher ? "on" : "off (no VAPID_PRIVATE_KEY)",
       chain_lookup: chainLookup ? `on${Object.keys(endpoints).length ? ` (own node: ${Object.keys(endpoints).join(", ")})` : ""}` : "off",
+      stats: stats ? `on${stats.showcase.length ? ` (showcase: ${stats.showcase.length})` : ""}` : "off (no STATS_KEY)",
     })}\n`,
   );
   // a fresh checkout started without the build: the pages would stay on "Loading…" with nothing said anywhere

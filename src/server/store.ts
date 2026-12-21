@@ -3,8 +3,9 @@
  *
  * - `events` is append-only. This file holds the only SQL in the server that touches a record (push.ts has SQL only
  *   for its own file, beside this one). None of it updates or deletes a group, an
- *   event or a session. The one UPDATE marks a create code used (`create_codes`: one-time permissions to start a
- *   group, kept apart from every record; a code is stored only as its SHA-256).
+ *   event or a session. One UPDATE marks a create code used (`create_codes`: one-time permissions to start a
+ *   group, kept apart from every record; a code is stored only as its SHA-256); the other adds to a day's usage count
+ *   (`stat_days`, below).
  * - `rate_days` keeps public market-rate tables of past days (src/server/rates.ts), one row per day, written once:
  *   public numbers, nothing about any group. Made only when the first day is looked up (a server with market rates
  *   off never adds it); an older server ignores it. A day is kept only once corroborated (`checked` says by what).
@@ -29,6 +30,9 @@
  * - `onchain_checks` (CHAIN_LOOKUP, src/server/onchain.ts): what the server found on chain for a crypto payment, one
  *   row per payment (group, seq), rewritten at each lookup. Not part of any record: no event, fold or hash depends on
  *   it, and losing it only means looking again. Made at boot only with the switch on; an older server ignores it.
+ * - `stat_days` (STATS_KEY, src/server/usage.ts): page opens, one integer per UTC day and kind, nothing else; a count
+ *   only goes up. Not part of any record. Made at boot only with the key set; an older server ignores it. The other
+ *   usage counts are worked out when asked, read only, from the tables above (`usageByDay`).
  * - Phone notifications (src/server/push.ts) keep their own file beside this one, made only when the server has a
  *   VAPID key: nothing of them is in here. An append tells `onAppend` listeners after it is stored; a listener only
  *   notes it in memory (no SQLite, no await) and nothing it does can fail or slow the append.
@@ -390,7 +394,7 @@ export class Store {
   /** Opens (or creates) the database file; ":memory:" works too. `memberTabs`: keep the tables tabs people start
    * themselves need; `memberGroups`: the ones for groups people start themselves (made then, and only then; the passkey
    * index is rebuilt from the events at every open). */
-  static open(path: string, opts: { memberTabs?: boolean; memberGroups?: boolean; onchain?: boolean; limits?: Partial<StoreLimits> } = {}): Store {
+  static open(path: string, opts: { memberTabs?: boolean; memberGroups?: boolean; onchain?: boolean; stats?: boolean; limits?: Partial<StoreLimits> } = {}): Store {
     const db = openPrivateDb(path, 5_000);
     db.exec("PRAGMA journal_mode = WAL");
     db.exec("PRAGMA synchronous = FULL");
@@ -449,6 +453,11 @@ export class Store {
         CREATE TABLE IF NOT EXISTS group_invites (pkh TEXT NOT NULL, group_id TEXT NOT NULL, member TEXT NOT NULL, PRIMARY KEY (pkh, group_id));
         CREATE TABLE IF NOT EXISTS invite_declines (pkh TEXT NOT NULL, group_id TEXT NOT NULL, at INTEGER NOT NULL, PRIMARY KEY (pkh, group_id));
       `);
+    }
+    // STATS_KEY: usage counts, one integer per UTC day and kind (src/server/usage.ts), nothing about any group or
+    // person; made only with the key set (a server without it keeps exactly its tables), and an older server ignores it
+    if (opts.stats === true) {
+      db.exec("CREATE TABLE IF NOT EXISTS stat_days (day TEXT NOT NULL, kind TEXT NOT NULL, n INTEGER NOT NULL, PRIMARY KEY (day, kind));");
     }
     // CHAIN_LOOKUP: the lookups' findings, made only with the switch on (a server without it keeps exactly its tables)
     if (opts.onchain === true) {
@@ -623,6 +632,59 @@ export class Store {
     const cols = ONCHAIN_COLS.split(", ");
     const values = cols.map((c) => row[c as keyof OnchainRow] ?? null) as Array<string | number | null>;
     return Number(this.db.prepare(`INSERT OR IGNORE INTO onchain_checks (${ONCHAIN_COLS}) VALUES (${cols.map(() => "?").join(", ")})`).run(...values).changes) > 0;
+  }
+
+  // ---------------------------------------------------------------- usage counts (STATS_KEY, usage.ts)
+
+  /** Adds to the day counters, in one transaction: a day, a kind and how many, nothing else. */
+  addStatDays(rows: Array<{ day: string; kind: string; n: number }>): void {
+    const add = this.db.prepare("INSERT INTO stat_days (day, kind, n) VALUES (?, ?, ?) ON CONFLICT (day, kind) DO UPDATE SET n = n + excluded.n");
+    this.transaction(() => {
+      for (const r of rows) add.run(r.day, r.kind, r.n);
+    });
+  }
+
+  /** The day counters from `from` (a day) on. */
+  statDays(from: string): Array<{ day: string; kind: string; n: number }> {
+    const rows = this.db.prepare("SELECT day, kind, n FROM stat_days WHERE day >= ?").all(from) as Array<{ day: string; kind: string; n: number | bigint }>;
+    return rows.map((r) => ({ day: r.day, kind: r.kind, n: Number(r.n) }));
+  }
+
+  /**
+   * What the server stores anyway, counted per UTC day, read only: the records started each day (`groups.created_at`)
+   * by how (a tab's genesis says it is one; a used create code names its group; MEMBER_GROUPS keeps the groups people
+   * started themselves; any other was made with the create key), and the entries and joins written each day (an event's
+   * `ts`, which is when it was signed: within minutes of when it was stored). A record's first entry, its genesis, is an
+   * entry too. Counts only: no row says which group.
+   */
+  usageByDay(): {
+    started: Array<{ day: string; how: "key" | "code" | "member" | "tab"; n: number }>;
+    written: Array<{ day: string; entries: number; joins: number }>;
+  } {
+    const own = this.db.prepare("SELECT 1 AS one FROM sqlite_master WHERE type = 'table' AND name = 'group_starts'").get() !== undefined;
+    const started = this.db
+      .prepare(
+        `SELECT substr(g.created_at, 1, 10) AS day,
+           CASE WHEN json_extract(e.json, '$.body.tab') IS NOT NULL THEN 'tab'
+                WHEN g.id IN (SELECT used_group FROM create_codes WHERE used_group IS NOT NULL) THEN 'code'
+                ${own ? "WHEN g.id IN (SELECT group_id FROM group_starts) THEN 'member'" : ""}
+                ELSE 'key' END AS how,
+           COUNT(*) AS n
+         FROM groups g JOIN events e ON e.group_id = g.id AND e.seq = 1
+         GROUP BY day, how`,
+      )
+      .all() as Array<{ day: string; how: "key" | "code" | "member" | "tab"; n: number | bigint }>;
+    const written = this.db
+      .prepare(
+        `SELECT day, COUNT(*) AS entries, SUM(type = 'join') AS joins
+         FROM (SELECT substr(json_extract(json, '$.ts'), 1, 10) AS day, json_extract(json, '$.type') AS type FROM events)
+         GROUP BY day`,
+      )
+      .all() as Array<{ day: string; entries: number | bigint; joins: number | bigint }>;
+    return {
+      started: started.map((r) => ({ day: r.day, how: r.how, n: Number(r.n) })),
+      written: written.map((r) => ({ day: r.day, entries: Number(r.entries), joins: Number(r.joins) })),
+    };
   }
 
   groupExists(group: string): boolean {

@@ -646,10 +646,11 @@ session_groups (key, group_id, PRIMARY KEY (key, group_id))
 create_codes   (code_hash PRIMARY KEY, label, created_at, used_at, used_group)
 ```
 
-Switches add their own tables (`MEMBER_TABS`, `MEMBER_GROUPS`, `CHAIN_LOOKUP`), market rates are kept in `rate_days`, and ticks and
-notifications each have their own file beside this one. Events are inserted and never touched again: the only `UPDATE` in
-this file marks a create code as used, the only `DELETE` drops a day's rates that turned out wrong (and `onchain_checks`
-keeps only the newest finding per payment). An append runs
+Switches add their own tables (`MEMBER_TABS`, `MEMBER_GROUPS`, `CHAIN_LOOKUP`, and `STATS_KEY`'s `stat_days`), market
+rates are kept in `rate_days`, and ticks and notifications each have their own file beside this one. Events are inserted
+and never touched again: the only `UPDATE`s in this file mark a create code as used and add to a day's usage count, the
+only `DELETE` drops a day's rates that turned out wrong (and `onchain_checks` keeps only the newest finding per
+payment). An append runs
 under a per-group lock: `applyEvent` on the cached state first, then the insert in one SQLite transaction. Imports and amends
 write all their events or none. At boot the session index is rebuilt from the events. If a stored event no longer
 verifies (someone edited the database), the group is marked broken: reads are still served so the phones can show
@@ -668,10 +669,12 @@ HTTP routes:
 | `POST /api/link-info` | Bearer seed | `{label, expires}` of a link, only with `LINK_REUSE` |
 | `/api/g/<group>/push`, `/ticks`, `/my-tabs`, `/my-invites`, `/onchain`, `/continued` | `x-view-key` (ticks, my-tabs and my-invites: a device token too; a new device for notifications: the person's own proof) | notifications, synced ticks, a person's tabs, the groups that added a person by their passkey (`MEMBER_GROUPS` with `TICK_SYNC`), payments found on chain, a closed tab started fresh ([DESIGN.md](DESIGN.md)) |
 | `/mcp/<seed>` or `/mcp` + Bearer | the seed | the connector |
+| `GET /api/stats`, the page `/stats#<key>` | `x-stats-key` | only with `STATS_KEY` (else 404): usage counts for the last 30 days and the totals, never anything about one group but the showcase ones |
 
 Secrets are compared as `sha256` digests with `timingSafeEqual`. Logs carry a route name, status and timing, never a
-path, key or body. Every response of the app carries a Content-Security-Policy header (the few refusals the listener
-sends before the app, such as 405, 400 or 413, carry only the basic headers).
+path, key or body. With `STATS_KEY` set, the server also counts page opens per day: no IP, no device, no group except
+the showcase ones (`src/server/usage.ts`). Every response of the app carries a Content-Security-Policy header (the few
+refusals the listener sends before the app, such as 405, 400 or 413, carry only the basic headers).
 
 Limits (`src/server/limits.ts`, `src/core/chain.ts`, `src/core/money.ts`):
 

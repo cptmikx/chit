@@ -15,9 +15,9 @@ dashboard ◀── all events ── re-verifies every signature and the chain 
 ## Principles, most important first
 
 1. **Nothing in the record is rewritten.** Append-only events: an event row is never updated or deleted (in the record's
-   database the only UPDATE marks a create code as used, in `create_codes`); and every browser that opens the dashboard keeps its own copy
-   of the full chain where the browser allows it (and can download it). That copy is best effort: keep a backup of the
-   server's database too.
+   database the only UPDATEs mark a create code as used, in `create_codes`, and add to a day's usage count, in
+   `stat_days`); and every browser that opens the dashboard keeps its own copy of the full chain where the browser
+   allows it (and can download it). That copy is best effort: keep a backup of the server's database too.
 2. **No balance changes without an appended record.** Balances are never stored: they are computed from the events,
    on the server and again in each browser. (A total shown in one currency also uses market rate tables for entries
    with no rate of their own; those tables are not part of the record.)
@@ -502,7 +502,9 @@ a member may still start a group with `MEMBER_GROUPS` or a tab with `MEMBER_TABS
 rates at all: no automatic rate, and no view at a market rate beyond days a phone kept from before), `AUTO_RATE` (`off`: a new entry in another currency is
 saved with no rate, as before; default on; a preference, not a rollout gate: an automatic rate is an ordinary fx item),
 `VAPID_PRIVATE_KEY` (phone notifications, see "Notifications" below: the base64url P-256 private key from
-`scripts/vapid-keys.ts`; unset: notifications are off everywhere and the page shows nothing about them).
+`scripts/vapid-keys.ts`; unset: notifications are off everywhere and the page shows nothing about them), `STATS_KEY` and
+`STATS_SHOWCASE` (usage counts, "Usage counts" below: with the key set, the server counts page opens per day, no IP, no
+device, no group except the showcase ones; unset, nothing is counted).
 
 **Market rates** (`src/server/rates.ts`): one USD-based table per calendar day from the dated public source
 (`cdn.jsdelivr.net/npm/@fawazahmed0/currency-api@<day>/v1/currencies/usd.min.json`, its mirror
@@ -635,7 +637,8 @@ HTTP:
 | `POST /api/groups` | header `x-create-key`, or `x-create-code` (an unused create code, used up by this); with `MEMBER_TABS`, a tab's genesis needs neither ("Tabs" below), nor, with `MEMBER_GROUPS`, a group started by someone in a group here | body `{event: genesis, view_key, once?, link?}` (`once`: a member tab only when there is none with that friend, else 409 `have_tab`; `link: true` with `TICK_SYNC`: the answer also brings `device`); checks `origin === PUBLIC_ORIGIN`, sha256(view_key) = `view_hash`, ts within 10 min of now, group id unused (`/^[A-Za-z0-9_-]{16,32}$/`; for a tab started without a key, said only after the passkey may start one) -> `{group, head}`; at most 20 new groups an hour on the server; with `MAIN_CURRENCY_WRITES` off, a genesis carrying `main_currency` is refused (400, nothing made); with `MEMBER_GROUPS` off, so is one carrying `invites` |
 | `POST /api/create-codes` | header `x-create-key` | body `{label?}` (label at most 80 chars) -> `{code, link, label, created}`: a single-use code (24 random bytes) and its link `PUBLIC_ORIGIN/new#code=<code>`; the code is shown only here and stored only as a hash |
 | `GET /api/create-codes` | header `x-create-key` | `{codes: [{label, created, used, group}]}` (never a code) |
-| `GET /api/g/:g/events?after=N` | header `x-view-key` | `{events: SignedEvent[], head, more}`: at most 500 events after seq N, and about 1 MB (always at least one); while `more` is true, ask again with `after` = the last event's seq |
+| `GET /api/g/:g/events?after=N` | header `x-view-key` | `{events: SignedEvent[], head, more}`: at most 500 events after seq N, and about 1 MB (always at least one); while `more` is true, ask again with `after` = the last event's seq. `x-chit-open: new` or `seen`: the page that sends it is opening ("Usage counts" below) |
+| `GET /api/stats` | header `x-stats-key` | only with `STATS_KEY` (else 404, as any unknown path; a wrong or missing key: 401 `unauthorized`, as the create-code routes) -> `{days: [{day, opens, showcase_opens, showcase_new, by_key, by_code, by_member, tabs, joins, entries}] (the last 30 UTC days, oldest first), totals: {groups, tabs, members, entries}, showcase}` ("Usage counts" below) |
 | `POST /api/g/:g/events` | header `x-view-key` | body `{event, link_proof?, link?}` (`link: true`, only read with `TICK_SYNC`: the answer also brings `device: {member, token, ticks, rev}`, the signer's device token, above; a fully signed event from the dashboard; ts within 10 min of now; `link_proof`, 86 b64url characters, only with a `delegate` that adds the person's link from another group, and only read with `LINK_REUSE` on). Appends, or 409 `{error:"stale", head}` when its seq is already taken (a wrong `prev` is 400 `bad_prev`); 400 `{error, code}` on a ChainError, or `full` when the group has no room for it; 429 past 60 accepted writes an hour per group and actor |
 | `GET /api/config` | none | `{said_by, link_reuse, main_currency, archive?, request?, pay_to?, chain_lookup?, tick_sync?, tabs?, member_tabs?, member_groups?, auto_rate, market, push_key?}`: the rollout switches (those with `?` only while on; `member_tabs`, true or false, comes with `tabs`), whether new entries get the automatic rate (`AUTO_RATE` on and market rates on), whether the server has market rates at all (`MARKET_RATES`; the page asks for no day's table when it has none), and `push_key`, the VAPID public key, only when notifications are on |
 | `POST /api/g/:g/push` | header `x-view-key` | only with `VAPID_PRIVATE_KEY` (else 404): body `{member, endpoint, keys: {p256dh, auth}, mode: "all" \| "balance"}` -> 201 `{on, mode, member}`; a new device (or another member on it) needs that member's own proof: `x-tick-token` of a device linked for them, or `challenge` and `sig` in the body (a passkey proof, from `POST /api/g/:g/push/challenge`), else 401 `prove`; the member must have joined and not be removed; the endpoint must pass the push-host allowlist; one row per group and device: an existing row changes (member, mode) only with that subscription's own `p256dh` and `auth`, else 409; never removes or takes over another device: past 10 devices per member or 60 per group a new one is refused (409, a sentence for the card); 30 calls an hour per member and group (429); push storage busy: 503 |
@@ -651,6 +654,7 @@ HTTP:
 | `GET /api/g/:g/my-tabs`, `GET /api/g/:g/continued` | header `x-view-key` (my-tabs also `x-tick-token`) | see "Tabs" below |
 | `POST /mcp/:seed` and `/mcp` + `Authorization: Bearer <seed>` | the seed | the MCP endpoint for that session's member (stateless: GET and DELETE answer 405) |
 | `GET /`, `/new`, `/tab`, `/g/:g`, `/join/:g` | none | `web/index.html` (the app reads keys from the URL fragment, which never reaches the server) |
+| `GET /stats` | none (the stats key is in the fragment) | only with `STATS_KEY` (else 404): `web/index.html`, the usage counts' page |
 | `GET /app.js`, `/app.css`, `/notify.css`, `/sw.js` | none | `web/dist/app.js`, `web/app.css`, `web/notify.css` (the Notify me card), `web/sw.js` (the service worker: caches the page shell, never `/api` or `/mcp`; shows phone notifications) |
 | `GET /icon.svg`, `/apple-touch-icon.png`, `/icon-512.png`, `/manifest.webmanifest` | none | the icons and the web manifest, cached for a day; `/favicon.ico` redirects (302) to `/icon.svg` |
 
@@ -1711,3 +1715,55 @@ that throws), `test/push.test.ts` (told once, worded as a match or as the payer'
 amount or one not found; nothing with the switch off), and e2e step u (the server against a fake JSON-RPC node over
 `node:http`: Ben pays Ana in USDC on Base from the sheet; Ana's card goes "on Base · seen", then "on Base ✓", worded
 "A matching transfer" since Ben listed no wallet).
+
+## Usage counts (`STATS_KEY`; added Dec 2026)
+
+Whoever runs a server wants to see that it is used: how many groups, how many people come back, whether the sample
+group is opened. The code must never learn who did anything, so the server counts one thing on purpose, page opens, as
+one integer per UTC day and kind, and works everything else out when asked, from what it stores anyway. Off by
+default: without `STATS_KEY`, `GET /api/stats` and `/stats` are 404 like any unknown path, no table is made and nothing
+is counted.
+
+**The key.** `STATS_KEY`, 32+ characters, not the `CREATE_KEY` (the server refuses to start with either wrong). It is
+read only by `GET /api/stats` (`x-stats-key`, compared in constant time; wrong or missing: the create-code routes' 401),
+so it reads counts and nothing else. The page `/stats#<key>` keeps it in the fragment: it never reaches the server's
+logs, a proxy's or a Referer (the page also has `referrer-policy: no-referrer`).
+
+**Page opens** (`src/server/usage.ts`). Kinds: `opens` (a group's or a tab's page opened, all of them together),
+`showcase_opens` (the groups `STATS_SHOWCASE` names, together) and `showcase_new` (those, on a device that had no copy
+of the group yet: this browser's list of groups had none). Stored in `stat_days(day, kind, n, PRIMARY KEY(day, kind))`
+and nothing else: no IP, user agent, group id, member, key or time of day. Which request is a page open: the page says
+so in its first read of the record, `x-chit-open: new | seen` on the first `GET /api/g/:g/events` of
+`GroupData.loadAll` when `app.ts` mounts a group's page (`opening`; a page opened offline says it with the first read
+that gets through). That read is the one the server sees once per page open: the HTML comes from the service worker's
+copy on a weak signal, and is always `/` to the server (the worker asks for the one shell); a page reads the record from
+seq 0 on every load, and so does the start page for every group it lists, and the page pulls again on focus and on
+every return, so neither "a read" nor "a read from 0" is a page open. Later pulls, the start page, the create and join
+pages and a wrong view key send nothing or count nothing. The header holds one bit about the device and nothing that
+names it; with the key unset the server never reads it.
+
+**Never slows a page.** A count goes into memory (`Usage.opened`, which never throws) and is written at most once a
+minute and at a stop, in one transaction (`Store.addStatDays`: an upsert that only adds). A write that fails is logged
+once (`route: "stats"`, the error's name only) and kept for the next; meanwhile the answer adds what waits. A crash can
+lose up to a minute of opens.
+
+**Worked out when read** (`Store.usageByDay`, read only, no new tracking): records started per day by
+`groups.created_at` and how, from the record's first entry and the existing tables: a genesis with `tab` is a tab
+(however it was started: a member with `MEMBER_TABS`, or the create key or a code; that split is merged), else a
+`create_codes.used_group` is a code, else a `group_starts` row is a member's own start (`MEMBER_GROUPS`), else it was the
+create key; joins (`join` events) and entries (every event, the genesis too) per day by their `ts`, which is when they
+were signed. Totals: groups, tabs, members (each record's starter plus every join: someone in three groups counts three
+times, a removed member stays counted) and entries. The answer is the last 30 days, zeros filled in, the totals and how
+many showcase groups there are; never a group id, a name, a member, an amount or a label.
+
+**Page** (`web/usage.ts`): the app's own shell and styles, no outside request, not registered with the service worker
+and never kept by it (its `PAGE` does not match `/stats`). Four tiles (groups, tabs, members, entries), then a card a
+series for the last 30 days, a column a day (the start page's columns; a finger or the arrow keys read a day out): the
+showcase groups opened (with how many were new), pages opened, groups and tabs started (the split by how under it),
+joins, entries; then one line on what is counted and what never is. A wrong key, or a server without one: "This key
+doesn't open the counts".
+
+**Tests:** `test/usage.test.ts` (off: 404 like any unknown path, no table; the key: refused like the create-code routes,
+opens nothing else; opens on the right UTC day, the showcase line, reads that count nothing, written once, kept across a
+restart; the counts worked out from seeded groups of each kind, joins and entries; the answer holds no id, name, person,
+amount or label; a failing write logged once and kept).

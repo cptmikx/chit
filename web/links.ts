@@ -17,6 +17,8 @@ export type Route =
   /** /new#name=Rio%20Carnival&with=Ben&with=Cy&link=…: start a group with these people (chit_start_group,
    * MEMBER_GROUPS); `link`: the connector link that asked, by its public key */
   | { kind: "startGroup"; name: string; with: string[]; link?: string }
+  /** /stats#<STATS_KEY>: the server's usage counts, for whoever runs it (the key only reads counts) */
+  | { kind: "stats"; key: string }
   | { kind: "broken"; message: string }
   | { kind: "notfound" };
 
@@ -43,6 +45,7 @@ export function parseRoute(pathname: string, hash: string): Route {
     if (/^name=/.test(raw)) return startGroupRoute(raw);
     return { kind: "new", createKey: frag };
   }
+  if (path === "/stats") return { kind: "stats", key: frag };
   if (path === "/tab") {
     const raw = hash.startsWith("#") ? hash.slice(1) : hash;
     const w = /(?:^|&)with=([^&]*)/.exec(raw);

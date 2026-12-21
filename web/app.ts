@@ -11,6 +11,7 @@ import { renderNamedJoin } from "./join-named.ts";
 import { mountDashboard } from "./dashboard.ts";
 import { renderStartTab } from "./tab.ts";
 import { renderStartGroup } from "./group-start.ts";
+import { renderUsage } from "./usage.ts";
 
 async function boot(root: HTMLElement): Promise<void> {
   const r = parseRoute(location.pathname, location.hash);
@@ -33,6 +34,9 @@ async function boot(root: HTMLElement): Promise<void> {
     case "startGroup":
       await renderStartGroup(root, r);
       return;
+    case "stats":
+      await renderUsage(root, r.key);
+      return;
     case "group": {
       let viewKey = r.viewKey;
       if (!viewKey) {
@@ -47,7 +51,9 @@ async function boot(root: HTMLElement): Promise<void> {
         messageView(root, "This browser can't check the group", ED25519_MISSING);
         return;
       }
-      await mountDashboard(root, { data: new GroupData(r.group, viewKey) });
+      const data = new GroupData(r.group, viewKey);
+      data.opening = true; // the one read that may be counted as a page open (STATS_KEY), never by whom
+      await mountDashboard(root, { data });
       return;
     }
     case "broken":
@@ -63,8 +69,8 @@ const root = document.getElementById("app") ?? document.body.appendChild(h("main
 // Pasting another Chit link into this tab only changes the fragment: start over with it.
 window.addEventListener("hashchange", () => location.reload());
 // Offline: a service worker keeps the app's own files so the page opens with no network (the records are already
-// kept on this phone). Failing to register changes nothing else.
-if ("serviceWorker" in navigator) navigator.serviceWorker.register("/sw.js").catch(() => undefined);
+// kept on this phone). Failing to register changes nothing else. Not from the usage counts' page: it is nobody's app.
+if ("serviceWorker" in navigator && location.pathname !== "/stats") navigator.serviceWorker.register("/sw.js").catch(() => undefined);
 boot(root).catch((err: unknown) => {
   replaceKids(root);
   messageView(root, "Something went wrong", err instanceof Error ? err.message : String(err), true);

@@ -121,6 +121,29 @@ server publishes it itself at `/api/config` as `push_key`.)
   checks every signature (Ed25519) in the browser. On top of that, iPhones get notifications only from Chit added to the
   Home Screen; the card shows how. (Apple's own minimum for Web Push, iOS 16.4, is below what Chit needs anyway.)
 
+## Usage counts (optional)
+
+| name | what |
+|---|---|
+| `STATS_KEY` | a secret of 32+ characters, not the `CREATE_KEY`. It opens one page, `https://<your host>/stats#<STATS_KEY>`, and `GET /api/stats` (header `x-stats-key`): how much the server is used, never by whom. It creates and reads nothing else. Set, the server counts page opens, one number a day for all groups and tabs together, in a table of its own (`stat_days`, in the record's file; an older version ignores it): no IP, no device, no group except the showcase ones, no time of day. The rest of the page is worked out from what the server keeps anyway: groups and tabs started each day and how (the create key, a create code, a member with `MEMBER_GROUPS`, tabs), joins, entries, and the totals. Unset: both answer 404 and nothing is counted. |
+| `STATS_SHOWCASE` | group ids, comma-separated (the part after `/g/` in a dashboard link), for groups you show in public, such as a sample group: their page opens are counted on a line of their own too, all of them together, and so are those on a device that hadn't opened one before (a private window, or a browser whose data was cleared, is new each time). A plain setting, not a secret. Only with `STATS_KEY`. |
+
+Make the key and hand it over on stdin, so it is never an argument:
+
+```sh
+STATS_KEY=$(openssl rand -hex 32)
+[ -n "$STATS_KEY" ] && printf 'STATS_KEY=%s\n' "$STATS_KEY" | fly secrets import -a <name> --stage
+```
+
+(With a `.env`: `echo "STATS_KEY=$(openssl rand -hex 32)" >> .env`, then restart.) Save it in the password manager. The
+key in `/stats#<STATS_KEY>` stays after the `#`, which the browser never sends: the page sends it only as a header. From
+a terminal, with the key on stdin too: `printf 'x-stats-key: %s\n' "$STATS_KEY" | curl -s -H @- https://<your host>/api/stats`.
+
+- A page open is a group's or a tab's page opening in a browser. Its later refreshes, the start page and a wrong link
+  count nothing.
+- Days are UTC. Page opens count from the day the key was set; the rest goes back to the first group. Counts wait in
+  memory for up to a minute before they are written, so a crash can lose that minute.
+
 ## Fly.io (the tested path)
 
 1. Install the Fly command line (<https://fly.io/docs/flyctl/install/>), then `fly auth login`. The person signs up and
@@ -139,6 +162,7 @@ server publishes it itself at `/api/config` as `push_key`.)
    Save it in the person's password manager now (macOS: `printf %s "$CREATE_KEY" | pbcopy`): Fly never shows it again, and
    the commands below read it from `$CREATE_KEY`.
    Optional, phone notifications: `node scripts/vapid-keys.ts new | fly secrets import -a <name> --stage`.
+   Optional, usage counts: `STATS_KEY` the same way ("Usage counts" above).
 6. `fly deploy -a <name> --ha=false --yes`. One machine only: the database is a single file on one volume.
    Keep `auto_stop_machines = "stop"` (not `"suspend"`).
 7. Check: `curl https://<name>.fly.dev/health` answers `{"ok":true}`.

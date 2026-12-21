@@ -77,14 +77,18 @@ function asHead(v: unknown): Head | null {
   return null;
 }
 
+/** A page that is opening says so in its first read of the record: on a device that had no copy of the group yet
+ * ("new") or one that had ("seen"). With STATS_KEY the server counts it, one per day, never by whom (src/server/usage.ts). */
+export type Opening = "new" | "seen";
+
 /**
  * ONE page of events after `after` (the server sends at most a few hundred at a time). `more` = more follow: ask
  * again from the last event's seq. Callers that want everything follow the pages (GroupData does, verifying each).
  */
-export async function getEvents(group: string, viewKey: string, after: number): Promise<{ events: SignedEvent[]; head: Head | null; more: boolean }> {
+export async function getEvents(group: string, viewKey: string, after: number, open?: Opening): Promise<{ events: SignedEvent[]; head: Head | null; more: boolean }> {
   const body = await call(
     `/api/g/${encodeURIComponent(group)}/events?after=${after}`,
-    { method: "GET", headers: { "x-view-key": viewKey } },
+    { method: "GET", headers: { "x-view-key": viewKey, ...(open ? { "x-chit-open": open } : {}) } },
     "load the group",
   );
   return { events: asEvents(body.events), head: asHead(body.head), more: body.more === true };
@@ -131,6 +135,37 @@ export async function getConfig(): Promise<{ said_by: boolean; link_reuse: boole
   } catch {
     return off;
   }
+}
+
+/** One UTC day of the usage counts (STATS_KEY; src/server/usage.ts UsageDay). */
+export interface UsageDay {
+  day: string;
+  opens: number;
+  showcase_opens: number;
+  showcase_new: number;
+  by_key: number;
+  by_code: number;
+  by_member: number;
+  tabs: number;
+  joins: number;
+  entries: number;
+}
+
+export interface Usage {
+  days: UsageDay[];
+  totals: { groups: number; tabs: number; members: number; entries: number };
+  showcase: number;
+}
+
+/** The usage counts, with the key from /stats#<key>. "refused": the key doesn't open them (or the server counts
+ * nothing); throws when the server can't be reached or sends something else. */
+export async function getUsage(key: string): Promise<Usage | "refused"> {
+  const res = await fetch("/api/stats", { cache: "no-store", headers: { "x-stats-key": key } }).catch(() => null);
+  if (!res) throw new ApiError(0, "Could not reach the server. Check your connection and try again.");
+  if (res.status === 401 || res.status === 404) return "refused";
+  const b = (await res.json().catch(() => null)) as Usage | null;
+  if (res.ok && b && Array.isArray(b.days) && b.totals && typeof b.totals === "object") return b;
+  throw new ApiError(res.status, `The server had a problem (${res.status}). Try again in a moment.`);
 }
 
 /** What the Chit server found on chain for a crypto payment (CHAIN_LOOKUP; src/server/onchain.ts rowView). */
