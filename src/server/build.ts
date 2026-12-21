@@ -1182,7 +1182,7 @@ function keptFx(
 
 /**
  * An expense body from the tool input. With `replaces`, what is left out is kept from the replaced entry: desc,
- * currency, date, time, end_date, tz, kind, place, note, paid_by, its looked-up rate (a rate from what was charged or
+ * currency, date, time, end_date, tz, kind, place, note, imported, paid_by, its looked-up rate (a rate from what was charged or
  * from cash only when the same people paid the same amounts), its total (also under a new split or new items that
  * send none; a total that changes without being given needs a look), and its split (when the total is unchanged; a
  * new total re-splits a split the equal split wrote among the same people, anything else needs a split).
@@ -1360,7 +1360,8 @@ export function buildExpense(state: State, actor: MemberId, args: ExpenseArgs, n
   const note = noteOf(args.note !== undefined ? args.note : old?.note, when.leftovers);
   if (note) body.note = note;
   if (n !== undefined) body.replaces = n;
-  const imported = importedOf(args.imported);
+  // a correction keeps where the entry came from (imported history stays imported, as on the dashboard)
+  const imported = args.imported !== undefined ? importedOf(args.imported) : old?.imported;
   if (imported) body.imported = imported;
   if (voice.said_by) body.said_by = voice.said_by;
   const done = auto && autoApplies(args, old, cur, when.date) ? applyAuto(state, body, total, when.today, auto, notes, args.pin_rate ? `#${n}` : undefined) : undefined;
@@ -1378,7 +1379,7 @@ function autoApplies(args: { fx?: FxArg[]; pin_rate?: boolean }, old: { currency
   if (args.pin_rate) return args.fx === undefined;
   if (!old) return args.fx === undefined || args.fx.length === 0;
   if (args.fx !== undefined) return false;
-  // imported history never gets one, also through a correction (which, as before this rule, does not keep `imported`)
+  // imported history never gets one, also through a correction
   if (old.imported !== undefined) return false;
   // a new currency, or an automatic rate of another day than the entry's (the date moved): looked up afresh
   return cur !== old.currency || !!old.fx?.some((f) => isAutoRate(f) && autoRateDay(f) !== date);
@@ -1426,7 +1427,7 @@ export interface PaymentArgs {
 
 /**
  * A payment body from the tool input. With `replaces`, what is left out is kept from the replaced payment: from, to,
- * currency, amount (same currency), date, time, note, its looked-up rate (one from what was charged or from cash
+ * currency, amount (same currency), date, time, note, imported, its looked-up rate (one from what was charged or from cash
  * only when the amount is unchanged).
  */
 export function buildPayment(state: State, actor: MemberId, args: PaymentArgs, nowMs: number, auto?: AutoRates, viaOn = false): Built<PaymentBody> {
@@ -1469,7 +1470,7 @@ export function buildPayment(state: State, actor: MemberId, args: PaymentArgs, n
   const note = noteOf(args.note !== undefined ? args.note : old?.note, when.leftovers);
   if (note) body.note = note;
   if (n !== undefined) body.replaces = n;
-  const imported = importedOf(args.imported);
+  const imported = args.imported !== undefined ? importedOf(args.imported) : old?.imported;
   if (imported) body.imported = imported;
   if (voice.said_by) body.said_by = voice.said_by;
   const via = viaFor(state, to, args, old, viaOn, notes);
