@@ -228,6 +228,13 @@ test("ranges: a shorter one is offered only when it says something else than all
   const tomorrow = spendOf([{ id: "g", rows: [row("2026-11-07"), row("2026-12-20")] }], "30d", today)!;
   assert.deepEqual([tomorrow.from, tomorrow.to, tomorrow.days, tomorrow.buckets.length], ["2026-11-21", "2026-12-20", 30, 30], "still 30 days, one later");
   assert.equal(tomorrow.share, 100, "tomorrow's entry is in the 30 days, the one from November is not");
+  // 12 months stay 12 calendar months when tomorrow is a new month
+  const spring = spendOf([{ id: "g", rows: [row("2023-03-15"), row("2023-06-01"), row("2024-04-01")] }], "12m", "2024-03-31")!;
+  assert.deepEqual([spring.from, spring.to, spring.share], ["2023-05-01", "2024-04-01", 200], "June and tomorrow are in, March is not");
+  // tomorrow only paid for others: the ranges offered are the ones the card can show
+  const paidOnly: Row = ["2026-12-20", "food", 0, 500, 0];
+  const offered = rangesFor([row("2026-11-01"), row("2026-11-20"), paidOnly], today);
+  for (const r of offered) assert.ok(spendOf([{ id: "g", rows: [row("2026-11-01"), row("2026-11-20"), paidOnly] }], r, today), `${r} is offered, so it shows something`);
   // a typo far ahead stays out of the short ranges: they never stretch past tomorrow
   assert.deepEqual(rangesFor([row("2026-12-18"), row("2027-06-01")], today), ["30d", "12m", "all"]);
   assert.equal(spendOf([{ id: "g", rows: [row("2026-12-18"), row("2027-06-01")] }], "30d", today)!.to, today);

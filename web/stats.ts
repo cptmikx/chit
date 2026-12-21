@@ -380,8 +380,8 @@ const reach = (days: Day[], today: Day): Day => {
 
 function rangeOf(range: RangeId, oldest: Day, newest: Day, today: Day, end: Day = today): { from: Day; to: Day } {
   if (range === "all") return { from: oldest, to: newest };
-  const [y, m] = today.split("-").map(Number) as [number, number];
-  const from = range === "30d" ? addDays(end, -29) : end > today ? addDays(dayOf(utc(y, m - 12)), 1) : dayOf(utc(y, m - 12));
+  const [y, m] = end.split("-").map(Number) as [number, number];
+  const from = range === "30d" ? addDays(end, -29) : dayOf(utc(y, m - 12));
   return { from: oldest > from ? oldest : from, to: end };
 }
 
@@ -390,7 +390,7 @@ export function rangesFor(rows: Row[], today: Day): RangeId[] {
   const spent = rows.filter((r) => r[2] > 0).map((r) => r[0]);
   const out: RangeId[] = [];
   for (const id of ["30d", "12m"] as const) {
-    const { from, to } = rangeOf(id, "0001-01-01", today, today, reach(spent, today));
+    const { from, to } = rangeOf(id, "0001-01-01", today, today, reach(rows.map((r) => r[0]), today)); // as spendOf: every row
     const inside = spent.filter((d) => d >= from && d <= to).length;
     if (inside && inside < spent.length) out.push(id);
   }
