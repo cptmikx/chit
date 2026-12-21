@@ -106,7 +106,9 @@ async function boot(
     t?: number;
   } = {},
 ): Promise<Env> {
-  const clock = { t: options.t ?? Date.now() };
+  // noon UTC today, not the real now: a test that moves the clock a few minutes on never crosses midnight (it did, at
+  // 23:58 UTC: the day changed between a preview and its confirmation)
+  const clock = { t: options.t ?? Date.parse(`${new Date().toISOString().slice(0, 10)}T12:00:00Z`) };
   const logs: Array<Record<string, unknown>> = [];
   const db = options.dbPath ?? dbPath();
   const running = await startServer({
