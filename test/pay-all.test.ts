@@ -81,8 +81,8 @@ test("what is ticked: none yet and the earlier list are; other ways are not unti
   // ...even when its new ways are one of her own lists, or none at all: a box ticked by hand needs ticking again
   const back = [place("Lake weekend", [revolut], { at: "2026-12-11T10:00:00Z" }), place("Flat", [], { at: "2026-12-11T10:00:00Z" })];
   const hand = new Map([["Lake weekend", by(true, places[0]!)], ["Flat", by(true, places[1]!)]]);
-  assert.deepEqual(picksFor(back, [iban, revolut], [start, []], hand).map((p) => [p.kind, p.ticked]), [["before", false], ["before", false]]);
-  assert.deepEqual(picksFor(back, [iban, revolut], [start, []], new Map()).map((p) => p.ticked), [true, true], "the same places with no box ticked by hand: ticked as hers");
+  assert.deepEqual(picksFor(back, [iban, revolut], [start, []], hand).map((p) => [p.kind, p.ticked]), [["before", false], ["other", false]]);
+  assert.deepEqual(picksFor(back, [iban, revolut], [start, []], new Map()).map((p) => p.ticked), [true, false], "no box ticked by hand: her own list is ticked; the emptied one isn't, though she saved an empty list once");
   // unticked by hand stays unticked, whatever happens there since; a closed one can't be ticked
   picks = picksFor(places, draft, [start], new Map([["Flat", by(false, places[1]!)], ["Old trip", by(true, places[3]!)]]));
   assert.deepEqual(picks.map((p) => p.ticked), [false, false, true, false]);
@@ -114,6 +114,24 @@ test("a list cleared on purpose counts: the form starts from it when it is the l
   assert.deepEqual(picks.map((p) => [p.kind, p.ticked]), [["before", true], ["other", false], ["none", true]]);
   assert.equal(pickLine(picks[1]!), "Flat has none now: you cleared them there.");
   assert.equal(pickLine(picksFor([places[1]!], [], [[]], new Map())[0]!), "None there now.");
+});
+
+test("an emptied list is never one of her own for ticking: a way added to a form that started empty leaves the places she cleared unticked", () => {
+  const places = [
+    place("Lake weekend", [iban], { at: "2026-12-01T10:00:00Z" }),
+    place("Flat", [], { at: "2026-12-10T10:00:00Z" }),
+    place("Dana", [], { tab: true }),
+  ];
+  const start = startWays(places);
+  assert.deepEqual(start, [], "Flat was emptied last: the form starts empty");
+  // a way added: Flat (cleared on purpose) isn't ticked, Dana (never set) is, Lake weekend (other ways) isn't
+  const picks = picksFor(places, [revolut], [start], new Map());
+  assert.deepEqual(picks.map((p) => [p.place.name, p.kind, p.ticked]), [["Lake weekend", "other", false], ["Flat", "other", false], ["Dana", "none", true]]);
+  assert.equal(pickLine(picks[1]!), "Flat has none now: you cleared them there.");
+  // an empty list saved from the form since (cleared everywhere), then a way added: the cleared places stay unticked
+  assert.deepEqual(picksFor(places, [revolut], [[iban], []], new Map()).map((p) => [p.kind, p.ticked]), [["before", true], ["other", false], ["none", true]]);
+  // ticked by hand, it is saved there
+  assert.deepEqual(picksFor(places, [revolut], [start], new Map([["Flat", { on: true, ways: [] }]])).map((p) => p.ticked), [false, true, true]);
 });
 
 test("two of the same name are told apart: who else is in a group, else when its last entry was", () => {

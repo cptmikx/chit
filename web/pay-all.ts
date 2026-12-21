@@ -60,7 +60,8 @@ export function startWays(places: readonly Place[]): PayWay[] {
  * - out: can't be saved there (said why)
  * - none: never set there: ticked (once the form has some)
  * - same: has the form's list already: nothing to sign
- * - before: has one of the person's own lists (the one the form started from, or one saved from it since): ticked
+ * - before: has one of the person's own lists (the one the form started from, or one saved from it since): ticked;
+ *   never an empty one (emptied on purpose, it isn't filled unasked)
  * - other: has another list now (an emptied one too): left unticked, "replace" ticks it
  */
 export type Kind = "out" | "same" | "none" | "before" | "other";
@@ -80,12 +81,13 @@ export interface Chosen {
 }
 
 /** Each place against the list in the form (`draft`), the person's own lists (`mine`: the one the form started from,
- * and each saved from it since, so a place a save missed is still theirs to retry), and the boxes the person ticked or
- * unticked by hand (`chosen`, by group): unticked stays so; ticked holds only while the place has the ways it had then
- * (other ways since, whatever they are: unticked until ticked again, never overwritten unseen). */
+ * and each saved from it since, so a place a save missed is still theirs to retry; an empty one never counts: a place
+ * emptied on purpose is ticked only by hand), and the boxes the person ticked or unticked by hand (`chosen`, by
+ * group): unticked stays so; ticked holds only while the place has the ways it had then (other ways since, whatever
+ * they are: unticked until ticked again, never overwritten unseen). */
 export function picksFor(places: readonly Place[], draft: readonly PayWay[], mine: ReadonlyArray<readonly PayWay[]>, chosen: ReadonlyMap<string, Chosen>): Pick[] {
   return places.map((place) => {
-    const kind: Kind = place.out ? "out" : !place.ways.length && !place.at ? "none" : sameWays(place.ways, draft) ? "same" : mine.some((m) => sameWays(place.ways, m)) ? "before" : "other";
+    const kind: Kind = place.out ? "out" : !place.ways.length && !place.at ? "none" : sameWays(place.ways, draft) ? "same" : place.ways.length && mine.some((m) => sameWays(place.ways, m)) ? "before" : "other";
     // the record refuses a list it has already (none, and an empty form, too)
     const can = kind !== "out" && !sameWays(place.ways, draft);
     const c = chosen.get(place.group);
