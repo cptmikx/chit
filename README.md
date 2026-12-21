@@ -6,7 +6,8 @@
 
 <p align="center">
   <b>Split shared expenses by talking to your AI assistant.</b><br>
-  Every entry is signed, nothing is ever deleted, and every phone checks the math itself.
+  Every entry is signed, nothing is ever deleted, and every phone checks the math itself.<br>
+  <a href="https://claude.ai/artifact/DSasRdkzidoX2pX3LVTumx">See it in a minute →</a>
 </p>
 
 <p align="center">
