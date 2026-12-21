@@ -14,13 +14,15 @@ dashboard ◀── all events ── re-verifies every signature and the chain 
 
 ## Principles, most important first
 
-1. **Records can never be lost.** Append-only events: an event row is never updated or deleted (the only UPDATE in the
-   code marks a create code as used, in `create_codes`); and every browser that opens the dashboard keeps its own copy
-   of the full chain (and can download it).
+1. **Nothing in the record is rewritten.** Append-only events: an event row is never updated or deleted (in the record's
+   database the only UPDATE marks a create code as used, in `create_codes`); and every browser that opens the dashboard keeps its own copy
+   of the full chain where the browser allows it (and can download it). That copy is best effort: keep a backup of the
+   server's database too.
 2. **No balance changes without an appended record.** Balances are never stored: they are computed from the events,
-   on the server and again in each browser.
-3. **Everyone can update everything.** Any member may fix or void any entry, through their Claude. A change is a new
-   signed event on top; the old one stays visible.
+   on the server and again in each browser. (A total shown in one currency also uses market rate tables for entries
+   with no rate of their own; those tables are not part of the record.)
+3. **Everyone can update everything.** Any member may fix or void any entry, through their Claude or on the page (Fix
+   and Delete on an opened History card). A change is a new signed event on top; the old one stays visible.
 4. **A normal conversation behaves normally.** The assistant writes what the person asked for, one entry per thing
    said. It never reorganises, merges, re-splits, voids, replaces, imports or restates assumptions on its own
    initiative: only on an explicit request. A clear, simple ask saves in one call (`confirmed: true`); a preview
@@ -51,13 +53,16 @@ dashboard ◀── all events ── re-verifies every signature and the chain 
 ### What this proves, and to whom
 
 **History cannot be changed behind anyone's back.** Whoever remembers one head hash can detect any later edit,
-removal or reordering of what came before it. Three independent rememberers:
+removal or reordering of what came before it. Only someone who remembered one can, though: a phone that never kept a
+copy or a head has nothing to compare with. Three independent rememberers:
 
-- each phone: the dashboard keeps the last head and a full copy of the record, and re-verifies the chain and every
-  signature itself;
+- each phone: the dashboard keeps the last head and, where the browser allows it, a full copy of the record
+  (`web/localcopy.ts`, best effort), and re-verifies the chain and every signature itself (with code the server
+  sent: "What it does not prove", below);
 - each assistant: every tool result ends with the **record check code** (`ledgerFingerprint` in code) (`#47 · K7Q2-M9XA` = entry number + start
   of the head hash). The assistant compares it with what it saw earlier in the chat and says so if it no longer
-  matches. Two people with the same check code have the identical history;
+  matches. Two people with the same check code almost surely have the same history: it is 8 characters of the hash, a
+  quick check by eye, not the full hash;
 - anyone with the repo: `node scripts/verify.ts` checks a downloaded record (or the live group) with code that did
   not come from the server; `chit_record` hands an assistant the raw signed events to do the same.
 
@@ -105,7 +110,7 @@ Common: `v === 1`; no unknown keys anywhere in the event (strict shapes); `group
 genesis/join, see below); signature valid and authorised:
 
 - ed25519: `sig.key` is a session of `actor`, `revoked_seq === null`, `event.ts < expires`. Not allowed for
-  genesis/join/delegate/invite/remove_member/confirm/box (**who is in the group, and with which key, changes only by
+  genesis/join/delegate/invite/remove_member/confirm/box/close/pay_to (**who is in the group, and with which key, changes only by
   passkey**: no connector link, and so no server, can do it).
 - webauthn: verified against `actor`'s passkey.
 
@@ -139,7 +144,7 @@ folds to the same state and the same check codes.
 shown in (the dashboard's header and "Show in", `chit_balances` with no currency asked for). A decision someone in the
 group makes, in the open, not a guess. Any member may set or change it; the newest note that carries one wins, and a
 note without it keeps it (notes cannot be voided, so a later note is how it changes). It changes no share and no
-balance, only the currency they are shown in. `state.mainCurrency` is absent until a note sets one, so every older
+balance, only the currency they are shown in. `state.mainCurrency` is absent until a note or the genesis sets one, so every older
 record folds to the same state and the same check codes. On the genesis it is the creator's choice, so a group is
 born in its creator's currency (the create page fills it in from what the person last chose on that device); a later
 note changes it as ever. While none is set, `mainCurrencyOf` (below) falls back.
@@ -165,8 +170,9 @@ browser normalises before posting), so one signature has one encoding and one ev
 
 ### Fingerprints
 
-- **Record check code** (`ledgerFingerprint`) `#47 · K7Q2-M9XA` = head seq + first 8 letters and digits of the head hash (`-` and `_` skipped), upper-cased. Same check code =
-  identical history. `ledgerFingerprint(seq, hash)`.
+- **Record check code** (`ledgerFingerprint`) `#47 · K7Q2-M9XA` = head seq + first 8 letters and digits of the head hash (`-` and `_` skipped), upper-cased. A short form: a
+  different code means a different history; the same code is a quick check, not proof (for that, compare the full head
+  hash, e.g. of a downloaded record; `scripts/verify.ts --expect` compares only the code). `ledgerFingerprint(seq, hash)`.
 - **Group check code** (`groupFingerprint`) `G·A1B2-C3D4` = sha256 over the group id and, per member in id order, `[id, pkh, removed]`.
   `groupFingerprint(state)`. It changes exactly when someone is invited, joins (gets a key) or is removed, and
   never otherwise. Assistants remember it and warn at once when it changes, with `membershipLog(state)` saying what
@@ -182,13 +188,16 @@ browser normalises before posting), so one signature has one encoding and one ev
 - **Ticking off History (the dashboard only, nothing in the record):** each person ticks off, on their own phone,
   what they have seen. A History row not ticked off yet has a quiet ring on its kind tile's corner (the tile is the
   button, never the card's own tap); a tap ticks that row and every row under it down to "You've seen up to here", a
-  pencil line drawn by hand, the one rule in the list (days are plain labels). "Tick off all N" sits on History's
+  pencil line drawn by hand, the one rule in the list (days are plain labels), in a gap of its own between two rows; when
+  rows come in or the line moves, the row being read stays put on screen. "Tick off all N" sits on History's
   title line; on a phone that has never ticked, one quiet line under it says "Tap a circle: seen from here down. Only
-  you see it." (gone for good after the first tick, `chit:ticked-once`), and until then no row is drawn grey: whoever never ticks keeps a normal History. Such a row someone else added says the
+  you see it." (gone for good after the first tick, `chit:ticked-once`). No row is drawn grey in a group until the
+  person has ticked in that group, here or on another device of theirs whose ticks came down (`tickedInGroup`): whoever
+  never ticks keeps a normal History, and a group opened for the first time stays in full colour. Such a row someone else added says the
   person's part, "your share 4,500.00" (never "you owe": one row is not a balance). Each tick shows "Ticked off 5 ·
   Undo" for a few seconds; Undo un-ticks exactly the rows that tap ticked, on the state as it is then, so a tick made
-  in another tab of the same browser since, or rows that came in since, stay as they are. Nothing is signed or sent, no
-  balance changes. Ticked rows carry no mark of their own: they recede (no paper fill, a flat kind tile, softer ink at
+  in another tab of the same browser since, or rows that came in since, stay as they are. Nothing is signed, no balance
+  changes, and nothing goes to the server unless `TICK_SYNC` is on (below). Ticked rows carry no mark of their own: they recede (no paper fill, a flat kind tile, softer ink at
   4.5:1 or more; screen readers hear "ticked off") and still open. History goes by
   each entry's own date, so the state (`web/ticks.ts`, `localStorage` `chit:tick:<group>`) is a high-water seq, the
   rows under it not ticked, the rows over it ticked, and the record head it was brought up to: a backdated entry shows
@@ -241,8 +250,9 @@ browser normalises before posting), so one signature has one encoding and one ev
   fetches the record before it merges. The token ends when the member leaves or their passkey in the record changes (401:
   the device keeps its own copy, as before). "Not you? Unlink this phone" forgets the token and this device's ticks,
   in every open tab of the browser: the next person starts clean. "This is me" still works when the server can't link right now: the passkey just used
-  shows who it is, the device knows them, and the ticks link another time. Ticks stay private: nobody but the
-  member's devices reads them, they are never part of the record and never change a balance; with the switch off the
+  shows who it is, the device knows them, and the ticks link another time. Ticks stay private: nobody else in the
+  group reads them, they are never part of the record and never change a balance. The server stores them readable
+  (`tick_state`, in its own file), so whoever runs it could; with the switch off the
   page is as before. Every call needs the view key too. Where: a device that knows the person and isn't linked says so
   on top of History, "Your ticks are only on this device." with "Same on all my devices" (one Face ID); the Group tab
   has the same under the person's links, "Your ticks", or, once linked, that they are the same everywhere. The note
@@ -251,10 +261,10 @@ browser normalises before posting), so one signature has one encoding and one ev
   add form with no word why; "This is me" sat on the Group tab only. History now shows "Add expenses here too" with
   "This is me: use my passkey" where the form goes. With `TICK_SYNC` that same passkey check links the device, so the
   add form and the person's ticks arrive together.
-- **Recap (this device, `chit:history-view`):** once the person ticks, a small "Recap" button sits on History's title
-  line beside "Tick off all" (on that line, so the list never moves when it appears). Pressed: every row in full
-  colour, no rings, no seen line, no "Tick off all", a recap of the trip. It changes only the look; the ticks stay as
-  they were.
+- **The Ticks switch (this device, `chit:history-view`):** once the person has ticked in the group, a small "Ticks"
+  switch, on, sits on History's title line beside "Tick off all" (on that line, so the list never moves when it
+  appears). Off: every row in full colour, no rings, no seen line, no "Tick off all", a recap of the trip. It changes
+  only the look; the ticks stay as they were.
 
 ### Any append-only store (`foldLog`)
 
@@ -272,7 +282,7 @@ Errors: throw `ChainError` (`code` + message). Codes: `bad_shape`, `bad_seq`, `b
   Currency codes: `/^[A-Z]{3}$/`.
 - `parseAmount("140000" | "12.5" | "12.50", cur)`: decimal string -> Minor; more decimals than the exponent is an
   error (never round input); also accepts a JS number only if it is a safe integer or has at most `exponent`
-  decimals when printed with `toFixed`. Reject negatives, NaN, > 1e13 minor.
+  decimals when printed with `toFixed`. Reject negatives, NaN, > 1e11 minor (`MAX_MINOR`).
 - `apportion(total >= 0, weights[] (each >= 0, sum > 0))`: largest-remainder split, exact in BigInt.
   `base_i = floor(total*w_i/W)`; the `total - sum(base)` leftover units go one each to the largest
   `(total*w_i) mod W`, ties to the lower index. Sum of the result = total.
@@ -312,7 +322,7 @@ Errors: throw `ChainError` (`code` + message). Codes: `bad_shape`, `bad_seq`, `b
   together" works: entries stay per person (an item `for: [m2, m3]` is split equally as a placeholder), and views
   merge the party, so the split inside a party never matters.
 - `cashLots(state)`: `CashLotView[]` for live lots, seq order: `used` = sum of `fx[].lots[].amt` pointing at the lot
-  over live entries; `remaining = amount - used` (may be negative).
+  over live entries, a draw on an earlier lot that this one corrected included (`liveLotSeq` follows `replaced_by`); `remaining = amount - used` (may be negative).
 - `mainCurrencyOf(state)`: the currency totals are shown in, and why. The one server and dashboard both call, so they
   cannot drift. (1) `state.mainCurrency`, set by a note or the genesis (`how: "set"`, with that note, or `note: null`
   for the creator's choice in the genesis); else (2) when the live
@@ -324,7 +334,8 @@ Errors: throw `ChainError` (`code` + message). Codes: `bad_shape`, `bad_seq`, `b
 ## Views in one currency (`src/core/convert.ts`)
 
 The same functions on the server (`chit_balances`, `chit_history` with `in_currency`; `src/server/convert.ts`
-re-exports them) and on the dashboard ("Show in", the header's number), so the two can never show different totals.
+re-exports them) and on the dashboard ("Show in", the header's number), so with the same rate tables the two show the
+same totals. (A day's table may reach one of them first: until then that entry is listed as not converted there.)
 
 Each entry goes into `to` by the first of these that applies (`entryIn`, and `viewIn` for the whole group): the
 entry's own rate wins, a market rate only fills in where the entry carries none.
@@ -384,8 +395,8 @@ rate into the main currency would win over it in the view (step 1 before step 3)
 
 - Precedence: what the bank charged > cash > a rate the person gave > automatic. A fix that sends `fx` (a real rate,
   or `[]` for none) replaces the automatic one; a fix that says nothing about rates keeps it EXACTLY (never re-priced
-  at a newer rate); a fix that changes the currency and sends no `fx` drops it and gets the new currency's rate of the
-  entry's day afresh.
+  at a newer rate) while the date and the currency stay the same; a fix that changes either and sends no `fx` drops it
+  and gets the rate of the new day or currency afresh.
 - The result says it: `Rate: 1 USD = 1,027.75 CLP (market rate (fawazahmed0 currency-api), 2026-12-10, automatic);
   33,000 CLP = 32.11 USD at today's market rate (automatic; say what the bank charged to replace it)` ("at the market
   rate of 5 Dec" for an earlier day). The dashboard's entry card shows "market rate, 10 Dec, automatic".
@@ -395,9 +406,10 @@ rate into the main currency would win over it in the view (step 1 before step 3)
   between the preview and the yes refuses nothing; every other fx item, whatever its source says, is hashed with all
   its values. The guard drops plain `rate` kinds into `autoTo` on both sides only when this build tried the automatic
   rate (the same call sent again after a refresh, or with no table, is the same entry); a stored item's text counts
-  for nothing there. The label is the server's: a caller-sent `fx` source that reads like it (`reservedSource`:
-  "market rate … automatic", any case or spacing) is refused, "that source text is reserved for the server's automatic
-  rate", on every write tool, amend and import included. Display (cards, rates list, keeping one on a fix) may read the
+  for nothing there. The label is written only by the code that makes the automatic rate (the server, and the page for
+  its own passkey-signed entries, with the same `autoFx`). Over MCP a caller-sent `fx` source that reads like it
+  (`reservedSource`: "market rate … automatic", any case or spacing) is refused, "that source text is reserved for the
+  server's automatic rate", on every write tool, amend and import included. Display (cards, rates list, keeping one on a fix) may read the
   text: those only show or carry what is on record.
 - A write never waits on the rate source: the server gives the lookup 2.5 s in all (`WRITE_BUDGET_MS`, both hosts and
   the latest table); past it the entry is saved with no rate ("No automatic rate: the market rate source did not answer
@@ -409,7 +421,9 @@ rate into the main currency would win over it in the view (step 1 before step 3)
   rate and is unchanged.)
 - The dashboard's add form and Mark paid apply the same rule with that day's table from `GET /api/rates?day=` (asked
   fresh, never a kept copy of today) and show a quiet line before signing: "≈ 32.11 USD at today's market rate". The
-  server adds nothing to a passkey-signed event.
+  server adds nothing to a passkey-signed event. A fix on the page follows the server's correction rules
+  (`web/fix.ts` `ratesAfter`): what the bank charged, cash and a rate a person gave are kept; an automatic rate is kept
+  while the day stays, looked up afresh for a new day, and dropped with the old currency.
 - `chit_import` never adds one (imported history keeps its record as it came; views take it at its day's rate).
   `chit_cash` is unchanged. Entries saved before (no rate) are not changed; `chit_amend` with `pin_rate: true` per
   change pins one, only on the person's explicit word (refused where it has a rate, is imported, is in the main
@@ -476,8 +490,8 @@ seed), export JWK to get the public key `x`.
 ## Server (`src/server/*`, Node 24.2+, `node:sqlite`, `node:http`, MCP SDK streamable HTTP, stateless)
 
 Env: `PORT` (8080), `HOST`, `DB_PATH` (`./data/chit.sqlite`), `PUBLIC_ORIGIN` (e.g. `https://<app>.fly.dev`),
-`CREATE_KEY` (needed to create a group; at least 32 characters), `MARKET_RATES` (`off`: the server fetches no market
-rates at all: no view at a market rate, no automatic rate), `AUTO_RATE` (`off`: a new entry in another currency is
+`CREATE_KEY` (needed to create a group; at least 32 characters), `MARKET_RATES` (`off`: the server fetches and serves no market
+rates at all: no automatic rate, and no view at a market rate beyond days a phone kept from before), `AUTO_RATE` (`off`: a new entry in another currency is
 saved with no rate, as before; default on; a preference, not a rollout gate: an automatic rate is an ordinary fx item),
 `VAPID_PRIVATE_KEY` (phone notifications, see "Notifications" below: the base64url P-256 private key from
 `scripts/vapid-keys.ts`; unset: notifications are off everywhere and the page shows nothing about them).
@@ -529,6 +543,8 @@ and off again without touching a record):
 - `LINK_REUSE`: a `delegate` may add a link that already works in another group (with its reuse proof, below), and
   `POST /api/link-info` answers. Off: a key another group holds is refused exactly as before (`duplicate`), any
   `link_proof` is ignored, `/api/link-info` is a 404, and the dashboard shows no "Use my existing link here too" card.
+  Links added already keep working where they are, and with `TAB_WRITES` a tab may still take its own person's link
+  ("Tabs" below).
 - `MAIN_CURRENCY_WRITES`: a note may carry `main_currency`: `chit_note` takes it, the instructions carry the
   main-currency bullet, `chit_group`'s "not set" line ends "say which currency you want to make it a choice", a
   one-currency `chit_import` preview says it may be the group's choice, and the dashboard's Group tab has Choose /
@@ -541,8 +557,8 @@ and off again without touching a record):
   this server: create the group without it"; nothing is made, a create code stays unused).
 
 Reading a link that is already in several groups (granted while `LINK_REUSE` was on) is always on: turning the switch
-off stops new reuse, not the groups a link is already in. `GET /api/config` tells the dashboard
-`{said_by, link_reuse, main_currency}`.
+off stops new reuse, not the groups a link is already in. `GET /api/config` tells the dashboard which switches are on
+(its full answer is in the HTTP table below).
 
 Tables: `groups(id PRIMARY KEY, view_key, created_at)`, `events(group_id, seq, hash, json, PRIMARY KEY(group_id, seq))`,
 `sessions(key PRIMARY KEY, group_id)` (the first group a session key came in; kept and still written, so an older
@@ -566,8 +582,9 @@ async mutex. On boot, fold lazily on first use.
   reads, and a client that takes nothing for a minute is cut off; when more than 24 MB wait for slow readers, those
   waiting longest are. An MCP request holds at most 10 messages, run one after another until about 1 MB is answered; a
   person has 4 requests at work at once.
-- *Slots.* The hourly limits count per group and member, not per link. A slot is taken in the transaction that writes,
-  after every check, so a refused request never holds one.
+- *Slots.* The hourly limits count per group and member, not per link. A dashboard write takes its slot in the transaction
+  that writes, after every check; an assistant's write takes it just before the append and gives it back when nothing
+  was written. Either way a refused request never holds one.
 
 **Passkey proofs** (`src/server/proof.ts`). Outside the record a passkey proves two things: that a device is the
 person's (ticks, their tabs) and that a phone may get their notifications. The server sends a nonce; the page signs
@@ -604,19 +621,25 @@ HTTP:
 | `GET /health` | none | `{ok:true}` |
 | `GET /api/rates` | none | the latest market rates (USD-based); 404 when the server has none (`MARKET_RATES=off`, or the fetch failed and there is no earlier table) |
 | `GET /api/rates?day=YYYY-MM-DD` | none | that day's market rates (USD-based): views at each entry's own day, the page's automatic rate; a past day kept for good (corroborated: the body's `checked` says by what) `cache-control: public, max-age=31536000, immutable`, today's or one not corroborated yet one hour; 404 for a future day, one with no table, or `MARKET_RATES=off`; 400 for a bad day |
-| `POST /api/groups` | header `x-create-key`, or `x-create-code` (an unused create code, used up by this); none for a tab (`MEMBER_TABS`) or a group (`MEMBER_GROUPS`) started by someone in a group here | body `{event: genesis, view_key}`; checks `origin === PUBLIC_ORIGIN`, sha256(view_key) = `view_hash`, ts within 10 min of now, group id unused (`/^[A-Za-z0-9_-]{16,32}$/`; for a tab started without a key, said only after the passkey may start one) -> `{group, head}`; at most 20 new groups an hour on the server; with `MAIN_CURRENCY_WRITES` off, a genesis carrying `main_currency` is refused (400, nothing made); with `MEMBER_GROUPS` off, so is one carrying `invites` |
+| `POST /api/groups` | header `x-create-key`, or `x-create-code` (an unused create code, used up by this); with `MEMBER_TABS`, a tab's genesis needs neither ("Tabs" below), nor, with `MEMBER_GROUPS`, a group started by someone in a group here | body `{event: genesis, view_key, once?, link?}` (`once`: a member tab only when there is none with that friend, else 409 `have_tab`; `link: true` with `TICK_SYNC`: the answer also brings `device`); checks `origin === PUBLIC_ORIGIN`, sha256(view_key) = `view_hash`, ts within 10 min of now, group id unused (`/^[A-Za-z0-9_-]{16,32}$/`; for a tab started without a key, said only after the passkey may start one) -> `{group, head}`; at most 20 new groups an hour on the server; with `MAIN_CURRENCY_WRITES` off, a genesis carrying `main_currency` is refused (400, nothing made); with `MEMBER_GROUPS` off, so is one carrying `invites` |
 | `POST /api/create-codes` | header `x-create-key` | body `{label?}` (label at most 80 chars) -> `{code, link, label, created}`: a single-use code (24 random bytes) and its link `PUBLIC_ORIGIN/new#code=<code>`; the code is shown only here and stored only as a hash |
 | `GET /api/create-codes` | header `x-create-key` | `{codes: [{label, created, used, group}]}` (never a code) |
 | `GET /api/g/:g/events?after=N` | header `x-view-key` | `{events: SignedEvent[], head, more}`: at most 500 events after seq N, and about 1 MB (always at least one); while `more` is true, ask again with `after` = the last event's seq |
-| `POST /api/g/:g/events` | header `x-view-key` | body `{event, link_proof?, link?}` (`link: true`, only read with `TICK_SYNC`: the answer also brings `device: {member, token, ticks, rev}`, the signer's device token, above; a fully signed event from the dashboard; ts within 10 min of now; `link_proof`, 86 b64url characters, only with a `delegate` that adds the person's link from another group, and only read with `LINK_REUSE` on). Appends, or 409 `{error:"stale", head}` when seq/prev are behind; 400 `{error, code}` on a ChainError, or `full` when the group has no room for it; 429 past 60 accepted writes an hour per group and actor |
-| `GET /api/config` | none | `{said_by, link_reuse, main_currency, archive?, request?, pay_to?, chain_lookup?, tick_sync?, tabs?, member_tabs?, member_groups?, auto_rate, market, push_key?}`: the rollout switches (those with `?` only while on; `member_tabs` with `tabs`), whether new entries get the automatic rate (`AUTO_RATE` on and market rates on), whether the server has market rates at all (`MARKET_RATES`; the page asks for no day's table when it has none), and `push_key`, the VAPID public key, only when notifications are on |
+| `POST /api/g/:g/events` | header `x-view-key` | body `{event, link_proof?, link?}` (`link: true`, only read with `TICK_SYNC`: the answer also brings `device: {member, token, ticks, rev}`, the signer's device token, above; a fully signed event from the dashboard; ts within 10 min of now; `link_proof`, 86 b64url characters, only with a `delegate` that adds the person's link from another group, and only read with `LINK_REUSE` on). Appends, or 409 `{error:"stale", head}` when its seq is already taken (a wrong `prev` is 400 `bad_prev`); 400 `{error, code}` on a ChainError, or `full` when the group has no room for it; 429 past 60 accepted writes an hour per group and actor |
+| `GET /api/config` | none | `{said_by, link_reuse, main_currency, archive?, request?, pay_to?, chain_lookup?, tick_sync?, tabs?, member_tabs?, member_groups?, auto_rate, market, push_key?}`: the rollout switches (those with `?` only while on; `member_tabs`, true or false, comes with `tabs`), whether new entries get the automatic rate (`AUTO_RATE` on and market rates on), whether the server has market rates at all (`MARKET_RATES`; the page asks for no day's table when it has none), and `push_key`, the VAPID public key, only when notifications are on |
 | `POST /api/g/:g/push` | header `x-view-key` | only with `VAPID_PRIVATE_KEY` (else 404): body `{member, endpoint, keys: {p256dh, auth}, mode: "all" \| "balance"}` -> 201 `{on, mode, member}`; a new device (or another member on it) needs that member's own proof: `x-tick-token` of a device linked for them, or `challenge` and `sig` in the body (a passkey proof, from `POST /api/g/:g/push/challenge`), else 401 `prove`; the member must have joined and not be removed; the endpoint must pass the push-host allowlist; one row per group and device: an existing row changes (member, mode) only with that subscription's own `p256dh` and `auth`, else 409; never removes or takes over another device: past 10 devices per member or 60 per group a new one is refused (409, a sentence for the card); 30 calls an hour per member and group (429); push storage busy: 503 |
 | `DELETE /api/g/:g/push` | header `x-view-key` | body `{endpoint}` -> `{on: false}`: this device, this group |
 | `POST /api/g/:g/push/check` | header `x-view-key` | body `{endpoint}` -> `{on, mode?, member?}`: what this device gets here |
-| `GET /api/g/:g/onchain` | header `x-view-key` | only with `CHAIN_LOOKUP` (else 404) -> `{checks: [{seq, state, network, token, tx?, url?, expected?, amount?, from?, at?, confirmations?, match?, note?, checked_at?, paid_at, done}]}`: what the server found on chain for the group's crypto payments; the lookups that are due run first, waiting at most ~3 s ("Payments found on chain" below) |
+| `GET /api/g/:g/onchain` | header `x-view-key` | only with `CHAIN_LOOKUP` (else 404) -> `{checks: [{seq, state, network, token, tx?, url?, expected?, amount?, from?, at?, confirmations?, match?, note?, checked_at?, paid_at, done, proven}]}` (`proven`: the transfer is the payer's, "Whose it is" below): what the server found on chain for the group's crypto payments; the lookups that are due run first, waiting at most ~3 s ("Payments found on chain" below) |
 | `POST /api/link-info` | `Authorization: Bearer <seed>` | only with `LINK_REUSE`: `{expires, label}` of a link that works in at least one group (the latest expiry), else 401 |
-| `POST/GET/DELETE /mcp/:seed` and `/mcp` + `Authorization: Bearer <seed>` | the seed | the MCP endpoint for that session's member |
-| `GET /`, `/new`, `/g/:g`, `/join/:g` | none | `web/index.html` (the app reads keys from the URL fragment, which never reaches the server) |
+| `POST /api/g/:g/push/challenge` | header `x-view-key` | only with `VAPID_PRIVATE_KEY`: `{challenge}`, a nonce for the passkey proof above ("Passkey proofs") |
+| `POST /api/g/:g/ticks/challenge` | header `x-view-key` | only with `TICK_SYNC` (else 404, as all four ticks routes): `{challenge}`, a nonce for "Same on all my devices" |
+| `POST /api/g/:g/ticks/link` | header `x-view-key` | body `{challenge, sig}` (the member's passkey signed it) -> 201 `{member, token, ticks, rev}`: this device's token |
+| `GET /api/g/:g/ticks` | headers `x-view-key`, `x-tick-token` | `{member, ticks, rev}` |
+| `PUT /api/g/:g/ticks` | headers `x-view-key`, `x-tick-token` | body `{ticks, rev}` -> `{rev}`, or 409 `{error, ticks, rev}` when another device saved first |
+| `GET /api/g/:g/my-tabs`, `GET /api/g/:g/continued` | header `x-view-key` (my-tabs also `x-tick-token`) | see "Tabs" below |
+| `POST /mcp/:seed` and `/mcp` + `Authorization: Bearer <seed>` | the seed | the MCP endpoint for that session's member (stateless: GET and DELETE answer 405) |
+| `GET /`, `/new`, `/tab`, `/g/:g`, `/join/:g` | none | `web/index.html` (the app reads keys from the URL fragment, which never reaches the server) |
 | `GET /app.js`, `/app.css`, `/notify.css`, `/sw.js` | none | `web/dist/app.js`, `web/app.css`, `web/notify.css` (the Notify me card), `web/sw.js` (the service worker: caches the page shell, never `/api` or `/mcp`; shows phone notifications) |
 | `GET /icon.svg`, `/apple-touch-icon.png`, `/icon-512.png`, `/manifest.webmanifest` | none | the icons and the web manifest, cached for a day; `/favicon.ico` redirects (302) to `/icon.svg` |
 
@@ -637,7 +660,9 @@ browser, the server never returns a seed).
 **A link in several groups:** every tool takes an optional `group` (a group's name in any letter case, or its id).
 `chit_group` with no `group` lists the link's groups (who the person is there, members, default currency, last
 activity) and the default, then the default in full. The default is the group with this link's newest entry (none
-yet: the group it was first added to, never one it has not written to while it has written somewhere). A write with
+yet: the group it was first added to, never one it has not written to while it has written somewhere), skipping
+archived groups while any is open. With `TAB_WRITES` on, or a tab among the link's ledgers, a write with no `group` is
+refused and saves nothing ("Tabs" below). Otherwise a write with
 no `group` goes to the default, but a `confirmed: true` always comes back as a preview ("Not saved: needs a look (group
 assumed: Ski week)"); its `confirm_token` is bound to that group. The instructions say to pass `group` on every write
 and to ask once per chat when it is not clear which group is meant. Every result names the group (`Group: Ski week`,
@@ -648,7 +673,7 @@ A link in one group behaves exactly as before (no `Group:` line, no assumed-grou
 `chit_cash`, `chit_note`, `chit_import` entries, `chit_amend` changes) take `said_by` (a member's name in any letter
 case, or "me" = the link's owner, which stores no label). "me" and "I" everywhere in that call then mean that person.
 An unknown name is an error that names the members. A correction that leaves `said_by` out keeps the replaced entry's
-label when the same link wrote it; if that call also says "me" or "I" anywhere (paid_by, from, to, who, a split, an
+label when the same member wrote it (through any of their links); if that call also says "me" or "I" anywhere (paid_by, from, to, who, a split, an
 item, the parties) and the two people do not settle as one, who is typing is not guessed: a `confirmed: true` comes
 back as a preview with "#12 was said by Cy; say who is typing: said_by "Cy" or said_by "me" for the link's owner".
 People who settle as one are one line in the balances either way, so they are never asked. The assistant is told to
@@ -670,28 +695,29 @@ removed member, something that could not be read, the default currency taken whi
 day counted in UTC, a correction whose total or rate changes without being asked, `chit_void` "last" on an entry over
 a day old, on a correction, or past an entry already voided) writes nothing and returns the preview, first line "Not
 saved: needs a look (...)".
-Tool results: a short text block plus `structuredContent`. Errors are errors (`isError: true`, plain message); a
+Tool results: a short text block plus `structuredContent` (`chit_record`: its JSON as text, no structured copy). Errors are errors (`isError: true`, plain message); a
 double send is not an error: it answers `status: "already_saved"` with the entry's #.
 
 | tool | input | result |
 |---|---|---|
 | `chit_group` | – | group name, me, members (id, name, joined?), assumptions (text, who, when) and the parties in force, currencies in use, the main currency ("Main currency: CLP (set by Ana, 10 Dec, note #12)", "Main currency: USD (chosen by Ana when the group was created)", or "Main currency: not set (totals use USD, the currency your imported history is in)" / "(totals use ARS, the currency most entries are in)"; `main_currency` in the data), head seq, dashboard link |
-| `chit_add_expense` | `desc, date?, tz?, currency?` (default: the newest live expense logged here, not imported), `total?, paid_by` (a person, or `[{who, amount}]`; default: me), one of `split_equally: [who]` · `split_by_weight: [{who, weight}]` (any positive numbers, e.g. 2:1; the server apportions `total` and stores plain `owed`) · `items: [{label, amount, for: [who]}]` (+ optional `tip`; `total` = items + tip if not given; if both given they must agree) · `owed: [{who, amount}]`; `fx?: [{to, rate, source, as_of?}]`, `note?`, `replaces?` (send only what changes: the rest is kept from the replaced entry, its total too; a rate from cash or a charge only while the same people paid the same amounts), `allow_duplicate?`, `confirmed?` | preview or the recorded entry (seq, shares per person, formatted) |
+| `chit_add_expense` | `desc, date?, time?, end_date?, tz?, place?, kind?, currency?` (default: the replaced entry's on a correction, else the newest live expense logged here that is not imported, else the main currency chosen for the group; none of these: an error asking for it), `total?, paid_by` (a person, or `[{who, amount}]`; default: me), one of `split_equally: [who]` · `split_by_weight: [{who, weight}]` (any positive numbers, e.g. 2:1; the server apportions `total` and stores plain `owed`) · `items: [{label, amount, for: [who]}]` (+ optional `tip`; `total` = items + tip if not given; if both given they must agree) · `owed: [{who, amount}]`; `fx?: [{to, rate, source, as_of?}]`, `note?`, `replaces?` (send only what changes: the rest is kept from the replaced entry, its total too; a rate from cash or a charge only while the same people paid the same amounts), `allow_duplicate?`, `confirmed?` | preview or the recorded entry (seq, shares per person, formatted) |
 | `chit_record_payment` | `from?` (default me), `to`, `currency?`, `amount`, `date?`, `fx?`, `note?`, `replaces?`, `confirmed?` | same |
 | `chit_void` | `seq` (or "last": the caller's newest live entry; sent again within 10 minutes it answers "Already voided #N"), `reason?`, `confirmed?` | the voided entry, one line |
 | `chit_balances` | `in_currency?` (default: the group's main currency, `mainCurrencyOf`), `each_currency?`, `rates?: [{from, rate, source}]` (view-only), `simplify?` (default true), `together?: [[who]]` (default: the group's parties in force; `[]` = strictly per person) | ONE currency by default: with several currencies in the balances, or one that is not the main currency (a note chose another, or a settled imported history is in another), everything in the main currency (each entry's own rate first, the market rate of its own day only where an entry has none, a view); nothing converts into it at all: each currency as paid. `each_currency: true`: per currency: net per person + suggested transfers; with `in_currency`: the converted view (`viewIn` in `src/core/convert.ts`, in the order under "Views in one currency": the entry's own rate, a rate the person gave, one recorded hop then a view rate, a market rate last) + what could not be converted and why; "That is everything" only when every entry converted (`allConverted`) |
-| `chit_history` | `limit?` (20, at most 200), `before_seq?`, `include_voided?` (true), `kind?` (any letter case), `place?` (part of the name or town), `from_date?`, `to_date?` (an entry matches when the days it covers overlap the range), `in_currency?`, `rates?: [{from, rate, source}]` (view-only, only with `in_currency`) | entries newest first with actor, time, shares, rate, void info; cash sources and notes too; with `in_currency`, each entry also in that currency (its recorded rate, or the view rates; one chained hop through a recorded rate, `src/core/convert.ts`) |
-| `chit_cash` | `who?` (default me), `currency, amount, cost_currency, cost, source, date?, note?, replaces?, confirmed?` | records a cash source ("withdrew 1M ARS, Revolut says 400 EUR with the fee"); no effect on balances; result shows the effective rate. Listing: `chit_group` shows every live lot with what is left |
-| `chit_import` | `source` (e.g. "Splitwise, as of 2026-12-09"), `entries: [...]` (up to 500; each is the input of `chit_add_expense` or `chit_record_payment` plus `kind: "expense" | "payment"`), `confirmed?` | brings an old group over. Preview: count, totals per currency, the balances it would produce (so the person can compare with the old app); with every entry in one currency and no main currency chosen yet (and `MAIN_CURRENCY_WRITES` on), one line: "All of this is in USD. To keep totals in USD from now on, the person can say so (chit_note main_currency)." (nothing is set by itself). Confirmed (with the preview's `confirm_token`, required): validates ALL, then writes all in one transaction (each its own signed event with `imported: source`), or nothing. Entries that match a live entry (same who, what, day, amounts; a leftover cent may sit elsewhere) are named in the preview and written only with `skip_existing: true` (they are left out) or `allow_duplicate: true` (written again); more than half matching is refused (sent twice). Not counted against the hourly write cap; the duplicate guard is off inside one import |
+| `chit_history` | `limit?` (20, at most 200), `before_seq?`, `include_voided?` (true), `kind?` (any letter case), `place?` (part of the name or town), `from_date?`, `to_date?` (an entry matches when the days it covers overlap the range), `logged_since?` (when it was written down: "24h", "2d" or a time), `in_currency?`, `rates?: [{from, rate, source}]` (view-only, only with `in_currency`) | entries newest first with actor, time, shares, rate, void info; cash sources and notes too; with `in_currency`, each entry also in that currency (its recorded rate, or the view rates; one chained hop through a recorded rate, `src/core/convert.ts`) |
+| `chit_cash` | `who?` (default me), `currency, amount, cost_currency, cost, source, date?, tz?, note?, replaces?, confirmed?` | records a cash source ("withdrew 1M ARS, Revolut says 400 EUR with the fee"); no effect on balances; result shows the effective rate. Listing: `chit_group` shows every live lot with what is left |
+| `chit_import` | `source` (e.g. "Splitwise, as of 2026-12-09"), `entries: [...]` (up to 500; each is the input of `chit_add_expense` or `chit_record_payment` plus `type: "expense" | "payment"`, an older `kind` with those values read the same; `date` and `currency` required on each, and `paid_by` on an expense), `confirmed?` | brings an old group over. Preview: count, totals per currency, the balances it would produce (so the person can compare with the old app); with every entry in one currency and no main currency chosen yet (and `MAIN_CURRENCY_WRITES` on), one line: "All of this is in USD. To keep totals in USD from now on, the person can say so (chit_note main_currency)." (nothing is set by itself). Confirmed (with the preview's `confirm_token`, required): validates ALL, then writes all in one transaction (each its own signed event with `imported: source`), or nothing. Entries that match a live entry (same who, what, day, amounts; a leftover cent may sit elsewhere) are named in the preview and written only with `skip_existing: true` (they are left out) or `allow_duplicate: true` (written again); more than half matching is refused (sent twice). Not counted against the hourly write cap; the duplicate guard is off inside one import |
 | `chit_note` | `text, together?: [[who]], main_currency?` (only with `MAIN_CURRENCY_WRITES`), `allow_duplicate?, confirmed?` | records a signed note in plain words (it need not be about money); `together` sets who counts as one party in balances (`[]` clears); `main_currency` sets the group's main currency from now on ("From now on totals show in CLP, the group's main currency (was USD)."), only when the person says so |
-| `chit_amend` | `changes: [{type: "expense"|"payment", replaces, ...}], confirmed?` | several corrections in one preview and one yes ("add Dana to all the stays except the first night"); each writes a new entry that replaces the old one, which stays on record |
-| `chit_invite` | `name` | writes nothing: inviting needs the admin's passkey, so it answers with the dashboard link and the two taps to do there |
+| `chit_amend` | `changes: [{type: "expense"|"payment", replaces, pin_rate?, ...}]` (up to 100), `reason?, confirmed?` | several corrections in one preview and one yes ("add Dana to all the stays except the first night"); each writes a new entry that replaces the old one, which stays on record |
+| `chit_invite` | `name?` | writes nothing: inviting needs the admin's passkey, so it answers with the dashboard link and the two taps to do there |
 | `chit_check_payment` | `entry` | only with `CHAIN_LOOKUP`: looks a crypto payment up on chain now (waits at most ~20 s) and answers with the state, amount, from, when, the full explorer link and "Found by the server on a public node, not part of the signed record." |
 | `chit_request_payment` | `from, cancel?, said_by?, confirmed?` | only with `REQUEST_WRITES`: asks `from`'s side to settle up with the speaker (no amount: what Settle up shows), or withdraws it; says the figure now and that they are told by phone and by their assistant ("Payment requests" below) |
-| `chit_record` | `after_seq?, limit?` (<= 200) | the raw signed events as stored, plus `more`, `next_after_seq` and `record_head`, as JSON text only (every client shows text; no structured copy), about 256 KB a page, for an assistant that verifies the chain itself (`scripts/verify.ts`) |
+| `chit_record` | `after_seq?, limit?` (default and at most 200) | the raw signed events as stored, plus `more`, `next_after_seq` and `record_head`, as JSON text only (every client shows text; no structured copy), about 256 KB a page, for an assistant that verifies the chain itself (`scripts/verify.ts`) |
 
-Every result carries `head: {seq, hash, fingerprint}` and `group: {fingerprint}` and ends with the line
-`Record #47 · K7Q2-M9XA · Group G·A1B2-C3D4`.
+Every result about a group carries `head: {seq, hash, fingerprint}` and `group: {fingerprint}` and ends with the line
+`Record #47 · K7Q2-M9XA · Group G·A1B2-C3D4` (`chit_record`: the line only; `chit_start_tab`, which reads no record,
+and a write refused before any group is picked carry neither).
 
 Rates are shown the way round that reads as a number (`rateText` in `src/core/show.ts`: "1 EUR = 2,500 ARS", never "0.0004"); the stored direction is unchanged. A write is one call for a clear ask; after a preview (when Claude guessed, and always for import and amend) the assistant shows it and ends with "OK?", then confirms with the preview's `confirm_token`.
 
@@ -700,7 +726,7 @@ Rates are shown the way round that reads as a number (`rateText` in `src/core/sh
 a live entry by the same actor from the last 10 minutes (same description, day, currency, total, payers, people and
 shares, a leftover cent aside, the same kinds of rate; note, time and the rate itself aside) is not written again
 unless `allow_duplicate` (the answer says "Already saved as #N"); the same for a cash source (same person, amounts,
-currencies, day and source) and a note (the group's newest, same author and text). The MCP
+currencies, day and source) and a note (the group's newest, same author, text, parties and main currency). The MCP
 `instructions` string tells Claude: read the receipt yourself; itemise with `items` and put tip/tax in `total`;
 preview only when guessing; pass `fx` only when the person asked for a rate and you looked it up (say the source);
 never invent a rate. With `AUTO_RATE` on, step (4) reads "nothing: leave fx out; the server pins that day's market
@@ -711,8 +737,8 @@ on the person's word.
 as_of?}` plus ONE of: `rate` (looked up) · `charged` (the amount in `to` the bank actually took for this entry; the
 server derives the rate with `rateFrom` and stores both) · `cash_from: "auto" | seq | [{seq, amount}]` (paid in cash
 from recorded cash sources: the server takes the payer's lots in that currency, oldest first for "auto", up to what
-each has left; sets `to` = the lots' cost currency, `charged` = the sum of each lot's `cost * used / amount` (rounded
-half-even), `rate` = `rateFrom`, `lots`, and a `source` like "cash: ATM #14 + WU #19"; if the lots do not cover the
+each has left; sets `to` = the lots' cost currency, `charged` = what each draw adds to its lot's running cost (the lot's cost up to everything drawn after it, minus up
+to everything drawn before, each rounded half-even, so the draws on one lot add up to its cost exactly; `drawCost`), `rate` = `rateFrom`, `lots`, and a `source` like "cash: ATM #14 + WU #19"; if the lots do not cover the
 total, the uncovered part is priced at the last lot's rate and the result says so; lots in different cost currencies
 -> an error asking which). The preview always shows the rate, where it came from, and what is left in each lot.
 Recommended order when the person does not say (state it in the preview, never apply silently): the bank's charge
@@ -751,8 +777,8 @@ Phone-first, one page app, no framework. Views by path:
   the History tab counts rows someone else added only while the person is on another tab; wide screens: History beside
   the money under one tab, "Balances & History" (picked, `aria-selected`, whenever either is open, also after a
   resize across the line), the "Add an expense" card at the head of the History column)
-  a verified badge (events count, head hash short), a "Cash sources" list when there are any (who, amount, cost, effective rate, source, how much is left), an "Assumptions" strip right under the title (each assumption's
-  text, by whom, when; the parties in force), balances per currency (parties merged by default with a "per person"
+  a verified badge (events count, head hash short), a "Cash left" list when there are any (how much is left, whose it is, its rate, what it cost), a quiet line under the title ("2 notes ·
+  Ben + Cy counted as one") that opens the "Notes" list on History (each note's text, by whom, when), balances per currency (parties merged by default with a "per person"
   switch), a "show in <currency>" switch (recorded
   rates; unconverted listed; it starts in the group's main currency, `mainCurrencyOf`, the same as `chit_balances`,
   and the person's own tap on a chip wins for that page), simplified transfers, history (voided struck through, who
@@ -768,16 +794,64 @@ Phone-first, one page app, no framework. Views by path:
   card never offers a link itself), and for the admin "Invite" (passkey-signed invite -> join link to copy). The
   browser keeps `chit:links` = public key, group, its name, member, label, expiry: nothing secret, for the revoke
   question (a `proof` an earlier build stored there is stripped on load).
-- `/join/<group>#<view key>.<member>.<invite seed>`: "Join as <name>" -> passkey create -> sign join (with a session
+- `/join/<group>#<view key>.<member>.<invite seed>`: "You join as <name>.", "Join" -> passkey create -> sign join (with a session
   grant) -> connector link + steps to add it in claude.ai -> dashboard.
+- The welcome on top of the dashboard after create or join (`web/welcome.ts`): the Claude link with one Copy button,
+  where to paste it, what to say first; "No assistant? Add an expense by hand" opens the add form; the admin gets
+  "Invite someone" first; no round + over it. With `LINK_REUSE` on and this phone knowing another group the person is in
+  (`knownElsewhere`: a link it made or added there, or a group, not a tab, their passkey is signed in to; the same test
+  as the Group tab's "Use my existing link here too"), it leads with "Already use Chit in Claude?" (that card's paste
+  form, open) and folds the new link under "Or make a new link for another assistant".
+
+**Fix and Delete on the page** (`web/entry-edit.ts`, `web/fix.ts`; added Dec 2026). An opened History card of a live
+expense or payment ends with **Fix** and **Delete** for someone who can sign on this phone, while the record checks out
+and the tab isn't closed (an archived group: as any write, the new entry reopens it). Any member, any entry, as the fold
+allows; on someone else's: "Ben added this. Everyone sees that you changed it." (a tab: "Dana added this, and sees that
+you changed it.").
+
+- Delete: a panel in the card, "Delete “Dinner”, 45.00 EUR?", an optional reason (`void.reason`, "no reason given" when
+  empty, as the reason is required), one passkey signature. The row stays, struck through.
+- Fix: the add form, titled "Fix #12", with the entry's values (what, amount, currency, day, last day, who paid, the
+  split as it was: evenly when it was within a cent, else exact amounts; category, place, note). One correction with
+  `replaces`; what the form doesn't show is kept byte for byte (time, tz, imported, via, items, lots, charged, several
+  payers) and named: "Kept as it is: the time, 20:30 · imported from Splitwise". An unchanged split keeps the old
+  shares exactly. Until the person touches the amount, currency, who paid or the split, the money is signed as it was,
+  byte for byte, whatever the form draws anew meanwhile (someone left and the four choices came: an entry that was all
+  the payer's own then shows as exact amounts, never as half each). The line under the split is what will be signed,
+  odd cent and all: "5.00 EUR each, split evenly between 2 (Ben 5.01 EUR)" (`owedAfter`). Money the form can't hold stays as text with one line why and "tell your assistant": a receipt's
+  items, more than one payer, cash lots, what the bank charged (the name, day, kind, place and note still change). A
+  rate someone gave keeps the currency. Rates follow the server's correction rules (Views in one currency); `said_by`
+  is kept only on a fix by the entry's own signer, else one line says it goes (as `voiceOf`). A payment: amount, day,
+  note; who paid whom and `via` stay.
+- Nothing changed: "Nothing changed yet, so there is nothing to sign." The page asks the server for what is new before
+  the passkey, and signs on the latest record; when that ask fails, nothing is signed and no passkey is asked. An entry
+  fixed or deleted meanwhile is said ("Ben deleted #12 meanwhile. Nothing was signed.") and nothing is signed; so is a
+  tab closed meanwhile ("Ana closed this tab, so nothing more can be added. Nothing was signed."), and a record replaced
+  by the group's rebuilt one: the form is bound to the entry's hash, not just its number ("#12 is another entry now: the
+  record was replaced. Nothing was signed.").
+
+**Mark paid** (Settle up, any view): the confirm has the amount (the row's whole, prefilled) and the day (today; another
+day may be picked, a day to come is pointed out: "That day hasn't come yet."), and says what that leaves ("20.00 EUR left
+after this.", or "That's 5.00 EUR more than owed: Ana then owes you 5.00 EUR."; with more people, when Settle up then
+pairs anew, no pair is named, only where the payer then stands: "You then owe 9.00 EUR in all; Settle up works out anew
+who pays whom."). In the view in one currency it signs a payment in that currency (with the rates of any new entry: none in
+the main currency, else that day's market rate into it), so that view moves by exactly what was paid, and says "It's
+saved as a payment of 40.00 EUR, beside what is open in ARS and USD under Each currency." A row that view shows apart
+(no rate for its day) is not settled there by a payment that converts at its own day's rate, and the confirm says so:
+"This row has no rate for its day, so in USD it stays open as it is. The payment counts there at today's rate, as 10.53
+USD: Ben is then owed 10.53 USD in all there. Under Each currency it settles this row." A closed tab offers no Mark
+paid, Pay or Ask to pay: nothing more can be added there. An open request between the
+two sides: "This closes your request of 19 Dec, whatever the amount." (`web/pay-part.ts`). Pay's sheet leads to the
+same confirm.
 
 The browser stores (localStorage, per group): the view key, my member id and credential id, the last seen head
 `{seq, hash}`, the highest record it showed in History (`chit:seen:<group>`, for the History tab's count) and the
-person's ticks (`chit:tick:<group>`: `{v, upTo, holes, extra, head}`, private to that browser; `chit:ticked-once`:
+person's ticks (`chit:tick:<group>`: `{v, upTo, holes, extra, head}`, kept in that browser, and with `TICK_SYNC` also on the server; `chit:ticked-once`:
 this browser has ticked once, the first-use line under History's title is gone). While an answer is out: `joining`
 (the member and credential id of a join sent from here) and `starting` (when a new group or tab was sent). Never the
-session seed after showing it. Fork check, against the head stored when the server was asked: if the fetched chain's
-event at that seq has a different hash, show a red "history was rewritten" banner.
+session seed after showing it. Fork check: with a local copy, a server chain that is shorter or differs from it keeps the copy on screen with "The
+server's history differs from this phone's copy…"; otherwise, against the head stored when the server was asked, a
+different hash at that seq says "History was rewritten…" and fewer entries "History was cut…" (red, in both cases).
 
 ## Notifications (`src/server/push.ts`, `push-text.ts`, `webpush.ts`; `web/notify.ts`, `notify-logic.ts`, `sw.js`)
 
@@ -834,7 +908,7 @@ name is added when that phone follows several groups. Tapping opens `/g/<group>?
 **Two choices, off is off.** "Only what changes my balance" (the default) or "Everything new". On without a tap only where
 this phone already allows Chit's notifications, its passkey says who reads, and nothing was chosen for this group
 (`autoOn`); elsewhere one offer over History on a phone, until "Not now". (Balance: a happening whose paid-minus-owed for
-the reader is not zero.) A reader with nothing left gets no message at all.
+the reader is not zero, a payment request to them or its withdrawal, and a tab closed.) A reader with nothing left gets no message at all.
 
 **Sending.** RFC 8291 aes128gcm (one record, header 86 bytes, body at most 4096) and RFC 8292 VAPID ES256 with
 `node:crypto` only (tested against RFC 8291 Appendix A). JWT: `aud` = the push service's origin, `sub` =
@@ -847,8 +921,8 @@ hourly, while the message is less than 24 h old (counted from its first entry); 
 **A push file that can't be opened** (damaged, read-only, held by another process) turns notifications off until a restart
 and logs one line; the server starts and serves the record as ever.
 
-**The machine stops when idle** (`min_machines_running = 0`, kept; no outside scheduler). On SIGTERM, within 3 s (Fly's
-default kill timeout is 5 s): every open window is handed over, then every outbox row is tried once, also those waiting
+**The machine stops when idle** (`min_machines_running = 0`, kept; no outside scheduler). On SIGTERM, after up to 2 s for chain
+lookups (`CHAIN_LOOKUP`), within 3 s (Fly's default kill timeout is 5 s): every open window is handed over, then every outbox row is tried once, also those waiting
 for a later try. At the deadline what is still out is cut off, and answers that came back are noted first (a 2xx is
 deleted, so it is not sent again). The next start hands every group over from its cursor and tries every waiting row
 once, whatever its next try said; rows older than 24 h are dropped. A message sent 3 h or more after it was logged ends
@@ -890,8 +964,8 @@ drops out at its next message (410).
   says whose they are ("This phone gets everything new in Patagonia, for Ben.") when that is not who the phone reads
   for.
 
-**The card** (`web/notify.ts`). The welcome's last card after create or join, and a section of the Group tab (before
-"Your passkey"); nowhere else. States: hidden (no key on the server), on ("This phone gets everything new in
+**The card** (`web/notify.ts`). The welcome's last card after create or join, a section of the Group tab (before
+"Your passkey"), and on a phone one offer over History until "Not now" (above); nowhere else. States: hidden (no key on the server), on ("This phone gets everything new in
 Patagonia", the two choices, Turn off), off (what will come, the two choices, "Notify me"), blocked ("Notifications for
 Chit are blocked on this phone" and how to allow them on this kind of phone, Check again), not supported, iPhone not on
 the Home Screen (three drawn steps), iOS too old, and "who are you" (one passkey check) when the phone does not know
@@ -951,8 +1025,8 @@ ordinary record (the same events, fold, fingerprints and checks) whose genesis s
 - `MEMBER_TABS` (needs `TAB_WRITES`): a person who is a joined member of a group here may start a tab with that
   group's passkey and no create key (`POST /api/groups` with no `x-create-key` or `x-create-code`), and
   `chit_start_tab` exists. Off: no new tables are made and that request is a 401 as before.
-- Deploy A of this build reads everything with both off: a stored tab and a stored close fold, show and take
-  entries (the floor a rollback lands on). Turning either off again never changes a record.
+- With both off, this build still reads everything: a stored tab and a stored close fold, show and take entries (so
+  on a server that ran an older version, the first deploy is this build with both off: the floor a rollback lands on). Turning either off again never changes a record.
 
 **Who may start one** (`MEMBER_TABS`): the genesis passkey's pkh (sha256 of its SPKI, b64url) must be the passkey of
 a joined, not removed member of some non-tab record on this server, found by folding that record (`member_pkhs` only
@@ -1147,7 +1221,7 @@ such a join (no link proof) by the rule above: the joining passkey's pkh is the 
 key is live, and the expiry is no later; else `not_authorised` or `bad_time`, nothing written. A stolen join link with
 someone else's `link=`: the page finds no such link of theirs, and the server would refuse it. The same URL again: the
 invite is used. A revoked or expired link, or its owner removed there: refused. "You're in Rio Carnival. Claude can
-log here now." No passkey of theirs on the phone, or a link this phone can't confirm as theirs: the usual join (a new
+log here now.", then, as on the welcome, what to tell it first and "No assistant? Add an expense by hand". No passkey of theirs on the phone, or a link this phone can't confirm as theirs: the usual join (a new
 passkey, a new Claude link to paste), with one plain line saying why. With the switch off the page reads `link=` as a
 plain invite and the server refuses a join that carries a key held elsewhere, as before.
 
@@ -1222,7 +1296,7 @@ Where a person stands across all their groups and tabs, at a glance. Two blocks 
 
 - **On the band: where you stand across all of it.** One number in one currency, and under it what is owed to you and
   what you owe, apart. It is the sum of the open balances the rows under it show (a group's as its page opens: its main
-  currency, people who settle together as one; a tab's per currency), each taken at today's market rate. Not entry by
+  currency, people who settle together as one; a tab's per currency), each taken at the latest market rate the device has (offline, the one it kept). Not entry by
   entry at the rates of their days: a debt paid back would then leave a few dollars that nobody owes. Closed tabs have
   none. Money with no rate into the currency is named, never added; a record that could not be loaded is named too.
 - **Under the lists: what you spent.** The person's own shares (never the group's totals), over time, by kind and by
@@ -1293,8 +1367,8 @@ open, and the list marks them "(archived 2026-12-20)".
 ## Ways to pay (`PAY_TO_WRITES`; added Dec 2026)
 
 Each person may list how they take money back (a Revolut tag, an IBAN, a crypto address), so whoever owes them copies
-it into their own bank or wallet app and marks the payment here. Chit sends nothing and reads no chain: it shows what
-the person signed, and records how a payment went. Others' lists are read-only and show only where money is paid.
+it into their own bank or wallet app and marks the payment here. Chit moves no money, and this part reads no chain (a
+lookup is `CHAIN_LOOKUP`, below): it shows what the person signed, and records how a payment went. Others' lists are read-only and show only where money is paid.
 
 **Fold rules** (`src/core/payto.ts` holds every rule and the list of crypto pairs, in one place; `src/core/chain.ts`
 and `src/core/money.ts` call it; additive: every earlier log folds to the same state and fingerprints, and a member
@@ -1353,8 +1427,34 @@ person's passkey, never invent one, record the payment with a neutral note ("Pai
 - The Group tab's "Ways to pay me", for the person signed in on this phone (switch on, record checked): their list,
   Remove, Add a way (Revolut, IBAN, USDC on Ethereum, USDC on Base, USDC on Solana), each checked by
   the fold's own rules before any passkey prompt, and one **Save with my passkey** for the whole list. "Everyone in the
-  group sees these. Only your passkey can change them."
-- Settle up: on a row I pay (or my party does), to someone with ways, **Pay** beside Mark paid (Each currency only, as
+  group sees these. Only your passkey can change them." When this device knows the person in more than one place, one
+  quiet line links to the start page: "Set them for all your groups and tabs at once".
+- The start page's **Ways to pay me** (a fold, `#ways`; when the server takes pay_to and this device knows the person
+  somewhere; `web/ways-all.ts`, `web/pay-all.ts`): the same list, fields and checks, saved to every group and tab
+  ticked there. Each is its own record, so each gets its own `pay_to`, one passkey check per place, one after the
+  other; the form says so before the tap ("Saves to 2 groups and 2 tabs: your phone asks for your passkey up to 4
+  times, once for each."; "up to": a place found to have the list already, or moved on, isn't asked). It starts from
+  the list set most recently, an emptied one too. A place never set, or holding one of the person's own lists (that
+  one, or one saved from the form since), is ticked; one with other ways is not, and says what Replace overwrites
+  ("Lake weekend has others now: Revolut @ana."); one emptied on purpose stays so unless ticked; one that has the list
+  already has nothing to sign. A box unticked by hand stays unticked through saves and looks; one ticked by hand (or
+  by Replace) holds only while the place has the ways it had then. Two of the same name show who else is in them, or
+  when their last entry was ("with Ben, Cy", "last entry 6 Dec"). Left out, with why: a
+  closed tab, a record that doesn't check out, one this device can't sign in (not known there, another passkey,
+  removed), and one that can't be looked at now; a record this device has no one in isn't fetched. Archived groups
+  take it and stay archived (a pay_to isn't money). With a way half typed there is no Save ("Add this way or cancel
+  it, then save."): an emptied list is never signed by a slip. Right before each prompt: a fresh look (no prompt when
+  it fails), the list there unchanged since it was drawn (else "Changed on another device meanwhile", the record's
+  own line beside it), the server's head still the checked one and no other window having seen more, and this device
+  still the same person there (read again, else nothing is signed; read once more right before sending, else nothing
+  is sent; signing in or out elsewhere, even mid-save, starts the form again from the records, nothing typed or
+  ticked kept).
+  Progress stands beside each, and a screen reader hears each step. One that fails doesn't stop the others, except a
+  passkey check cancelled or timed out: the ones after it aren't asked. The outcome counts each kind apart: saved,
+  had them already, not confirmed (the answer lost and the record not reachable to ask), not saved, not asked. A second
+  look settles a lost answer: saved only when its own entry is in the record; the same ways without it say "Has them
+  now (maybe from another device)". A second tap does nothing until the records were looked at again afterwards.
+- Settle up: on a row I pay (or my party does), to someone with ways, **Pay** beside Mark paid (in every view, as
   Mark paid). It opens a sheet inside the row: the payee's ways as chips; the picked one in full with Copy (IBAN: Copy
   IBAN, Copy name; Revolut: Copy and Open Revolut; crypto: the full address, "send on Base only", and the amount: USDC
   at today's market rate into USD, or "no rate here right now" with the amount owed);
@@ -1369,6 +1469,27 @@ person's passkey, never invent one, record the payment with a neutral note ("Pai
   payment details on 22 Dec, signed by their passkey. Check with Ana before sending money." Got it is kept on this
   phone, per change. No pay_to shows in History; a payment's card says "via USDC on Base · to 0x4b1e…a07d" (and the
   transaction, short). Member Details: "takes Revolut, IBAN · set 14 Dec".
+
+### Later: one passkey check for all of them (not built)
+
+Today every place costs one Face ID, because a passkey signature covers one event: its challenge is
+`sha256(signingBytes(event))`. One check could cover N events: the page builds all N (each on its own record's head),
+signs the challenge `sha256(canonical(["chit-batch", [h1 … hN]]))` once, where `hi` is event i's signing hash, and each
+event carries the same assertion plus the list of hashes (or a Merkle path to the root). A checker then accepts event
+i when its own hash is in the list and the assertion over the list's hash checks against the member's passkey.
+
+- Fold and `scripts/verify.ts`: `checkSig` learns this second shape for passkey events (pay_to first, perhaps only),
+  with the same canonical bytes in both, and test vectors shared by the two.
+- Compatibility: an older page or verifier would call such an event badly signed, so the whole record would stop
+  checking out there. A server switch (`BATCH_SIGS`, off by default) refuses them until every checker in use knows the
+  shape; pages make them only when `/api/config` says so. Records without one fold exactly as before.
+- Risks: one Face ID now writes into several records, and the passkey prompt shows none of it, so the list before the
+  tap must be all there is to see. A bad page of ours (an injected script, a bad deploy) could add a place, or another
+  kind of event, to the batch unseen: the fold takes the batch shape for pay_to only, which bounds that to where the
+  person is paid. Each record's members see the other events' hashes (not their content, but how many places the
+  person is in; a Merkle path shows less), and the same assertion in two records shows they were signed together.
+  Each event stays bound to its record's head by `seq` and `prev`, so a batch can't be replayed later, and a place
+  that moved on meanwhile fails alone (a new check for it).
 
 ## Payment requests (`REQUEST_WRITES`; added Dec 2026)
 
@@ -1406,7 +1527,8 @@ answered, withdrawn or replaced by then is not told, nor one when Settle up show
 told too, so nobody pays what is no longer asked (not when they were asked again since), to the side it was withdrawn
 from then (`sideAt`), not to someone whose party it became since. Nobody else hears of either.
 
-**Assistant (MCP):** `chit_request_payment {from, cancel?, said_by?}` (only while on; a preview first, as every write):
+**Assistant (MCP):** `chit_request_payment {from, cancel?, said_by?}` (only while on; like other writes, a clear ask saves in one call with
+`confirmed: true`):
 "me" is the speaker (`said_by`), as on every write; the figure is worked out on the state the write goes on (the rate
 tables fetched first); the preview's token covers which request is open between which sides, so a confirm after it was
 answered, withdrawn or asked again gets a new preview; it says the figure owed now, that they are told by phone and by their assistant, a hint when the asker lists no ways,
@@ -1426,7 +1548,8 @@ request, the same two sides, something still owed; else it says why and signs no
 "Ana asks you to pay 30.00 EUR", "What Settle up shows now · asked 19 Dec", "Ana's ways, signed by their passkey: IBAN
 or USDC on Base." (the request itself may come from an assistant's session key, so the card claims no signature for
 it), and **Pay**. When Settle up (Each currency, parties together) has that very figure as one row, Pay opens that
-row's pay sheet (Mark paid when Ana lists no ways); when the figure mixes currencies there is no such row, so the card
+row's pay sheet (Mark paid when Ana lists no ways); so does a figure in the main currency made of several, when the view
+in that currency has it as one row; when there is no such row, the card
 opens Ana's ways on itself (chips, the picked one in full with Copy, as the sheet; for crypto the whole figure at
 today's rate, or no single amount when a part has no rate here) and says to tell the assistant what was sent or to mark
 the rows on Settle up; the panel closes once it no longer applies. The figure is redrawn when market tables arrive. A tapped notification lands
@@ -1468,17 +1591,18 @@ next_at, tries, notified. Rewritten at each lookup.
   `wrong_amount` (it moved the token to `via.to`, but not the payment's amount: a 0.01 USDC transaction proves no
   30 USD payment; "That transaction moved 0.01 USDC to Ana's address; the payment is 30.00 USD (≈ 30.00 USDC)"). No
   market table for the payment's day: found, its `match` is `unchecked` ("the amount isn't checked: no market rate
-  of …"), no chip and no push until a later lookup can compare it.
+  of …"), no chip and no push until a later lookup can compare it. A row already `final` is not looked up again, so it
+  stays `unchecked`.
 - Without: a search (`findTransfer`) for a transfer to `via.to` of the expected amount, from the payment's time minus
   72 h to plus 72 h (never past now); no table for that day: the row says so and waits. The payer's own listed address
   of the same pair, if any, ranks a transfer from it first (never required). The best candidate (`match`) whose
   transaction is not reserved (below) is taken. Once found, later lookups check that transaction only; if it
   disappears (a reorg), the search starts again.
-- **Whose it is:** a transfer is said to be the payer's ("Ben's payment", "Found on Base") only when the payer gave the
-  transaction, or it came from one of the payer's own listed addresses of that pair (`proven`, worked out at each
+- **Whose it is:** a transfer is said to be the payer's ("Ben's payment", "Found on Base") only when the payment names
+  that transaction (`via.tx`, as whoever logged the payment gave it: any member may log one), or it came from one of the payer's own listed addresses of that pair (`proven`, worked out at each
   read from the list in force); otherwise it may be someone else's payment of the same amount: "a matching transfer".
-- **One transfer pays one payment:** a transaction a row found (`pending`, `seen`, `final`) stays reserved for that
-  row's correction chain (the payments linked by `replaces`), voided and replaced rows included. A correction may find
+- **One transfer pays one payment** (within one group): a transaction a row found (`pending`, `seen`, `final`) stays
+  reserved for that row's correction chain (the payments linked by `replaces`), voided and replaced rows included. A correction may find
   its payment's transaction again; any other payment's search skips it, and a payment that names it as its `via.tx`
   gets `taken` ("That transaction is already matched to payment #12"), without asking a node.
 - An error the engine raises for the question itself (a malformed hash) makes the row `failed`; a node that is slow,
@@ -1498,7 +1622,8 @@ lookup at a time per network in a process; a timer and a read asking for the sam
 makes the rows of crypto payments of the last 72 h that have none (a server that got the switch later).
 
 **Limits** (counted in the process's memory): at most 60 lookups an hour per group, 12 a minute per network (a search
-is up to 30 requests, so this stays under the public nodes' 100 requests per 10 s), and 8 waiting per network. A
+is up to 30 requests, so on average this stays under the public nodes' 100 requests per 10 s; a burst can still meet
+their limit, and the lookup is then tried again on the schedule), and 8 waiting per network. A
 scheduled or read's lookup past one is put off until it frees (at least 15 s; the row keeps its state): nothing queues
 without bound. A forced lookup (`chit_check_payment`) never asks a node about a row with its final answer (`final`,
 `wrong_transfer`, `wrong_amount`, `taken`, `failed`), nor within 30 s of the row's last lookup, and past a limit it

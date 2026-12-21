@@ -56,6 +56,11 @@ export interface GroupStore {
 
 const PREFIX = "chit:g:";
 
+/** The localStorage key a group's record is kept under (another tab's change to it comes as a storage event). */
+export function groupKey(group: string): string {
+  return PREFIX + group;
+}
+
 export function loadGroup(group: string): GroupStore | null {
   try {
     const raw = localStorage.getItem(PREFIX + group);
@@ -221,6 +226,14 @@ export function forgetLink(key: string, group: string): void {
 
 export function listGroups(): Array<{ group: string; name: string; viewKey: string }> {
   return listAll().map(({ group, name, viewKey }) => ({ group, name, viewKey }));
+}
+
+/** This phone knows its person is in another group: a link it made or added there, or another group they are in here
+ * (a passkey of theirs signed in; a group only looked at through its link, or a tab, doesn't count: no Claude link came
+ * with it). With LINK_REUSE on, the page then offers the link they already use (the Group tab's "Use my existing link
+ * here too", the welcome's "Already use Chit in Claude?"). */
+export function knownElsewhere(group: string): boolean {
+  return loadLinks().some((r) => r.group !== group) || listAll().some((g) => g.group !== group && !!g.store.me && !g.store.tab);
 }
 
 /** Every group and tab this phone knows, with what it remembers of each (sorted by name). */

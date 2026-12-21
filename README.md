@@ -10,18 +10,20 @@
 </p>
 
 <p align="center">
-  <img src="docs/screens/dashboard-light.png" width="240" alt="The group dashboard: who owes whom, verified on this phone">
-  &nbsp;
-  <img src="docs/screens/add-open.png" width="240" alt="Adding an expense on the dashboard, split three ways">
-  &nbsp;
-  <img src="docs/screens/history-open.png" width="240" alt="History: a corrected taxi, a voided payment, a signed note">
+  <img src="docs/screens/chat.png" width="320" alt="Talking to Claude, drawn: a receipt and a voice note, two questions answered with a tap each, then the dinner saved as entry 12 and signed">
 </p>
 
-```
-you:     [receipt photo] "I paid 140k with tip. I had half the lamb and the empanadas. Rest is Ben and Cy."
-Claude:  shows the split  ->  you: "yes"  ->  saved as #12, signed
-anyone:  "who owes what?"  ·  "simplify debts"  ·  "I paid Ben 50 USD"
-```
+**Say what you paid, by voice or with a photo.** Claude asks only what the receipt can't tell it, you tap an answer,
+and the entry is saved and signed. Then ask anything: *who owes what?* · *simplify debts* · *I paid Ben 50 USD*.
+
+<p align="center">
+  <img src="docs/screens/dashboard-light.png" width="240" alt="A group's page: who owes whom, checked on this phone, and the history">
+  &nbsp;
+  <img src="docs/screens/home.png" width="240" alt="The start page: every group and tab, and where you stand across them">
+</p>
+
+> **Early days.** Chit is in early development. It works, and we use it every day, but expect rough edges. Something
+> odd, missing or wrong? [Open an issue](https://github.com/cptmikx/chit/issues). Pull requests are very welcome.
 
 ## What it is
 
@@ -36,8 +38,9 @@ Four rules shape everything:
    itself (where the browser allows it).
 2. **No balance without a record.** Balances are computed from the entries, on the server and again on each phone.
    To change who owes what, you append an entry. There is no other door.
-3. **Everyone can fix everything, in the open.** Any member can correct or void any entry, by telling their assistant
-   (the page itself can't yet). The fix is a new signed entry; the old one stays visible, struck through.
+3. **Everyone can fix everything, in the open.** Any member can correct or delete any entry, by telling their
+   assistant or with Fix and Delete on the entry's card. The fix is a new signed entry; the old one stays visible,
+   struck through.
 4. **The server is a dumb shelf.** It keeps entries in order and stores no member's signing key. Your connector link is
    one, and passes through the server each time your assistant uses it (see [Status](#status)).
 
@@ -48,17 +51,19 @@ charged, what the cash cost, or that day's public market rate, marked automatic.
 
 Also in the box:
 
-- **With one friend, no group.** A private tab for two: who paid, split evenly or one owes it all. On a new phone, "Find
-  my tabs" on the start page brings them over.
+- **With one friend, no group.** A private tab for two: who paid, split evenly or one owes it all. On a new phone, open
+  one of your groups there; then "Find my tabs" on the start page brings them over.
 - **A new group from the chat.** "Make a group for the ski trip with Ben and Cy": your assistant gives you a link, one
   Face ID makes the group and invites them, and it can log there at once, before anyone has joined. Friends you already
   share a group with can skip the link, if you say so for each: it waits on their Chit start page.
-- **Notifications, if you want them.** One short message when someone changes your balance (or for everything new, your
-  choice), straight from your server to your phone. Off until you tap "Notify me" (a phone the server doesn't know
-  as yours asks for your passkey once); your other groups then follow on a phone it knows, and each can be turned off.
+- **Notifications, if you want them.** One short message when someone changes your balance or asks you to pay (or for
+  everything new, your choice), sent by your server through your phone's push service, encrypted for that phone. Off
+  until you tap "Notify me" (a phone the server doesn't know as yours asks for your passkey once); your other groups
+  then follow on a phone it knows, and each can be turned off.
 - **Tick off what you've seen.** A private mark in History, the same on each of your devices. The others in the
-  group never see it.
-- **Ways to pay, and asking for it.** List your Revolut tag, IBAN or USDC address, signed by your passkey. "Ask to pay"
+  group never see it. With tick sync on, the server keeps it, outside the record, so whoever runs the server could.
+- **Ways to pay, and asking for it.** List your Revolut tag, IBAN or USDC address, signed by your passkey, in one group
+  or from the start page in all of them at once (one passkey check for each). "Ask to pay"
   tells the person who owes you, with your details ready to copy. Chit never moves money itself, and "paid" means someone
   said so.
 - **Where you stand, across everything.** The start page adds up all your groups and tabs, worked out on your phone.
@@ -79,8 +84,8 @@ Also in the box:
 - **Balances are a pure function of the events**, in whole minor units per currency. The record
   holds no balance.
 - **Two check codes** are a short form of it all (`#47 · K7Q2-M9XA` for the record, `G·A1B2-C3D4` for the membership).
-  Same code on two phones means the same history. Your assistant gets them with each answer and is told to warn you if
-  one it saw earlier changes.
+  Same code on two phones: a quick sign of the same history (8 characters of the hash; `scripts/verify.ts` checks the
+  whole chain). Your assistant gets them with its answers and is told to warn you if one it saw earlier changes.
 - **Verify without trusting the server:** `node scripts/verify.ts record.json` rebuilds the chain with this repo's
   code from a record downloaded on the dashboard.
 
@@ -124,11 +129,12 @@ It prints a dashboard link. All settings (`PORT`, `DB_PATH`, `PUBLIC_ORIGIN`, ..
 ## Connect your assistant
 
 Joining or creating a group ends on a page with **your connector link** (`https://<server>/mcp/<secret>`). It is
-your key: anyone with it can add entries as you. Lost or leaked? Revoke it on the dashboard under Group › My links, in
-every group and tab that uses it, and make a new one.
+your key: anyone with it can add entries as you. Lost or leaked? Revoke it on the dashboard under Group › My links
+(Settings › My links in a tab), in every group and tab that uses it, and make a new one.
 
-With Claude as the worked example: **Settings** (in some apps **Customize**) › **Connectors** › **Add custom
-connector**, paste the link, name it `Chit`, sign-in none. Then, in a new chat: *"show the chit group"*.
+With Claude as the worked example: **claude.ai** › **Customize** › **Connectors** › **Add custom connector**, paste
+the link, name it `Chit` (no such button in the Claude app? use claude.ai in a browser, once). Then, in a new chat:
+*"show the chit group"*.
 
 **Used day to day with Claude.** Chit speaks MCP over Streamable HTTP, so other assistants that can add a remote MCP
 server by URL should work with the same link, but they are untested. One that can send its own header can use
@@ -173,7 +179,7 @@ of free disk. `npm run e2e:screens` runs its main part and refreshes the picture
 
 ## Status
 
-Young: started in December 2026 and used daily by a small group of friends. **Not audited.** Known limits, also
+Early development: started in December 2026 and used daily by a small group of friends. **Not audited.** Known limits, also
 spelled out in [docs/DESIGN.md](docs/DESIGN.md):
 
 - Whoever runs the server sees connector links as they pass, so it could add entries as a member until that link
@@ -191,7 +197,7 @@ spelled out in [docs/DESIGN.md](docs/DESIGN.md):
 
 ## Contributing
 
-Issues and pull requests are welcome. Setup, tests and the few rules (changes to money, signing or the fold need
+Chit is early, so every issue and pull request counts: a bug, a confusing word, a missing feature. Setup, tests and the few rules (changes to money, signing or the fold need
 tests and a second review): [CONTRIBUTING.md](CONTRIBUTING.md). Found a security problem? Please report it
 privately: [SECURITY.md](SECURITY.md).
 
@@ -201,17 +207,32 @@ Docs: [docs/README.md](docs/README.md).
 
 Chit is free, and always will be: no plans, no premium, no ads. We made the bill splitter we couldn't find, and we
 love working on it. A star, a bug report or a fix helps a lot. And if Chit made your life a little easier, you can
-chip in. Send only the coin named, on
-its own network (USDC and USDT: on Ethereum):
+chip in. Each address takes only the coins and networks named with it:
 
-| coin | address |
-|---|---|
-| BTC | `bc1qre9l3ee860z39cj2xk6sna92k9zc58xes304ga` |
-| ETH (also USDC, USDT) | `0xEf66b8a2B8b3e777232E336789B7773Ba0d5bEb3` |
-| ADA | `addr1qyr57xz7t7n7td8fgxsfuxdvpl9yech0nvnjmvnqz2n2x8jfpdagr08xhhusyxvl8wgmk96yf3maxefaqnj63gflwvcsmr92aw` |
-| SOL | `AZPHGvMc7NpMENga1aC9VjbNLQ2ZAHKcEXeRjnvU8ZHw` |
-| ZEC | `t1LXdJFbdiAr5PUTaynS98kS22fgs4Cn9zd` |
-| XMR | `45WG7jAmbksfLdrAjsADYBdarKFasaciU8RUvrqmcM8TgKbgTVdVN9P6BUsexqbgrCgNQmDrsoyAj7bdvNaoV3rEDS747Vu` |
+**BTC** (Bitcoin)
+```
+bc1qre9l3ee860z39cj2xk6sna92k9zc58xes304ga
+```
+**ETH, USDC, USDT** on Ethereum, Base, Optimism or Arbitrum
+```
+0xEf66b8a2B8b3e777232E336789B7773Ba0d5bEb3
+```
+**SOL, USDC, USDT** on Solana
+```
+AZPHGvMc7NpMENga1aC9VjbNLQ2ZAHKcEXeRjnvU8ZHw
+```
+**ADA** (Cardano)
+```
+addr1qyr57xz7t7n7td8fgxsfuxdvpl9yech0nvnjmvnqz2n2x8jfpdagr08xhhusyxvl8wgmk96yf3maxefaqnj63gflwvcsmr92aw
+```
+**ZEC** (Zcash)
+```
+t1LXdJFbdiAr5PUTaynS98kS22fgs4Cn9zd
+```
+**XMR** (Monero)
+```
+45WG7jAmbksfLdrAjsADYBdarKFasaciU8RUvrqmcM8TgKbgTVdVN9P6BUsexqbgrCgNQmDrsoyAj7bdvNaoV3rEDS747Vu
+```
 
 Only the addresses in this README at github.com/cptmikx/chit are ours. A fork or a message showing others is not.
 

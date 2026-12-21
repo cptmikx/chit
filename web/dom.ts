@@ -335,14 +335,15 @@ export function secretPanel(o: SecretPanelOpts): HTMLElement {
 
 /**
  * Adding a connector link, with Claude as the worked example (other assistants take the same link wherever they add a
- * custom connector); the last step is a first thing to say, as a chat bubble. One source for the welcome's "Log by
- * talking" card and the Group tab's "New connector link" panel.
+ * custom connector); the last step is a first thing to say, as a chat bubble. The Group tab's "New connector link"
+ * panel (the welcome has its own, shorter steps: web/welcome.ts).
  */
 export function connectorSteps(): Kid[] {
   return [
-    h("span", null, "Open ", h("b", null, "Settings"), " (in some apps ", h("b", null, "Customize"), ") › ", h("b", null, "Connectors"), " › ", h("b", null, "Add custom connector"), "."),
+    // the welcome's words (web/welcome.ts): the same path and name, no sign-in line
+    h("span", null, h("b", null, "claude.ai"), " › ", h("b", null, "Customize"), " › ", h("b", null, "Connectors"), " › ", h("b", null, "Add custom connector"), ". No such button in the Claude app? Use claude.ai in a browser, once."),
     h("span", null, "Paste the link."),
-    h("span", null, "Name it ", h("b", null, "Chit"), ". Sign-in: ", h("b", null, "none"), "."),
+    h("span", null, "Name it ", h("b", null, "Chit"), "."),
     h("span", null, "In a chat, try:", h("span", "bubble", "what do I owe?")),
   ];
 }

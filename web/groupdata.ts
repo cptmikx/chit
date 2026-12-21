@@ -406,6 +406,13 @@ export class GroupData {
     return null;
   }
 
+  /** A pull that starts now: one already on its way may have been answered before the latest entry came (a fix or a
+   * delete is checked on the record as it is when the person taps). Never throws. */
+  async pullNow(): Promise<boolean> {
+    const was = this.pulling ? await this.pulling : false;
+    return (await this.pull()) || was;
+  }
+
   /** Fetch only new events and apply them. Returns true when something changed. Never throws. */
   pull(): Promise<boolean> {
     this.pulling ??= this.doPull().finally(() => {

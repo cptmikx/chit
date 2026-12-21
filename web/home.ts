@@ -10,6 +10,7 @@ import { canFindTabs, dropIfGone, findMyTabs, syncMyTabs } from "./mytabs.ts";
 import { invitesSection, refreshInvites } from "./invites.ts";
 import { listAll, loadGroup, saveGroup, type GroupStore } from "./store.ts";
 import { homeSummary, otherOf, tabMemo } from "./tab-view.ts";
+import { waysOffered, waysSpot } from "./ways-all.ts";
 
 /**
  * "/". With tabs about (this phone knows one, or the server makes them): People (each friend you keep a tab with) and
@@ -23,13 +24,14 @@ export function renderHome(root: HTMLElement): void {
   // group; otherwise the explainer. What the server allows is remembered, so the page is drawn once, right, without
   // first showing the other one; a first visit waits for the server's answer (briefly; "Loading…" until then).
   const which = (c: HomeConfig | null): string =>
-    all.some((g) => g.store.tab) || (c?.tabs && all.length) ? `split:${c?.member_tabs === true}:${c?.member_tabs === true && c.tick_sync}` : "classic";
+    (all.some((g) => g.store.tab) || (c?.tabs && all.length) ? `split:${c?.member_tabs === true}:${c?.member_tabs === true && c.tick_sync}` : "classic") + `:${c?.pay_to === true}`;
   let shown = "";
   const show = (c: HomeConfig | null) => {
     const w = which(c);
     if (w === shown) return;
     shown = w;
-    if (w === "classic") classicHome(root);
+    waysOn = c?.pay_to === true;
+    if (w.startsWith("classic")) classicHome(root);
     else {
       const [, start, find] = w.split(":");
       findable = find === "true";
@@ -43,7 +45,7 @@ export function renderHome(root: HTMLElement): void {
     if (wait) clearTimeout(wait);
     // offline: the page as remembered (or the explainer on a first visit), nothing kept
     if (!c.reached) return show(kept);
-    keepConfig({ tabs: c.tabs, member_tabs: c.member_tabs, tick_sync: c.tick_sync });
+    keepConfig({ tabs: c.tabs, member_tabs: c.member_tabs, tick_sync: c.tick_sync, pay_to: c.pay_to });
     show(c);
   });
   // coming back to the page (a Home Screen app stays open for days): what was started elsewhere meanwhile
@@ -69,14 +71,14 @@ export function renderHome(root: HTMLElement): void {
   window.addEventListener("pageshow", (e) => e.persisted && again());
 }
 
-type HomeConfig = { tabs: boolean; member_tabs: boolean; tick_sync: boolean };
+type HomeConfig = { tabs: boolean; member_tabs: boolean; tick_sync: boolean; pay_to: boolean };
 const HOME_CONFIG_KEY = "chit:home-config";
 
 /** What the server allowed last time (tabs), for drawing "/" at once. */
 function keptConfig(): HomeConfig | null {
   try {
     const v = JSON.parse(localStorage.getItem(HOME_CONFIG_KEY) ?? "null") as unknown;
-    if (v && typeof v === "object" && typeof (v as HomeConfig).tabs === "boolean" && typeof (v as HomeConfig).member_tabs === "boolean") return { ...(v as HomeConfig), tick_sync: (v as HomeConfig).tick_sync === true };
+    if (v && typeof v === "object" && typeof (v as HomeConfig).tabs === "boolean" && typeof (v as HomeConfig).member_tabs === "boolean") return { ...(v as HomeConfig), tick_sync: (v as HomeConfig).tick_sync === true, pay_to: (v as HomeConfig).pay_to === true };
   } catch {
     /* none */
   }
@@ -90,6 +92,12 @@ function keepConfig(c: HomeConfig): void {
     /* drawn again next time */
   }
 }
+
+/** "Ways to pay me" for all groups at once: offered when the server takes it (PAY_TO_WRITES) and this device knows the
+ * person somewhere; made once per visit, so a redraw of the lists keeps what is typed and ticked there. */
+let waysOn = false;
+let waysEl: HTMLElement | null = null;
+const ways = (): HTMLElement | null => (waysOffered(waysOn) ? (waysEl ??= waysSpot()) : null);
 
 /** A group archived (as this phone last saw it on its page) goes under Archived, out of the way. */
 function archivedFold(list: Array<{ group: string; name: string; viewKey: string }>): HTMLElement | null {
@@ -144,6 +152,7 @@ function classicHome(root: HTMLElement): void {
     brandBar(),
     added,
     groups,
+    ways(),
     h("h1", "hero", "Tell your Claude what happened. It keeps the books."),
     h("p", "lede", "An agent-first expense splitter for a few friends on the road."),
     h("ol", "how", ...steps.map(([a, b], i) => h("li", null, h("span", "num", String(i + 1)), h("div", null, h("p", "how-a", a), h("p", "how-b", b))))),
@@ -227,7 +236,7 @@ function splitHome(root: HTMLElement, canStart: boolean): void {
   replaceKids(
     root,
     brandBar(stats.on ? stats.tool : null, stats.on ? stats.band : null),
-    h("div", "home-grid", h("div", "home-lists", invitesSection(() => splitHome(root, startable)), people, groupSec, hint), stats.on ? stats.card : null),
+    h("div", "home-grid", h("div", "home-lists", invitesSection(() => splitHome(root, startable)), people, groupSec, hint, ways()), stats.on ? stats.card : null),
     h("p", "muted center", groups.length ? "Got a link? Open it as you got it." : "Got an invite link? Open it on this phone."),
   );
   if (!refreshedAt) void refreshAll(root);

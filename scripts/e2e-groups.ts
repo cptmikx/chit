@@ -260,6 +260,10 @@ export async function groupsFlow(kit: TabKit, tmp: string, screens: string): Pro
       const done = await cy.waitFor<string>(kit.errorOr("#app", "document.querySelector('#joined-title')?.textContent || null"), "You're in", 30_000);
       must(!done.startsWith("ERROR"), "Cy joined", done);
       check(done === "You're in Rio Carnival", "'You're in Rio Carnival'", done);
+      // what to tell Claude first, and the by-hand way, as on the welcome
+      const panel = await cy.eval<Json>("(() => { const w = document.querySelector('#joined-title')?.closest('.welcome'); return { say: w?.querySelector('.bubble')?.textContent ?? '', hand: !!w?.querySelector('.w-hand .linkish'), hide: !!w?.querySelector('.welcome-hide') }; })()");
+      check(panel.say === "Rio Carnival: I paid 60 for dinner, split evenly" && panel.hand && panel.hide, "then what to tell Claude, the by-hand way and a way to hide it", panel);
+      await shot(cy, "joined-claude", () => top(cy), false);
       const after = await cy.passkeys();
       check(after.count === before.count && after.signCount === before.signCount + 1, "one signature, no new passkey", { before, after });
       const g = await kit.ok(cyMcp, "chit_group", { group: "Rio Carnival" });

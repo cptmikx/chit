@@ -28,8 +28,9 @@
  *   (push.ts); not again for a correction of a payment they were told about.
  * - Text a node sends (errors, notes) is made one line of printable characters, at most NOTE_MAX long, before it is
  *   stored or shown.
- * - What leaves the server: the payee's address, the transaction hash, the amount and the time window, to the public
- *   node of that network (or the one CHAIN_RPC_* names). No name, nothing about the group. Never logged.
+ * - What leaves the server: the payee's address (and, for a token, its contract, mint or token account), the
+ *   transaction hash or signature, and the search window (block numbers, or Solana's paging cursors), to the public node of that network (or the one CHAIN_RPC_* names). The amount is
+ *   compared here and never sent. No name, nothing about the group. Never logged.
  *
  * What is found is not part of any record: nothing is signed, folded or hashed from it, and the page and the assistant
  * say it was found by the server on a public node.

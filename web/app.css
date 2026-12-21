@@ -1085,7 +1085,7 @@ details.slip-group > .ent-face::after { content: none; }
 
 /* "You've seen up to here": a pencil tick, the words, then a pencil line drawn by hand to the edge (a day is only a
    small label: the line is the one rule in the list) */
-.seen-line { position: relative; z-index: 2; top: -5px; display: flex; align-items: center; height: 0; margin: 0; pointer-events: none; color: var(--pencil); font-size: 13px; font-weight: 700; letter-spacing: 0; }
+.seen-line { position: relative; z-index: 2; display: flex; align-items: center; height: 22px; margin: 0; pointer-events: none; color: var(--pencil); font-size: 13px; font-weight: 700; letter-spacing: 0; }
 .seen-tab { flex: none; display: inline-flex; align-items: center; height: 20px; margin-left: 16px; padding: 0 8px 0 6px; border-radius: 999px; background: var(--bg); }
 .seen-tick { flex: none; width: 16px; height: 16px; overflow: visible; }
 .seen-tick path { stroke-width: 2.6; }
@@ -1096,10 +1096,8 @@ details.slip-group > .ent-face::after { content: none; }
 .seen-line.draw { animation: seen-in var(--settle-ms) ease-out both; }
 @keyframes seen-in { from { opacity: 0; } }
 @keyframes pencil { from { stroke-dashoffset: 1; } }
-/* the list's gap after the line is taken back by what follows it: with the line or without, no row moves */
-.seen-line + .trow { margin-top: -10px; }
-.slips > .seen-line { top: -11px; }
-.slips > .seen-line + .day { margin-top: -22px; }
+/* in a gap of its own between two rows (the list's 10 px each side); between two days, the days' wider gap is cut back */
+.slips > .seen-line { margin: -10px 0; }
 .slips > .seen-line .seen-tab { margin-left: 0; padding-left: 4px; }
 
 /* History's line: the title, and while rows wait, "Tick off all N" at its end (on a phone it takes the reading hint's
@@ -1268,7 +1266,7 @@ details.m-more p { margin: 2px 0 0; }
 /* Seal with your passkey: folded away under My links, an optional extra */
 .seal-sum { display: inline-flex; align-items: center; gap: 8px; }
 .seal-sum .icon { color: var(--accent); }
-.seal-sum .opt, .talk-title .opt { padding: 2px 9px; border-radius: 999px; background: var(--surface-2); color: var(--ink-3); font-size: 12px; font-weight: 700; letter-spacing: 0.01em; }
+.seal-sum .opt { padding: 2px 9px; border-radius: 999px; background: var(--surface-2); color: var(--ink-3); font-size: 12px; font-weight: 700; letter-spacing: 0.01em; }
 .seal-why { margin: 0 0 6px; font-size: 15px; line-height: 1.4; color: var(--ink-2); }
 .seal-info p { margin: 0; }
 .seal-card .btn { margin-top: 12px; }
@@ -1406,10 +1404,16 @@ details.m-more p { margin: 2px 0 0; }
 .me-card .me-t { font-weight: 700; color: var(--ink); }
 .me-card .btn { margin-top: 6px; }
 
-/* History's "Recap": everything in full colour, no ticks (pressed), on the title line beside "Tick off all" */
-.hh-actions { display: flex; align-items: center; gap: 8px; flex: none; }
-.dash .btn.recap-btn { flex: none; min-height: 40px; padding: 4px 14px; border-radius: 999px; font-size: 14.5px; font-weight: 600; color: var(--ink-3); }
-.dash .btn.recap-btn[aria-pressed="true"] { color: var(--ink); background: var(--surface); box-shadow: inset 0 0 0 1.5px var(--ink); }
+/* History's "Ticks" switch, on the title line beside "Tick off all": off = every row in full colour, no tick circles */
+.hh-actions { display: flex; align-items: center; gap: 10px; flex: none; }
+.tick-switch { flex: none; display: inline-flex; align-items: center; gap: 7px; min-height: 40px; padding: 4px 2px; border: 0; background: none; font: inherit; font-size: 14px; font-weight: 600; color: var(--ink-3); cursor: pointer; }
+.tick-switch .ts-track { position: relative; width: 32px; height: 18px; border-radius: 999px; background: var(--surface-2); box-shadow: inset 0 0 0 1.5px var(--ink-3); transition: background-color .15s; }
+.tick-switch .ts-knob { position: absolute; top: 3px; left: 3px; width: 12px; height: 12px; border-radius: 50%; background: var(--ink-3); transition: transform .15s; }
+.tick-switch[aria-checked="true"] { color: var(--ink); }
+.tick-switch[aria-checked="true"] .ts-track { background: var(--accent); box-shadow: none; }
+.tick-switch[aria-checked="true"] .ts-knob { transform: translateX(14px); background: var(--surface); }
+.tick-switch:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 8px; }
+@media (prefers-reduced-motion: reduce) { .tick-switch .ts-track, .tick-switch .ts-knob { transition: none; } }
 
 /* Settle up: someone owes me and I list no ways to be paid */
 .settle-ways { margin: 10px 0 0; font-size: 14px; line-height: 1.5; color: var(--ink-3); }
@@ -1610,7 +1614,7 @@ details.add-more[open] .more-sum { visibility: hidden; }
 .dash .fab:focus-visible { outline-offset: 3px; }
 .fab-away .fab { opacity: 0; transform: translateY(calc(100% + 28px)); pointer-events: none; transition: transform 0.22s ease-in, opacity 0.18s ease-in; }
 /* the inline "Add an expense" card is on screen: the + would only repeat it (and rest on the first screen's chips) */
-.adding .fab, .add-in-view .fab { opacity: 0; transform: scale(0.6); visibility: hidden; pointer-events: none; transition: transform 0.18s ease, opacity 0.18s ease, visibility 0s linear 0.18s; }
+.adding .fab, .add-in-view .fab, .welcome-in-view .fab { opacity: 0; transform: scale(0.6); visibility: hidden; pointer-events: none; transition: transform 0.18s ease, opacity 0.18s ease, visibility 0s linear 0.18s; }
 .fab[hidden], .dash:not([data-tab="history"]) .fab { display: none; }
 @media (max-width: 999px) {
   .wrap.dash:has(> .fab:not([hidden])) { padding-bottom: calc(108px + env(safe-area-inset-bottom)); }
@@ -1677,10 +1681,10 @@ body::before { content: ""; position: fixed; z-index: 6; top: 0; left: 0; right:
   .chev, details[open] > summary .chev { transition: none; }
   .btn:active { transform: none; }
   .add-card[open] > .add-body, details.add-more[open] > .more-body, .entry > details.opening[open] > .ent-body { animation: none; }
-  .plus-dot, .pchip, .pchip .av, .pchip-tick, .fab, .adding .fab, .add-in-view .fab, .fab-away .fab, .t-mark, .t-ask, .t-who { transition: none; }
+  .plus-dot, .pchip, .pchip .av, .pchip-tick, .fab, .adding .fab, .add-in-view .fab, .welcome-in-view .fab, .fab-away .fab, .t-mark, .t-ask, .t-who { transition: none; }
   .trow.settle > *, .trow.settle .ent-face *, .trow.settle path, .seen-line.draw *, .tick-toast.in { animation: none; }
   .tick-ring, .tick-ghost { transition: none; }
-  .fab-away .fab, .add-in-view .fab { transform: none; }
+  .fab-away .fab, .add-in-view .fab, .welcome-in-view .fab { transform: none; }
   .pchip:active, .fab:active { transform: none; }
 }
 
@@ -1715,23 +1719,42 @@ h1.invite-name { margin: 4px 0 0; color: #ffffff; font-size: clamp(34px, 10.5vw,
 .join-quiet { margin-top: 12px; }
 .badge.join-badge { margin-top: 22px; background: transparent; border-style: dashed; border-color: var(--rule-strong); }
 
-/* the welcome (top of the dashboard after joining or creating): one thing to do, the optional assistant, the tip */
+/* the welcome (top of the dashboard after joining or creating): the Claude link and its steps (the admin: Invite
+   first), adding by hand one quiet line, then the tip */
 .first-acts { display: grid; gap: 10px; margin-top: 14px; }
-.first-add .icon { stroke-width: 2.4; }
-.welcome .card.talk { margin-top: 16px; padding: 16px; }
-.welcome .talk-title { display: flex; align-items: center; gap: 8px; margin: 0 0 6px; font-size: 18px; }
-.welcome .talk-title .icon { color: var(--accent); }
-.talk-lede { margin: 0 0 14px; color: var(--ink-2); }
-.talk-lede b { color: var(--ink); }
-.talk-l { margin: 0 0 6px; font-size: 14px; font-weight: 600; color: var(--ink-2); }
-.talk .linkbox { margin-bottom: 10px; }
-.talk-actions .btn { flex: 1; }
-.talk-eg { margin: 16px 0 0; font-size: 14px; font-weight: 700; color: var(--ink-2); }
-.talk .steps { margin-top: 10px; margin-bottom: 4px; }
-.talk .steps .bubble { margin-top: 6px; font-size: 15px; }
-.talk .hint { margin-top: 2px; }
-.talk .warnbox { margin-bottom: 0; }
-.welcome .card.tip { margin-top: 12px; }
+.welcome .card.talk { margin-top: 14px; padding: 16px; }
+.welcome .talk-title { margin: 0 0 14px; font-size: 18px; }
+.talk-lede { margin: -6px 0 14px; color: var(--ink-2); }
+.w-steps { display: grid; gap: 18px; margin: 0; padding: 0; list-style: none; }
+.w-steps > li { display: grid; grid-template-columns: 26px minmax(0, 1fr); column-gap: 12px; align-items: start; }
+.w-steps .num { margin-top: -1px; }
+.w-steps .num.ok { background: var(--pos); }
+.w-steps .num .icon { width: 16px; height: 16px; stroke-width: 3; }
+.w-step { min-width: 0; }
+.w-step-t { margin: 1px 0 8px; font-size: 16px; font-weight: 800; line-height: 1.35; color: var(--ink); }
+.w-step .linkbox { margin: 0 0 10px; }
+.w-step .btn.big { width: 100%; }
+.w-key { margin: 10px 0 0; font-size: 15px; font-weight: 650; color: var(--ink); }
+.w-step .hint { margin-top: 4px; font-size: 14px; }
+.w-path { margin: 0; line-height: 1.5; color: var(--ink-2); }
+.w-path b { color: var(--ink); }
+.w-step .bubble { margin-top: 2px; }
+.w-reuse .reuse-form .btn { width: 100%; margin-top: 12px; }
+.w-reuse .status { margin-top: 8px; }
+.welcome .w-done { display: flex; flex-wrap: nowrap; align-items: center; gap: 8px; margin: 0 0 6px; }
+.w-done > span { min-width: 0; }
+.w-done .icon { flex: none; color: var(--pos); }
+.w-done:focus { outline: none; }
+.w-done:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.w-say { margin: 0; color: var(--ink-2); }
+.w-more { margin-top: 8px; }
+.w-more > summary { display: inline-flex; align-items: center; min-height: 44px; font-size: 15px; font-weight: 650; color: var(--ink-2); text-decoration: underline; text-underline-offset: 3px; cursor: pointer; list-style: none; }
+.w-more > summary::-webkit-details-marker { display: none; }
+.w-more > summary:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.welcome .w-more > .card.talk { margin-top: 4px; }
+.w-hand { margin: 6px 0 0; font-size: 15px; color: var(--ink-2); }
+.w-hand .linkish { display: inline-flex; align-items: center; min-height: 44px; font-weight: 650; }
+.welcome .card.tip { margin-top: 6px; }
 .tip-title { font-weight: 700; }
 
 /* bare /new: the code field */
@@ -1742,7 +1765,6 @@ h1.invite-name { margin: 4px 0 0; color: #ffffff; font-size: clamp(34px, 10.5vw,
 
 @media (min-width: 600px) {
   h1.invite-name { font-size: 48px; }
-  .first-acts { grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); }
 }
 @media (prefers-reduced-motion: reduce) {
   .slip-wrap { animation: none; }
@@ -2163,3 +2185,76 @@ h1.invite-name { margin: 4px 0 0; color: #ffffff; font-size: clamp(34px, 10.5vw,
 .check.gs-nolink { display: flex; align-items: flex-start; gap: 10px; margin: 8px 0 0; padding: 12px 14px; }
 .gs-nolink input { flex: none; margin-top: 2px; }
 .gs-nolink small { display: block; margin-top: 2px; font-size: 14px; color: var(--ink-2); }
+
+/* ---------------------------------------------------------------- Fix and Delete on an opened History card
+   (web/entry-edit.ts): two quiet buttons at the card's end; the open one in a paper panel of its own, the add form's
+   fields inside it */
+.ent-acts { display: flex; flex-wrap: wrap; gap: 8px; padding-top: 4px; }
+.dash .ent-acts .btn.small { min-height: 44px; padding: 6px 18px; border-radius: 999px; font-size: 14.5px; font-weight: 700; }
+.ent-acts .btn { background: var(--surface); }
+.ent-edit { display: grid; gap: 12px; margin-top: 4px; padding: 14px; border: 1px solid var(--rule); border-radius: 14px; background: var(--surface); scroll-margin: calc(90px + env(safe-area-inset-top)) 0 90px; }
+.ent-edit .field { margin: 0; }
+.ent-edit .add-body { gap: 14px; margin: 0; padding: 0; border-top: 0; }
+.ent-edit .more-body { gap: 14px; padding: 0; }
+.ent-edit .input, .ent-edit .select, .ent-edit .amt-box, .ent-edit .date-box, .ent-edit .split4 { background: var(--surface-2); }
+.edit-t { margin: 0; font-size: 17px; font-weight: 800; line-height: 1.3; letter-spacing: -0.01em; }
+.edit-sub, .edit-who { margin: 0; font-size: 14px; line-height: 1.45; color: var(--ink-2); }
+.edit-who { font-weight: 650; color: var(--ink); }
+.edit-keeps { display: grid; gap: 4px; }
+.edit-kept { margin: 0; font-size: 13px; line-height: 1.45; color: var(--ink-2); overflow-wrap: anywhere; }
+.edit-btns { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; }
+.edit-btns .btn { min-height: 48px; }
+.ent-edit .status { margin: 0; }
+.ent-edit .add-actions .btn.quiet { min-height: 50px; }
+.ent-said { padding: 10px 12px; }
+.ent-said:focus { outline: none; }
+textarea.input { min-height: 68px; line-height: 1.4; resize: vertical; }
+/* money a fix keeps as it is: the figure, and why */
+.fix-locked { display: grid; gap: 4px; padding: 10px 12px; border-radius: 12px; background: var(--surface-2); }
+.fix-amt { margin: 0; font-size: 20px; font-weight: 800; letter-spacing: -0.02em; font-variant-numeric: tabular-nums; }
+.fix-why { margin: 0; font-size: 13px; line-height: 1.45; color: var(--ink-2); }
+.amt-box .cur-fixed { flex: none; display: flex; align-items: center; padding: 0 16px; border-left: 1.5px dashed var(--rule-strong); font: 700 15px/1 var(--mono); letter-spacing: 0.04em; color: var(--ink-2); }
+.ent-edit .amt-box .amt-in { font-size: 22px; }
+
+/* Mark paid: how much and which day, on the dark pill; then what is left, the rate, a request it closes */
+.t-pair { display: grid; grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr); gap: 10px; }
+@media (max-width: 359px) { .t-pair { grid-template-columns: minmax(0, 1fr); } }
+.field.t-field > .t-money, .field.t-field > .date-box { margin: 0; font-size: 15px; }
+/* (beats `.field > span`, which would stack the currency under the number) */
+.field.t-field > .t-money { display: flex; align-items: center; min-height: 48px; color: var(--pill-ink); background: rgba(255, 255, 255, 0.08); border: 1px solid rgba(255, 255, 255, 0.4); border-radius: 12px; }
+.t-money:focus-within { outline: 2px solid var(--hl); outline-offset: 1px; border-color: var(--hl); }
+.t-money .input.t-in { flex: 1; min-width: 0; min-height: 46px; border: 0; background: transparent; font-size: 18px; font-weight: 700; font-variant-numeric: tabular-nums; }
+.t-money .input.t-in:focus { outline: none; }
+.t-money:has(.t-in[aria-invalid="true"]) { border-color: #ffb4b4; box-shadow: 0 0 0 1px #ffb4b4; }
+.t-cur { flex: none; padding: 0 12px 0 2px; font: 700 13px/1 var(--mono); letter-spacing: 0.04em; color: var(--pill-ink); }
+.t-confirm .field > .date-box { min-height: 48px; padding: 8px 10px; color: var(--pill-ink); background: rgba(255, 255, 255, 0.08); border-color: rgba(255, 255, 255, 0.4); }
+.t-confirm .date-box > .icon { color: var(--pill-ink); }
+.t-confirm .date-box:focus-within { outline-color: var(--hl); border-color: var(--hl); }
+.t-said, .t-lines { display: grid; gap: 4px; }
+.t-said .t-auto { margin: 0; color: var(--pill-ink); }
+.t-line { margin: 0; font-size: 14px; line-height: 1.45; color: var(--pill-ink); }
+
+/* "Ways to pay me" for all groups at once, on the start page (web/ways-all.ts); its list and add box are the Group
+   tab's (.pt-*). The Group tab links to it in one quiet line. */
+.pt-all { margin: -4px 0 12px; font-size: 14px; line-height: 1.4; color: var(--ink-3); }
+.pt-all a { color: inherit; }
+.home-ways { margin-top: 18px; }
+details.ways-fold { padding: 0; border: 1px solid var(--rule); border-radius: 16px; background: var(--surface); }
+details.ways-fold > summary { justify-content: flex-start; padding: 0 14px; gap: 8px; }
+details.ways-fold > summary::after { margin-left: auto; }
+details.ways-fold[open] { padding: 0 14px 14px; }
+.ways-card { padding: 0; border: 0; background: none; box-shadow: none; }
+.ways-h { margin: 18px 0 8px; font-size: 15px; }
+.ways-where { list-style: none; margin: 0; padding: 0; display: grid; gap: 8px; }
+.ways-at { display: grid; gap: 2px; }
+.check.ways-check { display: flex; width: 100%; box-sizing: border-box; }
+.ways-check:has(input:disabled) { cursor: default; background: var(--surface-2); border-color: var(--rule); }
+.ways-name { flex: 1; min-width: 0; font-weight: 600; overflow-wrap: anywhere; }
+.ways-tab { font-weight: 400; color: var(--ink-3); }
+.ways-sub { display: flex; flex-wrap: wrap; align-items: center; gap: 0 12px; padding: 0 2px 0 12px; }
+.ways-line { flex-basis: 100%; margin: 0; font-size: 13px; line-height: 1.4; color: var(--ink-2); overflow-wrap: anywhere; }
+.ways-line.status { margin: 0; font-size: 13px; }
+.ways-at.out .ways-line { color: var(--ink-3); }
+.linkish.small.ways-replace { margin-top: 0; min-height: 44px; }
+.ways-say { margin: 14px 0 0; font-size: 14px; line-height: 1.4; color: var(--ink-2); }
+.ways-say:empty { display: none; }

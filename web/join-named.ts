@@ -3,7 +3,7 @@
 // seed: the server gives the invite through a record this device proved theirs (web/invites.ts), the join is signed by
 // that very passkey (one Face ID) and sent the same way, and the group's view key comes back only once the join is in.
 import type { PasskeyRef, SignedEvent, UnsignedEvent } from "../src/core/types.ts";
-import { ApiError, StaleError, joinInvite, maybeSaved, myInvites, type AddedInvite, type LinkedDevice } from "./api.ts";
+import { ApiError, StaleError, getConfig, joinInvite, maybeSaved, myInvites, type AddedInvite, type LinkedDevice } from "./api.ts";
 import { brandBar, button, h, icon, replaceKids, runBusy, setLabel, stamp, statusLine } from "./dom.ts";
 import { GroupData, describeError } from "./groupdata.ts";
 import { addDays, dashboardUrl, laterIso } from "./links.ts";
@@ -13,7 +13,7 @@ import { mountDashboard } from "./dashboard.ts";
 import { linksOfPasskey, myPasskeys, type MyLink } from "./tab.ts";
 import { CLAUDE_GROUP } from "./group-start.ts";
 import { joinedWithClaude } from "./join.ts";
-import { welcomePanel } from "./welcome.ts";
+import { leadWithReuse, welcomePanel } from "./welcome.ts";
 import { proven } from "./mytabs.ts";
 import { saveGroup } from "./store.ts";
 import { messageView } from "./home.ts";
@@ -56,7 +56,7 @@ async function landed(group: string): Promise<{ cred: string; view_key: string }
 }
 
 /** Joined: the key kept and the address the group's at once (a reload opens the group), then its page. */
-async function opened(root: HTMLElement, r: { group: string; member: string }, o: { viewKey: string; name: string; cred: string; device?: LinkedDevice; welcome: (data: GroupData, dash: string) => HTMLElement | null }): Promise<void> {
+async function opened(root: HTMLElement, r: { group: string; member: string }, o: { viewKey: string; name: string; cred: string; device?: LinkedDevice; welcome: (data: GroupData, dash: string) => HTMLElement | null | Promise<HTMLElement | null> }): Promise<void> {
   saveGroup(r.group, { view_key: o.viewKey, ...(o.name ? { name: o.name } : {}), me: { member: r.member, cred: o.cred }, ...(o.device && o.device.member === r.member ? { tick_link: { token: o.device.token, member: r.member, cred: o.cred } } : {}) });
   const dash = dashboardUrl(location.origin, r.group, o.viewKey);
   history.replaceState(null, "", dash.slice(location.origin.length));
@@ -66,7 +66,7 @@ async function opened(root: HTMLElement, r: { group: string; member: string }, o
     () => true,
     () => false,
   );
-  const welcome = ok ? o.welcome(data, dash) : null;
+  const welcome = ok ? await o.welcome(data, dash) : null;
   await mountDashboard(root, { data, ...(welcome ? { welcome } : {}), preloaded: ok });
   window.scrollTo(0, 0);
 }
@@ -165,13 +165,15 @@ export async function renderNamedJoin(root: HTMLElement, r: { group: string; mem
           name: inv.name,
           cred,
           ...(got.device ? { device: got.device } : {}),
-          welcome: (data, dash) => {
+          welcome: async (data, dash) => {
             if (bring) {
               if (data.state) rememberLink(bring.key, data.state, r.group, r.member);
               return joinedWithClaude(inv.name, false);
             }
             if (data.state) rememberLink(session!.pub, data.state, r.group, r.member);
-            const w = welcomePanel({ name: inv.as, group: inv.name, seed: session!.seed, dashboard: dash, admin: false });
+            // as after any join: a phone that knows another of this person's groups leads with the link Claude has
+            const seed = session!.seed;
+            const w = welcomePanel({ name: inv.as, group: inv.name, seed, dashboard: dash, admin: false, reuse: await leadWithReuse(getConfig(), r.group) });
             session = null;
             return w;
           },

@@ -7,12 +7,15 @@
 //   t5  Dana opens the link: what she sees; joins with the passkey she already has: one signature
 //   t6  the assistant: a write with no group on a link in two ledgers is refused; with group "Dana" it is saved
 //   t7  home: People (Dana, where Ana stands) and Groups
+//   t7b Dana fixes the name of Ana's lunch on its card; Delete's panel speaks of the two of them; Keep it
 //   t8  Ana closes it: one signature; nothing more; her link stops there; readable
 //   t9  a fresh one with the balance, in every currency; Dana joins and marks a payment
 //   t11 (run before t10) the assistant's own link, opened in another browser of Ana's: one signature, the assistant can
 //       log at once; "Find my tabs" brings it to her phone; a second one with the same friend is never made by accident
 //   t10 both switches off: tabs read and take entries; closing and starting are refused
-// Screenshots (390 px, light and dark) go to $E2E_TAB_SHOTS when set. Nothing here writes docs/screens.
+//   t12 (--screens only) the README's start page, on a server, database and phones of its own: Ana with tabs with Dana
+//       and Eli and three groups, all in EUR, a few weeks of entries; docs/screens/home.png once every number is in
+// Screenshots (390 px, light and dark) go to $E2E_TAB_SHOTS when set. Only t12 writes docs/screens (home.png).
 import type { ChildProcess } from "node:child_process";
 import { mkdirSync } from "node:fs";
 import { join } from "node:path";
@@ -288,6 +291,39 @@ export async function tabsFlow(kit: TabKit, tmp: string): Promise<void> {
       await shot(ana, "01-home", () => top(ana));
     });
 
+    // ------------------------------------------------------------ t7b
+    await step("t7b. Dana fixes the name of Ana's lunch on its History card (Fix, the form, one signature); the line on whose it is speaks of the two of them; Delete on the taxi opens its panel, Keep it writes nothing", async () => {
+      must((await kit.dashboardReady(dana)).ok, "Dana's tab verifies");
+      await openTab(dana, "history");
+      const find = (desc: string) => `(() => { const e = [...document.querySelectorAll('.history-sec article.entry:not(.voided)')].find((a) => a.querySelector('summary .desc')?.textContent.trim() === ${JSON.stringify(desc)}); return e ? Number(e.id.slice(1)) : null; })()`;
+      const lunch = await dana.waitFor<number>(find("Lunch"), "the lunch in Dana's History");
+      await dana.tap(`#e${lunch} > details > summary`);
+      await dana.waitFor(`document.querySelector('#e${lunch} .ent-fix') || null`, "Fix on the opened card");
+      await dana.tap(`#e${lunch} .ent-fix`);
+      const who = await dana.waitFor<string>(`document.querySelector('#e${lunch} .fix-form .edit-who')?.textContent ?? null`, "the fix form");
+      check(who === "Ana added this, and sees that you changed it.", "'Ana added this, and sees that you changed it.'", who);
+      await noGroupWordIn(dana, `#e${lunch} .fix-form`);
+      await dana.type("#fix-desc", "Lunch by the river");
+      await shot(dana, "07b-fix-tab", () => scrollTo(dana, `#e${lunch} .fix-form`, 90));
+      const s0 = await signs(dana);
+      await dana.tap({ button: "Save with my passkey", within: `#e${lunch}` });
+      const said = await dana.waitFor<string>(`(() => { const t = document.querySelector('.ent-said .status')?.textContent.trim() ?? ''; const e = document.querySelector('.fix-form .status.error')?.textContent.trim(); return e ? 'ERROR: ' + e : t || null; })()`, "the fix saved", 30_000);
+      check(said === `Saved. It takes the place of #${lunch}.` && (await signs(dana)) === s0 + 1, "saved in its place, one signature", said);
+      const g = await kit.ok(anaMcp, "chit_history", { group: "Dana", limit: 5 });
+      const now = (g.data.entries as Json[]).find((e) => e.replaces === lunch);
+      check(now?.desc === "Lunch by the river" && now.total === 2400 && now.actor_name === "Dana", "the record: 'Lunch by the river', 24.00 EUR as before, by Dana", now);
+      const taxi = await dana.waitFor<number>(find("Taxi"), "the taxi in Dana's History");
+      await dana.tap(`#e${taxi} > details > summary`);
+      await dana.waitFor(`document.querySelector('#e${taxi} .ent-del') || null`, "Delete on the taxi");
+      await dana.tap(`#e${taxi} .ent-del`);
+      const del = await dana.waitFor<string>(`document.querySelector('#e${taxi} .ent-edit .edit-who')?.textContent ?? null`, "the delete panel");
+      check(del === "Ana added this, and sees that you deleted it.", "'Ana added this, and sees that you deleted it.'", del);
+      await noGroupWordIn(dana, `#e${taxi} .ent-edit`);
+      await dana.tap({ button: "Keep it", within: `#e${taxi}` });
+      await dana.waitFor(`!document.querySelector('#e${taxi} .ent-edit') || null`, "the panel to close");
+      check((await signs(dana)) === s0 + 1, "Keep it signs nothing");
+    });
+
     // ------------------------------------------------------------ t8
     const old = await step("t8. Ana closes it in Settings: a plain confirm, one signature; nothing more can be added; her link stops there (and goes on in Flat); readable", async () => {
       const before = await kit.ok(anaMcp, "chit_balances", { group: "Dana", together: [] });
@@ -305,6 +341,15 @@ export async function tabsFlow(kit: TabKit, tmp: string): Promise<void> {
         q,
       );
       await shot(ana, "10-close-confirm", () => scrollTo(ana, ".tab-close-sec", 60));
+      // meanwhile Dana has a fix of the lunch open on her phone
+      await openTab(dana, "history");
+      const river = await dana.waitFor<number>("(() => { const e = [...document.querySelectorAll('.history-sec article.entry:not(.voided)')].find((a) => a.querySelector('summary .desc')?.textContent.trim() === 'Lunch by the river'); return e ? Number(e.id.slice(1)) : null; })()", "the lunch in Dana's History");
+      if (!(await dana.eval<boolean>(`!!document.querySelector('#e${river} > details')?.open`))) await dana.tap(`#e${river} > details > summary`);
+      await dana.waitFor(`document.querySelector('#e${river} .ent-fix') || null`, "Fix on Dana's card");
+      await dana.tap(`#e${river} .ent-fix`);
+      await dana.waitFor("document.getElementById('fix-desc')", "Dana's fix form");
+      await dana.type("#fix-desc", "Lunch by the lake");
+      const d0 = await signs(dana);
       const s0 = await signs(ana);
       await ana.tap({ button: "Close it with my passkey" });
       const banner = await ana.waitFor<string>(kit.errorOr(".tab-close-sec", "document.querySelector('.tab-closed')?.innerText.replace(/\\s+/g, ' ').trim() || null"), "the closed banner", 30_000);
@@ -313,6 +358,18 @@ export async function tabsFlow(kit: TabKit, tmp: string): Promise<void> {
       check((await signs(ana)) === s0 + 1, "one passkey signature");
       check(!(await ana.eval<boolean>("!!document.querySelector('.add-card')")), "no add form on a closed tab");
       await shot(ana, "11-closed", () => top(ana));
+      await openTab(ana, "history");
+      const first = await ana.eval<number>("Number(document.querySelector('.history-sec article.entry:not(.voided)')?.id.slice(1) ?? 0)");
+      await ana.tap(`#e${first} > details > summary`);
+      await ana.waitFor(`document.querySelector('#e${first} > details')?.open || null`, "a card to open on the closed tab");
+      check(!(await ana.eval<boolean>(`!!document.querySelector('#e${first} .ent-acts')`)), "a closed tab: an opened card offers neither Fix nor Delete");
+      // Dana saves her fix after the close (tapped in the page: it may have heard of the close already): said in its place, no passkey
+      await dana.eval(`(() => { document.querySelector('#e${river} .fix-form .add-actions .btn.primary')?.click(); return true; })()`);
+      const late = await dana.waitFor<string>(`document.querySelector('#e${river} .ent-said .status')?.textContent.trim() || null`, "what Dana's card says", 30_000);
+      check(late === "Ana closed this tab, so nothing more can be added. Nothing was signed." && (await signs(dana)) === d0, "Dana's fix, saved after the close: 'Ana closed this tab, so nothing more can be added. Nothing was signed.', no passkey", late);
+      await openTab(ana, "money");
+      const settle = await ana.eval<Json>("({ rows: document.querySelectorAll('ul.transfers > li.transfer').length, marks: document.querySelectorAll('ul.transfers .t-mark').length })");
+      check(settle.rows > 0 && settle.marks === 0, "Settle up on the closed tab: the balances, and no Mark paid (nothing more can be added)", settle);
       const g = await kit.ok(anaMcp, "chit_group");
       check(g.data.groups === undefined && g.data.name === "Flat", "Ana's link: one ledger again (Flat), the closed tab gone from it", g.text.split("\n")[0]);
       await noGroupWord(ana, "the closed tab");
@@ -471,6 +528,47 @@ export async function tabsFlow(kit: TabKit, tmp: string): Promise<void> {
       await openTab(ana, "history");
       const form = await ana.waitFor<Json>("(() => { const p = document.querySelector('#add-payer'); if (!p.getClientRects().length) return null; return { payer: p.selectedOptions[0].textContent, amt: document.querySelector('#add-amt').value, sum: document.querySelector('.more-sum').textContent, on: [...document.querySelectorAll('#add-split .pchip[aria-pressed=\"true\"]')].map((c) => c.querySelector('.pchip-n').textContent) }; })()", "the ordinary form, three people");
       check(form.payer === "Dana" && form.amt === "30" && JSON.stringify(form.on) === '["Ana"]' && /Ana$/.test(form.sum), "paid by Dana, only Ana in, the amount still there", form);
+    });
+
+    await step("t9h. Flat of three: 10.00 split three ways says who has the odd cent; Ana's keys (paid by her, all hers) stay all hers through a fix while Eli's invite is cancelled and Flat becomes two: the money is signed exactly as it was", async () => {
+      // the add form t9g left typed: all three in, 10.00
+      await ana.type("#add-amt", "10");
+      const flip = (who: string[]) => ana.eval(`(() => { for (const c of document.querySelectorAll('#add-split .pchip')) if (${JSON.stringify(who)}.includes(c.querySelector('.pchip-n').textContent)) c.click(); return true; })()`);
+      await flip(["Dana", "Eli"]);
+      const three = await ana.eval<string>("document.querySelector('.add-card .add-each')?.textContent.replace(/\\s+/g, ' ').trim() ?? ''");
+      check(/^3\.33 ([A-Z]{3}) each, split evenly between 3 \(Ana 3\.34 \1\)$/.test(three), "'3.33 each, split evenly between 3 (Ana 3.34)', not 3.34 each", three);
+      await flip(["Dana", "Eli"]);
+      await ana.type("#add-amt", "30");
+      const keys = await kit.ok(anaMcp, "chit_add_expense", { group: "Flat", desc: "Keys", currency: "EUR", total: "10", paid_by: "me", split_equally: ["me"], confirmed: true });
+      must(keys.data?.status === "recorded", "Ana's assistant logs the keys, all hers", keys.text);
+      const seq = keys.data.seq as number;
+      const record = async (n: number) => ((await kit.ok(anaMcp, "chit_record", { group: "Flat", after_seq: n - 1, limit: 3 })).data.events as Json[]).find((e) => e.seq === n);
+      const was = await record(seq);
+      await ana.goto(t1.flat);
+      must((await kit.dashboardReady(ana)).ok, "Flat verifies");
+      await openTab(ana, "history");
+      await ana.waitFor(`document.querySelector('#e${seq} > details') || null`, "the keys in History");
+      await ana.tap(`#e${seq} > details > summary`);
+      await ana.waitFor(`document.querySelector('#e${seq} .ent-fix') || null`, "Fix on the keys");
+      await ana.tap(`#e${seq} .ent-fix`);
+      await ana.waitFor("document.getElementById('fix-desc')", "the keys' fix form");
+      await ana.type("#fix-desc", "Keys, two copies");
+      // Eli's invite cancelled while the form is open: Flat is two again
+      await openTab(ana, "group");
+      const cancelled = await ana.eval<boolean>("(() => { const li = [...document.querySelectorAll('ul.members > li.member')].find((l) => l.querySelector('.m-name')?.firstChild?.textContent === 'Eli'); const b = li && [...li.querySelectorAll('button')].find((x) => x.textContent.trim() === 'Cancel invite'); if (!b) return false; b.click(); return true; })()");
+      must(cancelled, "Eli has 'Cancel invite'");
+      await ana.waitFor("(() => { const t = [...document.querySelectorAll('ul.members > li.member')].map((l) => l.innerText.replace(/\\s+/g, ' ')).join(' | '); return /Eli invite cancelled/.test(t) || null; })()", "Eli's invite cancelled", 30_000);
+      await openTab(ana, "history");
+      const form = await ana.waitFor<Json>(`(() => { const f = document.querySelector('#e${seq} .fix-form'); if (!f) return null; return { desc: document.getElementById('fix-desc').value, four: !f.querySelector('.split4-field').hidden, rows: [...f.querySelectorAll('.sp-rows:not([hidden]) .sp-in')].map((i) => i.value) }; })()`, "the fix form after Flat became two");
+      check(form.desc === "Keys, two copies" && !form.four && JSON.stringify(form.rows.filter(Boolean)) === '["10.00"]', "the form keeps what was typed, and the keys as all Ana's (by amounts, not 'half each')", form);
+      await shot(ana, "12c-fix-two-now", () => scrollTo(ana, `#e${seq} .fix-form`, 90));
+      const s0 = await signs(ana);
+      await ana.eval(`(() => { document.querySelector('#e${seq} .fix-form .add-actions .btn.primary')?.click(); return true; })()`);
+      const said = await ana.waitFor<string>(`(() => { const t = document.querySelector('.ent-said .status')?.textContent.trim() ?? ''; const e = document.querySelector('#e${seq} .fix-form .status.error')?.textContent.trim(); return e ? 'ERROR: ' + e : t || null; })()`, "the fix saved", 30_000);
+      check(said === `Saved. It takes the place of #${seq}.` && (await signs(ana)) === s0 + 1, "saved, one signature", said);
+      const now = ((await kit.ok(anaMcp, "chit_record", { group: "Flat", after_seq: seq, limit: 5 })).data.events as Json[]).find((e) => e.body?.replaces === seq);
+      const rest = (b: Json) => { const { desc: _d, replaces: _r, ...x } = b; return JSON.stringify(Object.entries(x).sort()); };
+      check(now?.body.desc === "Keys, two copies" && now.body.replaces === seq && rest(now.body) === rest(was.body), "the correction: the new name, and the money byte for byte as it was (paid by Ana, all Ana's)", { was: was?.body, now: now?.body });
     });
 
     // ------------------------------------------------------------ t10
@@ -673,6 +771,126 @@ export async function tabsFlow(kit: TabKit, tmp: string): Promise<void> {
       check(!gone.card && !gone.sums.length && gone.kept === 0, "and nothing is worked out for a passkey that isn't in the records", gone);
     });
 
+    await step("t11e. Ways to pay me, once for all: Ana makes 'Lake weekend'; her start page lists her groups and tabs, the closed tab left out and said why; with a way half typed there is no Save; one Revolut tag, saved to each ticked one with one passkey check each (a second tap does nothing); the tab she unticked stays unticked; Flat, changed on her laptop meanwhile, isn't replaced unseen while the others save, and Replace says what it overwrites; a cancelled check stops the rest; every dashboard then shows it, and its Group tab points to the start page", async () => {
+      // her laptop, opened before Lake weekend's passkey exists (it signs in to Flat with the one she has there)
+      const laptop = await otherBrowser(ana, "Ana's laptop (ways)");
+      await ana.goto(`${origin}/new#${env.createKey}`);
+      await ana.waitFor("document.querySelector('#g-name')", "the create form");
+      await ana.type("#g-name", "Lake weekend");
+      await ana.type("#me-name", "Ana");
+      await ana.tap({ button: "Create group" });
+      const lake = await ana.waitFor<string>(kit.errorOr("#app", "document.querySelector('.welcome .linkbox')?.textContent.trim() || null"), "Lake weekend's connector link", 30_000);
+      must(!lake.startsWith("ERROR"), "Lake weekend is made", lake);
+      await ana.goto(`${origin}/`);
+      await ana.waitFor("document.querySelector('#ways > summary') || null", "'Ways to pay me' on the start page");
+      await ana.tap("#ways > summary");
+      const WHERE = "(() => { const l = [...document.querySelectorAll('.ways-where > li')]; if (!l.length) return null; return l.map((li) => ({ g: li.dataset.g, name: li.querySelector('.ways-name').firstChild.textContent, tab: !!li.querySelector('.ways-tab:not(.ways-also)'), kind: li.className.replace('ways-at ', ''), on: li.querySelector('input').checked, off: li.querySelector('input').disabled, line: li.querySelector('.ways-line').textContent, now: li.querySelector('.ways-line + .ways-line')?.textContent ?? null, replace: li.querySelector('.ways-replace')?.textContent ?? null })); })()";
+      const DONE = "(() => { const s = document.querySelector('#ways-body > .status'); return s && (s.classList.contains('ok') || s.classList.contains('error')) ? s.textContent.trim() : null; })()";
+      const SAY = "document.getElementById('ways-say')?.textContent ?? ''";
+      const tick = (g: string) => ana.eval(`(() => { document.querySelector('#ways input[data-g="${g}"]').click(); return true; })()`);
+      const listed = await ana.waitFor<Json[]>(WHERE, "her groups and tabs, looked at", 30_000);
+      const closed = listed.filter((x) => x.kind === "out");
+      const open = listed.filter((x) => x.kind !== "out");
+      check(
+        listed.some((x) => x.name === "Flat" && !x.tab) && listed.some((x) => x.name === "Lake weekend" && !x.tab) && open.some((x) => x.tab) && open.every((x) => x.kind === "none" && !x.on && x.line === "No ways there yet."),
+        "Flat, Lake weekend and her open tabs: 'No ways there yet.', nothing to tick while the list is empty",
+        listed,
+      );
+      check(closed.length >= 1 && closed.every((x) => x.off && !x.on && x.line === "Closed: nothing more can be added."), "the closed tab with Dana: left out, 'Closed: nothing more can be added.'", closed);
+      const flat = open.find((x) => x.name === "Flat" && !x.tab);
+      const cy = open.find((x) => x.name === "Cy" && x.tab);
+      must(!!flat && !!cy && open[0]?.g === flat.g, "Flat first, and her tab with Cy", open);
+      await ana.tap("#ways .pt-open");
+      await ana.waitFor("document.getElementById('pt-handle') || null", "the Revolut field");
+      await ana.type("#pt-handle", "anatravels");
+      await ana.tap("#ways .pt-add");
+      await ana.waitFor("document.querySelector('#ways .pt-list .pt-way') || null", "the tag on the list");
+      const ticked = await ana.eval<Json[]>(WHERE);
+      check(ticked.filter((x) => x.kind !== "out").every((x) => x.on && !x.off), "with the tag on the list, every open one is ticked", ticked);
+      const many = (n: number, one: string) => (n ? `${n} ${one}${n === 1 ? "" : "s"}` : "");
+      const sayFor = (groups: number, tabs: number) => `Saves to ${[many(groups, "group"), many(tabs, "tab")].filter(Boolean).join(" and ")}: your phone asks for your passkey up to ${groups + tabs} times, once for each.`;
+      const groups = open.filter((x) => !x.tab).length;
+      const tabs = open.length - groups;
+      const say = await ana.eval<string>(SAY);
+      check(say === sayFor(groups, tabs), "said before the tap: where it goes, and up to how many passkey checks", say);
+      // a way half typed: no Save until it is added or cancelled (a list emptied to retype one is never signed by a slip)
+      await ana.tap("#ways .pt-open");
+      await ana.waitFor("document.getElementById('pt-handle') || null", "the add form again");
+      await ana.type("#pt-handle", "anaother");
+      const waiting = await ana.eval<Json>(`({ save: !!document.querySelector('#ways .pt-save'), say: ${SAY} })`);
+      check(!waiting.save && waiting.say === "Add this way or cancel it, then save.", "a way half typed: no Save, 'Add this way or cancel it, then save.'", waiting);
+      await ana.tap({ button: "Cancel", within: "#ways" });
+      await ana.waitFor("document.querySelector('#ways .pt-save') || null", "Save back once the way is cancelled");
+      // the tab with Cy unticked by hand
+      await tick(cy.g);
+      check((await ana.eval<string>(SAY)) === sayFor(groups, tabs - 1), "the tab with Cy unticked: one passkey check fewer", await ana.eval<string>(SAY));
+      await shot(ana, "12d-ways-all", () => scrollTo(ana, "#ways", 12));
+      // meanwhile, on her laptop, Flat gets another list
+      await openTab(laptop, "group");
+      await laptop.waitFor("document.querySelector('.pt-sec .pt-open') || null", "the laptop's Ways to pay me card");
+      await laptop.tap({ button: "Add a way", within: ".pt-sec" });
+      await laptop.type("#pt-handle", "analaptop");
+      await laptop.tap({ button: "Add", within: ".pt-sec" });
+      await laptop.tap({ button: "Save with my passkey", within: ".pt-sec" });
+      const elsewhere = await laptop.waitFor<string>(kit.errorOr(".pt-sec", "document.querySelector('.pt-sec .status.ok')?.textContent.trim() || null"), "the laptop's list saved in Flat", 30_000);
+      must(/^Saved\./.test(elsewhere), "Flat has the laptop's list", elsewhere);
+      const s0 = await signs(ana);
+      // two taps in a row: the second does nothing
+      await ana.eval("(() => { const b = document.querySelector('#ways .pt-save'); b.click(); b.click(); return true; })()");
+      const done = await ana.waitFor<string>(DONE, "every ticked place tried", 90_000);
+      const tried = open.length - 1;
+      check(done === `Saved in ${tried - 1}. Not saved: Flat. Why is said beside each.` && (await signs(ana)) === s0 + tried - 1, `Flat not saved, the other ${tried - 1} saved with one passkey check each, not two`, { done, signs: (await signs(ana)) - s0 });
+      const after = await ana.eval<Json[]>(WHERE);
+      const at = (g: string) => after.find((x) => x.g === g) ?? {};
+      check(
+        at(flat.g).line === "Changed on another device meanwhile, so nothing was signed there." && at(flat.g).now === "Flat has others now: Revolut @analaptop." && at(flat.g).replace === "Replace" && !at(flat.g).on,
+        "Flat, changed on her laptop meanwhile: not replaced unseen; what is there now, and Replace",
+        at(flat.g),
+      );
+      check(after.filter((x) => x.kind !== "out" && x.g !== flat.g && x.g !== cy.g).every((x) => x.line === "Saved." && !x.on), "the others: 'Saved.'", after);
+      check(at(cy.g).kind === "none" && !at(cy.g).on && at(cy.g).line === "No ways there yet.", "the tab with Cy, unticked by hand, stays unticked after the save", at(cy.g));
+      await shot(ana, "12e-ways-saved", () => scrollTo(ana, ".ways-where", 60));
+      // Replace in Flat, and the tab with Cy ticked: those two
+      await ana.eval(`(() => { document.querySelector('#ways li[data-g="${flat.g}"] .ways-replace').click(); return true; })()`);
+      await tick(cy.g);
+      check((await ana.eval<string>(SAY)) === sayFor(1, 1), "Flat and the tab with Cy ticked", await ana.eval<string>(SAY));
+      const s1 = await signs(ana);
+      await ana.tap("#ways .pt-save");
+      const done2 = await ana.waitFor<string>(DONE, "Flat and the tab with Cy saved", 60_000);
+      check(done2 === "Saved in all 2." && (await signs(ana)) === s1 + 2, "'Saved in all 2.': replaced in Flat, added in the tab with Cy", { done2, signs: (await signs(ana)) - s1 });
+      // the list cleared, and the first passkey check cancelled (as the phone answers a cancel or a timeout): the rest aren't asked
+      await ana.tap("#ways .pt-remove");
+      await ana.waitFor("document.querySelector('#ways .pt-save') || null", "Save, with the cleared list to save");
+      check((await ana.eval<string>(SAY)) === sayFor(groups, tabs).replace("Saves to", "Clears your ways in"), "an emptied list says it clears them", await ana.eval<string>(SAY));
+      await ana.eval("(() => { window.__get = navigator.credentials.get.bind(navigator.credentials); navigator.credentials.get = () => Promise.reject(new DOMException('The operation either timed out or was not allowed.', 'NotAllowedError')); return true; })()");
+      const s2 = await signs(ana);
+      try {
+        await ana.eval("(() => { document.querySelector('#ways .pt-save').click(); return true; })()");
+        const stop = await ana.waitFor<string>("(() => { const s = document.querySelector('#ways-body > .status'); return s && s.classList.contains('error') ? s.textContent.trim() : null; })()", "saving to stop", 60_000);
+        const lines = (await ana.eval<Json[]>(WHERE)).filter((x) => x.kind !== "out").map((x) => x.line);
+        check(
+          lines[0] === "The passkey check was cancelled or timed out, so nothing was signed here." &&
+            lines.slice(1).every((l: string) => l === "Not asked: a passkey check before it was cancelled or timed out.") &&
+            (await signs(ana)) === s2 &&
+            stop.startsWith("Not saved: Flat. Not asked: ") &&
+            stop.endsWith(" Why is said beside each."),
+          "a cancelled (or timed out) passkey check stops the rest: nothing signed, the others not asked, each said and counted",
+          { stop, lines },
+        );
+      } finally {
+        await ana.eval("(() => { if (window.__get) navigator.credentials.get = window.__get; return true; })()");
+      }
+      const hrefs = await ana.eval<Record<string, string>>(`Object.fromEntries([...document.querySelectorAll('.home-lists li[data-g] a.grouplink')].map((a) => [a.closest('li').dataset.g, a.href]))`);
+      for (const x of open) {
+        must(!!hrefs[x.g], `${x.name} is on the start page`, hrefs);
+        await ana.goto(hrefs[x.g]!);
+        must((await kit.dashboardReady(ana)).ok, `${x.name} verifies`);
+        await openTab(ana, "group");
+        const shown = await ana.waitFor<Json>("(() => { const v = [...document.querySelectorAll('.pt-list .pt-val')].map((e) => e.textContent); return v.length ? { v, all: document.querySelector('.pt-all a')?.getAttribute('href') ?? null } : null; })()", `the ways in ${x.name}`);
+        check(shown.v.length === 1 && /anatravels/.test(shown.v[0]) && shown.all === "/#ways", `${x.name}'s Group tab: the Revolut tag, and the line to the start page`, shown);
+      }
+    });
+
     await step("t10. The same database with both switches off: the tabs read and take entries; closing is refused; /tab says it isn't on", async () => {
       await kit.stopProcess(server);
       server = null;
@@ -714,7 +932,152 @@ export async function tabsFlow(kit: TabKit, tmp: string): Promise<void> {
       const msg = await ana.waitFor<string>("document.querySelector('.message h1')?.textContent || null", "the /tab message");
       check(msg === "Not on this server yet", "/tab: Not on this server yet", msg);
     });
+
+    // ------------------------------------------------------------ t12
+    if (process.argv.includes("--screens")) await readmeHome(kit, tmp, ON, shot, top);
   } finally {
     await kit.stopProcess(server);
   }
+}
+
+/** Ana's start page as the README shows it (docs/screens/home.png), on a server, a database and phones of its own, so
+ * no step above changes: tabs with Dana and Eli (each joined) and three groups, each in EUR with EUR its main currency,
+ * a few entries in each over three weeks, logged by her Claude. The picture is taken once every row, the number on top
+ * and the chart are in and stay put, with nothing loading and nothing in the console. */
+async function readmeHome(
+  kit: TabKit,
+  tmp: string,
+  on: Record<string, string>,
+  shot: (p: PhoneLike, name: string, prep?: () => Promise<unknown>) => Promise<void>,
+  top: (p: PhoneLike) => Promise<unknown>,
+): Promise<void> {
+  const { step, check, sleep } = kit;
+  const must: TabKit["must"] = kit.must;
+  await step("t12. The README's start page (--screens): Ana with Dana and Eli, Flat, Lisbon trip and Ski week, all in EUR, three weeks of entries; docs/screens/home.png once it has settled", async () => {
+    const port = await kit.freePort();
+    const origin = `http://localhost:${port}`;
+    const createKey = kit.randomText(40);
+    const server = await kit.startServer({ port, origin, dbPath: join(tmp, "home.sqlite"), createKey, extra: on });
+    try {
+      const ana = await kit.openPhone("Ana (home)");
+      const day = (n: number) => new Date(Date.now() - n * 86_400_000).toISOString().slice(0, 10);
+
+      // a group made on her phone, EUR its main currency, the others invited; her Claude connected to it
+      const group = async (name: string, others: string[]): Promise<Client> => {
+        await ana.goto(`${origin}/new#${createKey}`);
+        await ana.waitFor("(() => { const c = document.getElementById('g-cur'); return !!document.querySelector('#g-name') && !!c && !c.closest('.field').hidden; })()", "the create form with 'Main currency'");
+        await ana.type("#g-name", name);
+        await ana.type("#me-name", "Ana");
+        await ana.type("#g-cur", "EUR");
+        await ana.tap({ button: "Create group" });
+        const link = await ana.waitFor<string>(kit.errorOr("#app", "document.querySelector('.welcome .linkbox')?.textContent.trim() || null"), `${name} made`, 30_000);
+        must(!link.startsWith("ERROR"), `${name} is made`, link);
+        for (const o of others) await kit.dashInvite(ana, o);
+        return kit.connect(link);
+      };
+      const flat = await group("Flat", ["Cy"]);
+      const lisbon = await group("Lisbon trip", ["Ben", "Cy"]);
+      const ski = await group("Ski week", ["Ben", "Eli"]);
+
+      // a tab her Claude asked for (on the Lisbon trip's link), started on her phone; the friend joins on theirs
+      const tab = async (friend: string): Promise<void> => {
+        const asked = await kit.ok(lisbon, "chit_start_tab", { with: friend });
+        await ana.goto(asked.data.url);
+        await ana.waitFor(kit.hasButton("Start with my passkey"), `the start page for ${friend}`);
+        await ana.tap({ button: "Start with my passkey" });
+        const joinLink = await ana.waitFor<string>(kit.errorOr("#app", "document.querySelector('[data-step=\"send\"] .linkbox')?.textContent.trim() || null"), `the tab with ${friend} and its join link`, 30_000);
+        must(!joinLink.startsWith("ERROR"), `the tab with ${friend} is started`, joinLink);
+        const phone = await kit.openPhone(`${friend} (home)`);
+        await phone.goto(joinLink);
+        await phone.waitFor(kit.hasButton("Join with my passkey"), `${friend}'s Join`);
+        await phone.tap({ button: "Join with my passkey" });
+        await phone.waitFor(kit.errorOr("#app", "document.querySelector('.tab-steps') ? true : null"), `${friend} in the tab`, 30_000);
+        must((await kit.dashboardReady(phone)).ok, `${friend}'s tab verifies`);
+      };
+      await tab("Dana");
+      await tab("Eli");
+
+      const add = (c: Client, group: string, desc: string, total: string, kind: string, ago: number, paid_by: string, split: string[]) =>
+        kit.ok(c, "chit_add_expense", { group, desc, total, currency: "EUR", kind, date: day(ago), paid_by, split_equally: split, confirmed: true });
+      await add(ski, "Ski week", "Chalet deposit", "300", "stay", 22, "Eli", ["me", "Ben", "Eli"]);
+      await add(ski, "Ski week", "Lift passes", "174", "sport", 21, "Ben", ["me", "Ben", "Eli"]);
+      await add(ski, "Ski week", "Fondue night", "96.60", "food", 20, "me", ["me", "Ben", "Eli"]);
+      await add(lisbon, "Lisbon trip", "Apartment, 3 nights", "354.90", "stay", 18, "me", ["me", "Ben", "Cy"]);
+      await add(lisbon, "Lisbon trip", "Dinner at the harbour", "86.40", "food", 17, "Ben", ["me", "Ben", "Cy"]);
+      await add(lisbon, "Lisbon trip", "Tram passes", "21.60", "transport", 16, "Cy", ["me", "Ben", "Cy"]);
+      await add(lisbon, "Lisbon trip", "Sintra tickets", "36", "activities", 16, "Ben", ["me", "Ben", "Cy"]);
+      await add(flat, "Flat", "Big shop", "64.80", "groceries", 13, "Cy", ["me", "Cy"]);
+      await add(lisbon, "Dana", "Concert tickets", "90", "activities", 11, "me", ["me", "Dana"]);
+      await add(flat, "Flat", "Internet, December", "40", "fees", 9, "me", ["me", "Cy"]);
+      await add(lisbon, "Dana", "Lunch", "27.40", "food", 6, "Dana", ["me", "Dana"]);
+      await add(flat, "Flat", "Cleaning things", "18.50", "shopping", 5, "Cy", ["me", "Cy"]);
+      await add(lisbon, "Eli", "Taxi to the airport", "32", "transport", 4, "Eli", ["me", "Eli"]);
+      await add(flat, "Flat", "Groceries", "51.30", "groceries", 2, "Cy", ["me", "Cy"]);
+      await add(lisbon, "Eli", "Coffee and cake", "9.20", "food", 1, "me", ["me", "Eli"]);
+
+      // the start page, read until it stays the same: every row's standing, the number on top, the chart
+      const errorsBefore = ana.errors.length;
+      /** what the page's own log says failed to load (its address), to tell the test server's missing rates apart */
+      const failed: string[] = [];
+      const unwatch = ana.cdp.on((msg) => {
+        if (msg.sessionId === ana.sessionId && msg.method === "Log.entryAdded" && msg.params.entry?.level === "error") failed.push(String(msg.params.entry.url ?? msg.params.entry.text));
+      });
+      await ana.goto(`${origin}/`);
+      const READ = `(async () => {
+        await document.fonts.ready;
+        const t = (e) => (e ? e.textContent.replace(/\\s+/g, ' ').trim() : '');
+        const rows = (q) => [...document.querySelectorAll(q + ' > ul.grouplist > li')].map((li) => t(li.querySelector('.gl-name')) + ' · ' + t(li.querySelector('.gl-sum')));
+        const band = document.querySelector('.home-stand');
+        const card = document.querySelector('.home-spend');
+        if (!band || band.hidden || band.classList.contains('is-wait') || !band.querySelector('.hero-amt')) return null;
+        if (!card || card.hidden || card.classList.contains('is-wait') || !card.querySelector('.hs-total')) return null;
+        if (/Loading|Adding it up/.test(document.body.innerText)) return null;
+        return {
+          people: rows('.home-people'),
+          groups: rows('.home-groups'),
+          top: [t(band.querySelector('.st-label')), t(band.querySelector('.hero-amt')), t(band.querySelector('.stand-two p:first-child b')), t(band.querySelector('.stand-two p:last-child b')), t(band.querySelector('.st-sub'))],
+          spent: [t(card.querySelector('.hs-k')), t(card.querySelector('.hs-total')), t(card.querySelector('.hs-sub'))],
+          bars: [...card.querySelectorAll('.hs-col > .hs-col-bar')].filter((b) => parseFloat(b.style.height) > 0).length,
+        };
+      })()`;
+      let seen = await ana.waitFor<Json>(READ, "the start page with its numbers", 30_000);
+      for (let i = 0; i < 30; i++) {
+        await sleep(1000);
+        const again = await ana.eval<Json>(READ);
+        if (again && JSON.stringify(again) === JSON.stringify(seen)) break;
+        seen = again ?? seen;
+      }
+      check(
+        JSON.stringify(seen.people) === JSON.stringify(["Dana · Dana owes you 31.30 EUR", "Eli · You owe Eli 11.40 EUR"]) &&
+          JSON.stringify(seen.groups) === JSON.stringify(["Flat · You owe Cy 47.30 EUR", "Lisbon trip · Cy and Ben owe you 188.60 EUR", "Ski week · You owe Eli 93.60 EUR"]),
+        "People: Dana, Eli; Groups: Flat, Lisbon trip, Ski week; each with where Ana stands in EUR",
+        seen,
+      );
+      check(JSON.stringify(seen.top) === JSON.stringify(["All together, you get back", "67.60 EUR", "219.90", "152.30", ""]), "on top: all together, she gets back 67.60 EUR (219.90 owed to her, 152.30 she owes), nothing left out", seen.top);
+      check(/^Your share, /.test(seen.spent[0]) && seen.spent[1] === "523.10 EUR" && /^15 expenses · .* · you paid 591$/.test(seen.spent[2]) && seen.bars >= 10, "what she spent: 523.10 EUR over 15 expenses, she paid 591, a bar for each day with some", { spent: seen.spent, bars: seen.bars });
+      const fits = await ana.eval<Json>("(() => { window.scrollTo(0, 0); const g = document.querySelector('.home-groups').getBoundingClientRect(); return { bottom: Math.round(g.bottom), screen: innerHeight }; })()");
+      check(fits.bottom <= fits.screen, "the number on top, People and Groups are all in the first screen", fits);
+      unwatch();
+      // a test server has no market rates (MARKET_RATES off): /api/rates answers 404, which the page takes as "no table"
+      // and the browser still logs. That and nothing else.
+      const said = ana.errors.slice(errorsBefore);
+      const noRates = (u: string) => URL.canParse(u, origin) && new URL(u, origin).pathname === "/api/rates";
+      check(
+        said.length === failed.length && said.every((e) => e === "log: Failed to load resource: the server responded with a status of 404 (Not Found)") && failed.every(noRates),
+        "nothing in the console but the test server's 404 for market rates",
+        { said, failed },
+      );
+      await shot(ana, "24-readme-home", () => top(ana));
+      await ana.send("Emulation.setEmulatedMedia", { features: [{ name: "prefers-color-scheme", value: "light" }] });
+      // the same frame as the README's dashboard picture beside it (scripts/e2e.ts README_FRAME)
+      await ana.send("Emulation.setDeviceMetricsOverride", { width: 390, height: 880, deviceScaleFactor: 2, mobile: true });
+      await top(ana);
+      await sleep(450);
+      await ana.screenshot(join(import.meta.dirname, "..", "docs", "screens", "home.png"));
+      await ana.send("Emulation.setEmulatedMedia", { features: [] });
+      await ana.send("Emulation.setDeviceMetricsOverride", { width: 390, height: 844, deviceScaleFactor: 2, mobile: true });
+    } finally {
+      await kit.stopProcess(server);
+    }
+  });
 }

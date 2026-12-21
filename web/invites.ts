@@ -2,7 +2,7 @@
 // they share a group with started it), on their start page with no link. Asked of the server through a record this
 // device proved theirs (the same proof as their tabs: web/mytabs.ts), so only the phones of that very passkey see it.
 // Join opens the join page (one Face ID with that passkey); Decline takes it off every device of theirs.
-import { declineInvite, myInvites, type AddedInvite } from "./api.ts";
+import { declineInvite, getConfig, myInvites, type AddedInvite } from "./api.ts";
 import { button, h, icon } from "./dom.ts";
 import { justNow, namedJoinUrl } from "./links.ts";
 import { proven } from "./mytabs.ts";
@@ -22,6 +22,14 @@ export function refreshInvites(force = false): Promise<boolean> {
 
 async function ask(): Promise<boolean> {
   askedAt = Date.now();
+  // a server without the switches has no such route: nothing is asked (no 404 on every start page); one not reached
+  // just now leaves the cards as they were
+  const c = await getConfig();
+  if (!c.member_groups || !c.tick_sync) {
+    if (!c.reached || !now.length) return false;
+    now = [];
+    return true;
+  }
   const got: Shown[] = [];
   for (const [cred, where] of proven()) {
     let list: Awaited<ReturnType<typeof myInvites>> = null;

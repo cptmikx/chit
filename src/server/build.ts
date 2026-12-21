@@ -961,7 +961,8 @@ interface AutoDone {
   fx?: Fx;
 }
 
-/** A rate the caller sends may not carry the automatic rate's label: only the server writes "…, automatic". */
+/** A rate the assistant sends may not carry the automatic rate's label: that label is written only by Chit itself (this
+ * server, and the dashboard when it fills in a rate before signing). It is a label, not a proof. */
 function refuseReserved(list: FxArg[] | undefined): void {
   for (const [i, f] of (list ?? []).entries()) {
     if (typeof f.source === "string" && reservedSource(f.source)) {

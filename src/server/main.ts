@@ -13,7 +13,8 @@
  *                   tools don't offer it; entries that already carry said_by are read and shown either way. Turn it on
  *                   only once every phone runs an app that reads said_by, and don't roll back past this version after.
  *   LINK_REUSE      "on": a person may add the connector link they already use to another of their groups (the
- *                   dashboard's "Use my existing link here too"). Off (default): a key stays in one group, as before.
+ *                   dashboard's "Use my existing link here too"). Off (default): no link is added to another group;
+ *                   links added already keep working, and a tab may still take its own person's link (TAB_WRITES).
  *   MAIN_CURRENCY_WRITES "on": a note may set the group's main currency (chit_note main_currency, the dashboard's
  *                   Group tab). Off (default): no route writes one; notes that already carry it are read and followed
  *                   either way. Turn it on only once every phone runs an app that reads it, and don't roll back past

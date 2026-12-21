@@ -40,10 +40,10 @@ whose first entry invited people.
 | `MEMBER_GROUPS` | anyone who is in a group on this server may start another group with that group's passkey, without the create key; one Face ID makes it, invites the people they name and brings in the Claude link that asked (`chit_start_group`). At most 3 in any 24 hours and 20 in all per passkey, 30 in any 24 hours on the server; each also counts as one of the 20 new groups an hour the server takes. Needs no other switch. With `TICK_SYNC` on too, the starter may add someone they already share a group with by their passkey, with no link (a choice per person on the page): it waits on their start page (and comes as a notification), only their own passkey's signature joins them, and the group's view key reaches them only with that join. Turned on, the server adds four tables at boot (`member_pkhs`, `group_starts`, `group_invites`, `invite_declines`); an older version ignores them. Turned off, groups started this way still open, read and take entries; no new one starts, and a first entry that invites people is refused however it comes. |
 | `MAIN_CURRENCY_WRITES` | choosing the group's main currency (what totals are shown in): an optional "Main currency" when a group is created (filled in from what the person chose last on that device), Choose / Change on the Group tab, and `chit_note main_currency` for the assistant. Turned off, a main currency a note already chose is still followed; no new choice can be written. |
 | `ARCHIVE_WRITES` | archiving a group that is over: the page suggests it once everyone is square, Archive / Reopen on the Group tab, `chit_note archive` for the assistant; home lists archived groups under "Archived". The next expense, payment, cash or void reopens a group by itself. Turned off, a group archived already still shows as archived; nothing new can be archived or reopened by a note. |
-| `PAY_TO_WRITES` | ways to pay: each person lists how they take money (Revolut, IBAN, USDC address) on the Group tab, with their own passkey only; Settle up gets Pay (copy the details, then Mark paid, which records how it was paid); the assistant reads everyone's ways and records `via` on a payment. No money moves through Chit, and nothing reads a chain. Turned off, lists and payments already recorded still show; nothing new can be set. |
-| `REQUEST_WRITES` | payment requests: "Ask to pay" on Settle up and `chit_request_payment` for the assistant. The person asked gets a phone notification (if they turned them on and still owe something), and their assistant says it the next time it is used with the group, both with the asker's ways to be paid; the request stands for what Settle up shows, never a fixed amount, and any payment from them answers it. Turned off, requests made already still show; no new one can be made or withdrawn. |
+| `PAY_TO_WRITES` | ways to pay: each person lists how they take money (Revolut, IBAN, USDC address) on the Group tab, with their own passkey only; Settle up gets Pay (copy the details, then Mark paid, which records how it was paid); the assistant reads everyone's ways and records `via` on a payment. No money moves through Chit; looking a payment up on chain is `CHAIN_LOOKUP`, a switch of its own. Turned off, lists and payments already recorded still show; nothing new can be set. |
+| `REQUEST_WRITES` | payment requests: "Ask to pay" on Settle up and `chit_request_payment` for the assistant. The person asked gets a phone notification (if they turned them on and still owe something), and their assistant says it the next time it is used with the group, both with the asker's ways to be paid; the request stands for what Settle up shows, never a fixed amount, and a new payment from them to the asker answers it, whatever its amount. Turned off, requests made already still show; no new one can be made or withdrawn. |
 | `TICK_SYNC` | a member's History ticks on each of their devices: anything the person signs on a device with their passkey links it, for all their groups and tabs (else one passkey check: "Same on all my devices" or "This is me" on History), and the server keeps the member's ticks in its own file beside the record (`chit-ticks.sqlite` for `chit.sqlite`). No other member can see them; they are never part of the record. They are stored readable, so whoever runs the server could. Turned off, each browser keeps its own ticks, as before; it can be turned off and on again at any time. |
-| `CHAIN_LOOKUP` | payments found on chain: a payment recorded as made in USDC is looked up on a public node of its network (Ethereum, Base, Solana), and the payment's card, the assistant and a phone notification to the payee say what was found (pending, seen, final), with the explorer link. **What leaves the server**: the payee's address, the transaction hash if one was given and which blocks to look at, to that public node; the amount is compared here. No names, nothing about the group. A payment not in USD is compared at its day's market rate, so it needs `MARKET_RATES`. Nothing found is signed or becomes part of any record. At most 60 lookups an hour per group and 12 a minute per network, below the public nodes' limits. The server adds one table at boot (`onchain_checks`); an older version ignores it. `CHAIN_RPC_ETHEREUM`, `CHAIN_RPC_BASE` and `CHAIN_RPC_SOLANA` name another node (your own, or a paid one) to ask instead. Turned off, the server makes no such call at all and shows nothing found. |
+| `CHAIN_LOOKUP` | payments found on chain: a payment recorded as made in USDC is looked up on a public node of its network (Ethereum, Base, Solana), and the payment's card, the assistant and a phone notification to the payee say what was found (pending, seen, final), with the explorer link. **What leaves the server**: the payee's address, the transaction hash if one was given and which blocks to look at, to that public node; the amount is compared here. No names, nothing about the group. A payment not in USD is compared at its day's market rate, so it needs `MARKET_RATES`. Nothing found is signed or becomes part of any record. At most 60 lookups an hour per group and 12 a minute per network, to stay under the public nodes' limits (a node may still slow it down). The server adds one table at boot (`onchain_checks`); an older version ignores it. `CHAIN_RPC_ETHEREUM`, `CHAIN_RPC_BASE` and `CHAIN_RPC_SOLANA` name another node (your own, or a paid one) to ask instead. Turned off, the server makes no such call at all and shows nothing found. |
 
 `https://<your host>/api/config` shows which are on.
 
@@ -51,11 +51,11 @@ On a server that ran an older version, turning tabs on is two deploys: first thi
 rollback to it loses nothing), then the switches. Starting a tab with a group's passkey puts the same public key in
 two records: whoever can read both can tell it is the same person.
 
-Two settings about exchange rates, both on unless set to exactly `off`:
+Two settings about exchange rates, both on unless set to `off`:
 
 | name | what |
 |---|---|
-| `MARKET_RATES` | public market-rate tables, one per day, so an entry with no rate of its own is shown at the rate of the day it happened. The server asks two public sources for them (`cdn.jsdelivr.net` with its mirror `currency-api.pages.dev`, and `open.er-api.com`); each request carries only a date, nothing about any group or person. A past day's table is kept in the database (table `rate_days`), so each day is fetched once; a view fetches at most 20 new days, the next one the rest. Until today's table is out, the latest one (yesterday's at the oldest) stands in. The tables start in March 2024: an earlier day has no market rate. `off`: the server asks nobody, shows no market rate and records no automatic rate. |
+| `MARKET_RATES` | public market-rate tables, one per day, so an entry with no rate of its own is shown at the rate of the day it happened. The server asks two public sources for them (`cdn.jsdelivr.net` with its mirror `currency-api.pages.dev`, and `open.er-api.com`); each request carries only a date, nothing about any group or person. A past day's table is kept in the database (table `rate_days`), so each day is fetched once (once it is corroborated, below); a view fetches at most 20 new days, the next one the rest. Until today's table is out, the latest one (yesterday's at the oldest) stands in. The tables start in March 2024: an earlier day has no market rate. `off`: the server asks nobody, serves no market rate and records no automatic rate. |
 | `AUTO_RATE` | the automatic rate: a new expense or payment in another currency than the group's main currency, sent with no rate, records that day's market rate into the main currency, marked automatic (what the bank charged or a rate the person gives replaces it). `off`: such entries are saved with no rate, as before. Needs `MARKET_RATES`. A preference, not a rollout step: an automatic rate is an ordinary rate, which any server version reads. Never for imported history. A write waits at most 2.5 s for the rate source; past that the entry is saved with no rate and the answer says so. A currency the table doesn't have is saved with no rate too. |
 
 A day's table is believed only within bounds (USD exactly 1, at least 100 currencies, each value within [1e-9, 1e9]),
@@ -72,10 +72,11 @@ fly ssh console -a <name> -C "node scripts/rates-drop-day.ts /data/chit.sqlite 2
 ```
 
 Entries that already recorded an automatic rate from a wrong day keep it: nothing rewrites a record. To find them,
-look in the dashboard's History (or ask the assistant for `chit_history`) for entries of that day whose rate line reads
-"market rate, 8 Dec, automatic". To fix one, a member corrects it with a real rate (the assistant: `chit_add_expense` or
-`chit_record_payment` with `replaces` and `fx`), or, once the day is dropped and fetched again, asks for the market rate
-again with `chit_amend` and `pin_rate: true` after a correction that removes the old one (`fx: []`).
+look in the dashboard's History for entries of that day whose rate line reads "market rate, 8 Dec, automatic" (in
+`chit_history`, the rate's `source` ends in "automatic"). To fix one, a member corrects it with a real rate (the
+assistant: `chit_add_expense` or `chit_record_payment` with `replaces` and `fx`), or, once the day is dropped and
+fetched again, asks for the market rate again with `chit_amend` and `pin_rate: true` after a correction that removes
+the old one (`fx: []`).
 
 ## Phone notifications (optional)
 
@@ -175,7 +176,8 @@ link stops working; what was logged for them stays.
   `sqlite3 ./data/chit.sqlite "VACUUM INTO './backup-2026-12-20.sqlite'"`
 - **To restore:** stop the server, remove `chit.sqlite`, `chit.sqlite-wal` and `chit.sqlite-shm`, put the copy in as
   `chit.sqlite`, start, then compare a group's check code with a phone's (or run `scripts/verify.ts`, below). A phone that
-  saw entries newer than the copy says "History was cut" and can still download them.
+  saw entries newer than the copy warns that the server's history differs from its own (or "History was cut"), and can
+  still download its copy.
 - A backup holds every group's read key and entries: keep it private. Nobody can sign with it.
 - Events are only ever added; a group takes up to 50,000 of them (see Limits). Other tables (rates, ticks, waiting messages) are tidied.
 - Phones that open the dashboard also keep a full copy of the record, where the browser allows it, and can download it.
@@ -193,7 +195,7 @@ link stops working; what was logged for them stays.
   part after `#` in the dashboard link): `printf %s "$VIEW_KEY" | node scripts/verify.ts https://<your host>/g/<group>`.
   An older or cut-off record checks out too, so add a check code you noted earlier or see on another phone:
   `--expect "#47 · K7Q2-M9XA"`.
-- `node scripts/chain-probe.ts base sample`: with `CHAIN_LOOKUP`, whether a public node answers (it really calls it).
+- `node scripts/chain-probe.ts base sample`: for `CHAIN_LOOKUP`, whether a public node answers (it really calls it, whatever the switch says).
 
 ## Limits
 

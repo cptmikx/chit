@@ -13,7 +13,7 @@ import { mountDashboard } from "./dashboard.ts";
 import { linksOfPasskey, myPasskeys, tabInviteText, tabSteps, type MyLink, type MyPasskey } from "./tab.ts";
 import { within } from "./localcopy.ts";
 import { CLAUDE_GROUP } from "./group-start.ts";
-import { welcomePanel } from "./welcome.ts";
+import { FIRST_SAY, OPEN_ADD, WELCOME_GONE, leadWithReuse, welcomePanel } from "./welcome.ts";
 import { tabMemo } from "./tab-view.ts";
 import { dropOthersTicks, loadGroup, saveGroup, settleJoin } from "./store.ts";
 import { messageView } from "./home.ts";
@@ -98,7 +98,10 @@ export async function renderJoin(root: HTMLElement, r: { group: string; viewKey:
   // "join through Claude" (chit_join, MEMBER_GROUPS): the Claude link that asked comes in with this join, by the same
   // passkey, only if this phone holds that link as this person's own; never another one. A tab lets Claude in after
   // joining, in its own step, as before; and with the switch off the link is a plain invite
-  const asked = r.link && !isTab && (await getConfig()).member_groups ? r.link : undefined;
+  // what the server allows (MEMBER_GROUPS here; LINK_REUSE: the welcome after joining a group), asked while the person
+  // reads the invite
+  const config = getConfig();
+  const asked = r.link && !isTab && (await config).member_groups ? r.link : undefined;
   const mine = isTab || asked ? await myPasskeys() : [];
   let claude: { by: MyPasskey; link: MyLink } | null = null;
   if (asked) {
@@ -112,7 +115,8 @@ export async function renderJoin(root: HTMLElement, r: { group: string; viewKey:
     }
   }
   const reuse: MyPasskey | undefined = claude?.by ?? (isTab ? mine[0] : undefined);
-  const label = reuse ? "Join with my passkey" : "Join";
+  // a tab says "my passkey" either way (a new one, named for the person, when this phone has none yet)
+  const label = isTab || reuse ? "Join with my passkey" : "Join";
   const btn = button(label, "btn primary big", "key");
   if (problem) btn.disabled = true;
   const fresh = reuse ? button("Use a new passkey instead", "linkish small") : null;
@@ -251,7 +255,9 @@ export async function renderJoin(root: HTMLElement, r: { group: string; viewKey:
         session ??= await newEd25519Key();
         // which link this phone made here (nothing secret), for the revoke question in other groups
         rememberLink(session.pub, data.state!, r.group, member.id);
-        const welcome = welcomePanel({ name: member.name, group: st.name, seed: session.seed, dashboard: dash, admin: false });
+        // a phone that knows another of this person's groups: the welcome leads with the link Claude already has
+        const leadReuse = await leadWithReuse(config, r.group);
+        const welcome = welcomePanel({ name: member.name, group: st.name, seed: session.seed, dashboard: dash, admin: false, reuse: leadReuse });
         session = null;
         await mountDashboard(root, { data, welcome, preloaded: true });
         window.scrollTo(0, 0);
@@ -349,10 +355,24 @@ export async function renderJoin(root: HTMLElement, r: { group: string; viewKey:
 /** After a join that brought the person's own Claude link (chit_join, or added by passkey): nothing to paste. `asked`:
  * Claude sent them here, so back to it. */
 export function joinedWithClaude(group: string, asked = true): HTMLElement {
-  return h(
+  // the welcome's last step, already done: Claude has its link; what to tell it first, and the by-hand way (no round +
+  // over a welcome)
+  const byHand = h("button", { class: "linkish", attrs: { type: "button" } }, "Add an expense by hand");
+  const wrap = h(
     "section",
     { class: "welcome gs-links", attrs: { "aria-labelledby": "joined-title" } },
     h("h2", { class: "welcome-title", attrs: { id: "joined-title" } }, `You're in ${group}`),
     h("p", "tab-claude-in", icon("check", "icon sm"), h("span", null, asked ? "Claude can log here now. Go back to it and say “done”." : "Claude can log here now, with the link you already use.")),
+    h("p", "w-say", "Then tell it what you paid:"),
+    h("span", "bubble", `${group}: ${FIRST_SAY}`),
+    h("p", "w-hand", "No assistant? ", byHand),
   );
+  byHand.addEventListener("click", () => wrap.dispatchEvent(new CustomEvent(OPEN_ADD, { bubbles: true })));
+  const hide = h("button", { class: "linkish small welcome-hide", attrs: { type: "button" } }, "Done: hide this");
+  hide.addEventListener("click", () => {
+    wrap.dispatchEvent(new CustomEvent(WELCOME_GONE, { bubbles: true }));
+    wrap.remove();
+  });
+  wrap.append(hide);
+  return wrap;
 }

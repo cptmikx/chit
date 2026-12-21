@@ -247,6 +247,8 @@ export interface RowCtx {
   chain?: (seq: number) => OnchainCheck | null | undefined;
   /** the page's clock ("looked 2 min ago") */
   now?: () => number;
+  /** the end of an opened card: Fix and Delete for someone who can sign here, or the one of them that is open */
+  acts?: (e: Entry) => HTMLElement | null;
 }
 
 /** "your share 4,500.00" at the head of a row's quiet line, or nothing. */
@@ -570,7 +572,7 @@ export function entryRow(e: Entry, ctx: RowCtx): HTMLElement {
       }
       body.push(block(plural(b.items.length, "item", "items"), ul));
     }
-    body.push(...fxLines(b.currency, b.fx, ctx), ...tail(b), footLine(e.seq, e.actor, e.ts, ctx, { imported: imp, replaces: b.replaces, saidBy: b.said_by }));
+    body.push(...fxLines(b.currency, b.fx, ctx), ...tail(b), footLine(e.seq, e.actor, e.ts, ctx, { imported: imp, replaces: b.replaces, saidBy: b.said_by }), ctx.acts?.(e));
     const f = face(k, b.kind || (k === "receipt" ? "expense" : k), [b.desc], [...impMeta, meta], by, totalEl(b.total, b.currency), convText(b.currency, b.total, b.fx, ctx.showIn), voided);
     return card(e.seq, cls, ctx, f, body, [voidLine(e.voided, ctx)]);
   }
@@ -581,7 +583,7 @@ export function entryRow(e: Entry, ctx: RowCtx): HTMLElement {
   const check = b.via?.kind === "crypto" && !e.voided ? ctx.chain?.(e.seq) : null;
   const chip = check ? chainChip(check) : null;
   const parties = { payer: sayName(state, b.from, meId), payee: sayName(state, b.to, meId), paid: `${bare(b.amount, b.currency)} ${b.currency}` };
-  const body: Kid[] = [whenLine(whenText(b)), viaLine(b.via), ...(check ? chainLines(check, parties, ctx) : []), ...fxLines(b.currency, b.fx, ctx), ...tail(b), footLine(e.seq, e.actor, e.ts, ctx, { imported: imp, replaces: b.replaces, saidBy: b.said_by })];
+  const body: Kid[] = [whenLine(whenText(b)), viaLine(b.via), ...(check ? chainLines(check, parties, ctx) : []), ...fxLines(b.currency, b.fx, ctx), ...tail(b), footLine(e.seq, e.actor, e.ts, ctx, { imported: imp, replaces: b.replaces, saidBy: b.said_by }), ctx.acts?.(e)];
   const f = face("payment", "payment", [title], [...impMeta, ...(chip ? [chip, " "] : []), b.via ? `payment · via ${wayLabel(b.via)}` : "payment"], addedBy(ctx, e.actor, [b.from], imp, b.said_by), totalEl(b.amount, b.currency), convText(b.currency, b.amount, b.fx, ctx.showIn), voided);
   return card(e.seq, cls, ctx, f, body, [voidLine(e.voided, ctx)]);
 }

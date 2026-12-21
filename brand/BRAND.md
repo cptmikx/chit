@@ -2,8 +2,10 @@
 
 A chit is a small signed note of money owed. The brand is that slip of paper.
 
-- **Mark:** `icon.svg`: a paper slip with a torn bottom edge on cobalt, a heavy "c", one yellow highlighter line.
-  The web app serves it as `/icon.svg`, `/apple-touch-icon.png` (180 px) and in `/manifest.webmanifest`.
+- **Mark:** `icon.svg` (the same file as `web/icon.svg`): a paper slip with a torn bottom edge, tilted on cobalt, one
+  dark line and one yellow highlighter bar.
+  The web app serves it as `/icon.svg`, `/apple-touch-icon.png` (180 px), `/icon-512.png` and in
+  `/manifest.webmanifest`.
 - **Wordmark:** "Chit", Bricolage Grotesque 800, tight tracking (-0.05em). Never all caps.
 - **Voice:** short, plain, a bit cheeky. "Split bills by talking." Say what happens; no finance words.
 

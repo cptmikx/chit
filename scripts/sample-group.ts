@@ -167,9 +167,17 @@ await write(benSeed, "chit_record_payment", {
   from: "Ben", to: "Ana", currency: "USD", amount: "60", date: "2026-12-07", note: "cash, at the airport",
   fx: [{ to: "EUR", rate: "0.93", source: "Google Finance", as_of: "2026-12-07" }],
 });
-await write(ana, "chit_add_expense", {
-  desc: "Opening balance", date: "2026-12-03", currency: "EUR", total: "45", paid_by: "Ana", owed: [{ who: "Cy", amount: "45" }],
-  imported: "Old app, as of 2026-12-03",
+// what the group had in Splitwise before the trip, brought over from its CSV: History folds these into one line
+await write(ana, "chit_import", {
+  source: "Splitwise, as of 2026-12-03",
+  entries: [
+    { type: "expense", desc: "Apartment deposit, Buenos Aires", kind: "stay", date: "2026-11-20", currency: "EUR", total: "240", paid_by: "Ben", split_equally: ["Ana", "Ben", "Cy"] },
+    { type: "expense", desc: "Travel insurance", kind: "fees", date: "2026-11-22", currency: "EUR", total: "96", paid_by: "Cy", split_equally: ["Ana", "Ben", "Cy"] },
+    { type: "expense", desc: "Bus to El Calafate", kind: "transport", date: "2026-11-25", currency: "EUR", total: "132", paid_by: "Ana", split_equally: ["Ana", "Ben", "Cy"] },
+    { type: "expense", desc: "Hiking maps and stove gas", kind: "shopping", date: "2026-11-27", currency: "EUR", total: "41.40", paid_by: "Ben", split_equally: ["Ana", "Ben"] },
+    { type: "payment", from: "Cy", to: "Ana", date: "2026-11-29", currency: "EUR", amount: "44" },
+    { type: "expense", desc: "Farewell dinner", kind: "food", date: "2026-12-01", currency: "EUR", total: "87.60", paid_by: "Ana", split_equally: ["Ana", "Ben", "Cy"] },
+  ],
 });
 void taxi;
 
