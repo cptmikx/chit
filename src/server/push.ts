@@ -41,7 +41,7 @@ import { openRequests, sameSide, type Owed } from "../core/requests.ts";
 import type { MemberId, SignedEvent, State } from "../core/types.ts";
 import { WriteLimiter } from "./limits.ts";
 import { messageFor, placeName, type NotifyMode } from "./push-text.ts";
-import { KeyedMutex, type Store } from "./store.ts";
+import { KeyedMutex, openPrivateDb, type Store } from "./store.ts";
 import { encryptPush, isP256Point, unb64u, Vapid, vapidKeys } from "./webpush.ts";
 
 /** A burst closes this long after its last entry (an assistant logging receipts one call at a time). */
@@ -264,7 +264,7 @@ export class Pusher {
     this.maxAgeMs = o.maxAgeMs ?? MAX_AGE_MS;
     this.limiter = new WriteLimiter(SUBSCRIBES_PER_HOUR, this.now);
     // never waits longer than BUSY_MS for a lock, not while setting up either
-    this.db = new DatabaseSync(o.path, { timeout: BUSY_MS });
+    this.db = openPrivateDb(o.path, BUSY_MS);
     try {
       this.db.exec("PRAGMA journal_mode = WAL");
       this.db.exec("PRAGMA synchronous = FULL");

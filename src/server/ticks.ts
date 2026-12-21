@@ -30,6 +30,7 @@ import { MAX_EXCEPTIONS, compact, ticker, withTicks, type Ticks } from "../core/
 import type { MemberId, State } from "../core/types.ts";
 import { WriteLimiter } from "./limits.ts";
 import { Proofs } from "./proof.ts";
+import { openPrivateDb } from "./store.ts";
 
 /** devices one member may have linked in one group: the oldest unused goes first */
 export const DEVICES_PER_MEMBER = 12;
@@ -137,7 +138,7 @@ export class TickSync {
     this.proofs = new Proofs(o);
     this.links = new WriteLimiter(LINKS_PER_HOUR, this.now);
     this.puts = new WriteLimiter(PUTS_PER_HOUR, this.now);
-    this.db = new DatabaseSync(o.path, { timeout: BUSY_MS });
+    this.db = openPrivateDb(o.path, BUSY_MS);
     try {
       this.db.exec("PRAGMA journal_mode = WAL");
       this.db.exec(`

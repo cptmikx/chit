@@ -34,7 +34,7 @@
  *   notes it in memory (no SQLite, no await) and nothing it does can fail or slow the append.
  */
 import { createHash } from "node:crypto";
-import { mkdirSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { activeSession, applyEvent } from "../core/chain.ts";
@@ -318,6 +318,27 @@ export class KeyedMutex {
   }
 }
 
+/**
+ * Opens one of the server's SQLite files (the record; the push and ticks files beside it), kept to the server's own
+ * user: the record holds every group's read key. A folder made here is the owner's alone (0700); a folder that is there
+ * already (a mounted volume, the working folder) keeps its mode. The file is made 0600 before anything is written, so
+ * the -wal and -shm files SQLite makes beside it take the same mode; ones left by an older start are narrowed too.
+ * Best effort: a disk that can't change modes still opens.
+ */
+export function openPrivateDb(path: string, timeout: number): DatabaseSync {
+  if (path === ":memory:") return new DatabaseSync(path, { timeout });
+  mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+  const db = new DatabaseSync(path, { timeout });
+  for (const file of [path, `${path}-wal`, `${path}-shm`]) {
+    try {
+      if (existsSync(file)) chmodSync(file, 0o600);
+    } catch {
+      // a file system without modes (or a file of another user's): opened as it is
+    }
+  }
+  return db;
+}
+
 export class Store {
   private readonly db: DatabaseSync;
   /** folded states, the least recently used first, up to limits.cacheBytes of stored JSON */
@@ -369,8 +390,7 @@ export class Store {
    * themselves need; `memberGroups`: the ones for groups people start themselves (made then, and only then; the passkey
    * index is rebuilt from the events at every open). */
   static open(path: string, opts: { memberTabs?: boolean; memberGroups?: boolean; onchain?: boolean; limits?: Partial<StoreLimits> } = {}): Store {
-    if (path !== ":memory:") mkdirSync(dirname(path), { recursive: true });
-    const db = new DatabaseSync(path, { timeout: 5_000 });
+    const db = openPrivateDb(path, 5_000);
     db.exec("PRAGMA journal_mode = WAL");
     db.exec("PRAGMA synchronous = FULL");
     db.exec("PRAGMA foreign_keys = ON");
