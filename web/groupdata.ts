@@ -67,13 +67,15 @@ export async function fetchFolded(
   after: number,
   keepFetching: boolean,
   onProgress?: (done: number, total: number) => void,
-  open?: Opening,
+  open?: { kind: Opening; answered: () => void },
 ): Promise<{ folded: Folded; fetched: SignedEvent[] }> {
   let folded: Folded = { ...base, failure: null };
   const fetched: SignedEvent[] = [];
   let from = after;
   for (;;) {
-    const page = await getEvents(group, viewKey, from, from === after ? open : undefined);
+    const page = await getEvents(group, viewKey, from, open?.kind);
+    open?.answered();
+    open = undefined;
     if (!page.events.length) break;
     const before = fetched.length;
     for (const e of page.events) fetched.push(e);
@@ -214,9 +216,11 @@ export class GroupData {
     let serverFold: Folded = EMPTY;
     let netErr: unknown = null;
     try {
-      const got = await fetchFolded(this.group, this.viewKey, EMPTY, 0, true, onProgress, this.opening ? (known ? "seen" : "new") : undefined);
-      // said once: a page opened offline says it with the first read that gets through (a pull loads all again)
-      this.opening = false;
+      // A page opened offline says it with the first read that gets through, even if a later page fails.
+      const got = await fetchFolded(this.group, this.viewKey, EMPTY, 0, true, onProgress, this.opening ? {
+        kind: known ? "seen" : "new",
+        answered: () => { this.opening = false; },
+      } : undefined);
       server = got.fetched;
       serverFold = got.folded;
       this.lastPull = Date.now();

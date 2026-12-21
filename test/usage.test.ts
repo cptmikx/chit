@@ -147,6 +147,43 @@ test("the stats key: a wrong or missing one gets the create-code routes' answer,
   assert.deepEqual(parseRoute("/stats", `#${STATS_KEY}`), { kind: "stats", key: STATS_KEY });
 });
 
+test("only a successful first GET of events counts an open", async (t) => {
+  const env = await boot();
+  t.after(() => env.running.close());
+  const g = await started(env, { "x-create-key": CREATE_KEY });
+  const path = `/api/g/${g.group}/events`;
+  const headers = { "x-view-key": g.viewKey, "x-chit-open": "new" };
+  assert.equal((await api(env, path + "?after=-1", { headers })).status, 400);
+  assert.equal((await api(env, path + "?after=1", { headers })).status, 200);
+  assert.equal((await api(env, path + "?after=0", { headers, method: "HEAD" })).status, 200);
+  t.mock.method(env.running.store, "pageAfter", () => { throw new Error("read failed"); }, { times: 1 });
+  assert.equal((await open(env, g, "new")).status, 500);
+  assert.equal((await stats(env)).body.days.at(-1).opens, 0);
+  assert.equal((await open(env, g, "new")).status, 200);
+  assert.equal((await stats(env)).body.days.at(-1).opens, 1);
+});
+
+test("the record counts last five minutes while opens stay live", async (t) => {
+  const env = await boot();
+  t.after(() => env.running.close());
+  const scan = t.mock.method(env.running.store, "usageByDay");
+  assert.equal((await stats(env)).body.totals.groups, 0);
+  const g = await started(env, { "x-create-key": CREATE_KEY });
+  await open(env, g, "new");
+  env.clock.t += 5 * 60_000 - 1;
+  const cached = (await stats(env)).body;
+  assert.equal(scan.mock.callCount(), 1);
+  assert.equal(cached.totals.groups, 0);
+  assert.equal(cached.days.at(-1).by_key, 0);
+  assert.equal(cached.days.at(-1).opens, 1);
+  env.clock.t++;
+  const fresh = (await stats(env)).body;
+  assert.equal(scan.mock.callCount(), 2);
+  assert.equal(fresh.totals.groups, 1);
+  assert.equal(fresh.days.at(-1).by_key, 1);
+  assert.equal(fresh.days.at(-1).opens, 1);
+});
+
 test("page opens land on their UTC day; the showcase is counted on its own line; other reads count nothing", async (t) => {
   const env = await boot({ at: "2026-12-20T23:58:00.000Z" });
   const shown = await started(env, { "x-create-key": CREATE_KEY }, { name: "Sample trip" });
@@ -154,7 +191,8 @@ test("page opens land on their UTC day; the showcase is counted on its own line;
   await env.running.close();
   // the showcase is set at the start, as STATS_SHOWCASE is
   const again = await boot({ at: "2026-12-20T23:59:00.000Z", db: env.db, showcase: [shown.group] });
-  t.after(() => again.running.close());
+  let closed = false;
+  t.after(() => (closed ? undefined : again.running.close()));
   assert.equal((await open(again, shown, "new")).status, 200);
   assert.equal((await open(again, shown, "seen")).status, 200);
   assert.equal((await open(again, other, "new")).status, 200);
@@ -180,8 +218,11 @@ test("page opens land on their UTC day; the showcase is counted on its own line;
   for (const d of r.body.days.slice(0, -2)) assert.equal(d.opens + d.showcase_opens + d.showcase_new, 0, d.day);
 
   // written once, and only day, kind and a number: the same answer after the write, and after a restart
-  again.running.usage!.flush();
-  assert.deepEqual((await stats(again)).body, r.body);
+  await again.running.close();
+  closed = true;
+  const reopened = await boot({ at: new Date(again.clock.t).toISOString(), db: again.db, showcase: [shown.group] });
+  t.after(() => reopened.running.close());
+  assert.deepEqual((await stats(reopened)).body, r.body);
   const file = new DatabaseSync(again.db);
   t.after(() => file.close());
   assert.deepEqual(file.prepare("SELECT name FROM pragma_table_info('stat_days') ORDER BY cid").all().map((c: any) => c.name), ["day", "kind", "n"]);

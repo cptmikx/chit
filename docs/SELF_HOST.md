@@ -125,8 +125,8 @@ server publishes it itself at `/api/config` as `push_key`.)
 
 | name | what |
 |---|---|
-| `STATS_KEY` | a secret of 32+ characters, not the `CREATE_KEY`. It opens one page, `https://<your host>/stats#<STATS_KEY>`, and `GET /api/stats` (header `x-stats-key`): how much the server is used, never by whom. It creates and reads nothing else. Set, the server counts page opens, one number a day for all groups and tabs together, in a table of its own (`stat_days`, in the record's file; an older version ignores it): no IP, no device, no group except the showcase ones, no time of day. The rest of the page is worked out from what the server keeps anyway: groups and tabs started each day and how (the create key, a create code, a member with `MEMBER_GROUPS`, tabs), joins, entries, and the totals. Unset: both answer 404 and nothing is counted. |
-| `STATS_SHOWCASE` | group ids, comma-separated (the part after `/g/` in a dashboard link), for groups you show in public, such as a sample group: their page opens are counted on a line of their own too, all of them together, and so are those on a device that hadn't opened one before (a private window, or a browser whose data was cleared, is new each time). A plain setting, not a secret. Only with `STATS_KEY`. |
+| `STATS_KEY` | A secret of 32+ characters, different from `CREATE_KEY`. It reads only usage counts at `https://<your host>/stats#<STATS_KEY>` and `GET /api/stats` (header `x-stats-key`). Without it nothing is counted. Both paths return 404 before the page loads. |
+| `STATS_SHOWCASE` | Comma-separated group ids (the part after `/g/` in a dashboard link) for groups you show in public. Their opens appear together on a separate line. It also shows how many times the browser had no copy of that group yet. A plain setting, not a secret. Only with `STATS_KEY`. |
 
 Make the key and hand it over on stdin, so it is never an argument:
 
@@ -139,10 +139,17 @@ STATS_KEY=$(openssl rand -hex 32)
 key in `/stats#<STATS_KEY>` stays after the `#`, which the browser never sends: the page sends it only as a header. From
 a terminal, with the key on stdin too: `printf 'x-stats-key: %s\n' "$STATS_KEY" | curl -s -H @- https://<your host>/api/stats`.
 
-- A page open is a group's or a tab's page opening in a browser. Its later refreshes, the start page and a wrong link
-  count nothing.
-- Days are UTC. Page opens count from the day the key was set; the rest goes back to the first group. Counts wait in
-  memory for up to a minute before they are written, so a crash can lose that minute.
+- Opening a group or tab counts once. A reload counts as another open. Later checks for entries, the start page
+  and a wrong link count nothing. A private window may count as “seen” within the same session.
+- On the first visit without a service worker, the browser asks the server for the group's own path. Once the
+  worker takes over it asks for `/` instead. The first successful read of the record is what counts.
+- Opens are live. The server keeps one number per UTC day and kind in `stat_days` in the record's file. It stores
+  no IP address, device, group id or time of day there. A crash can lose whatever still waits in memory.
+  The server tries to write once a minute. It retries failed writes, so counts can wait longer than a minute.
+- Opens count from the day the key was set. The other counts go back to the first group and can be up to five
+  minutes old. They cover groups and tabs started, how groups started, joins, entries and totals.
+- On a small server a day's exact count can point to one group's activity. Anyone with `STATS_KEY` can see that
+  much. The operator can already read the whole database.
 
 ## Fly.io (the tested path)
 

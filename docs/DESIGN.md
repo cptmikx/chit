@@ -1718,11 +1718,12 @@ amount or one not found; nothing with the switch off), and e2e step u (the serve
 
 ## Usage counts (`STATS_KEY`; added Dec 2026)
 
-Whoever runs a server wants to see that it is used: how many groups, how many people come back, whether the sample
-group is opened. The code must never learn who did anything, so the server counts one thing on purpose, page opens, as
-one integer per UTC day and kind, and works everything else out when asked, from what it stores anyway. Off by
-default: without `STATS_KEY`, `GET /api/stats` and `/stats` are 404 like any unknown path, no table is made and nothing
-is counted.
+The server counts page opens by UTC day and kind. It works out the other counts from what it stores anyway.
+Without `STATS_KEY`, both `GET /api/stats` and `/stats` return 404. The page never loads. No table is made and
+nothing is counted.
+
+On a small server a day's exact count can point to one group's activity. Anyone with `STATS_KEY` sees that much.
+The operator can already read the whole database.
 
 **The key.** `STATS_KEY`, 32+ characters, not the `CREATE_KEY` (the server refuses to start with either wrong). It is
 read only by `GET /api/stats` (`x-stats-key`, compared in constant time; wrong or missing: the create-code routes' 401),
@@ -1732,36 +1733,42 @@ logs, a proxy's or a Referer (the page also has `referrer-policy: no-referrer`).
 **Page opens** (`src/server/usage.ts`). Kinds: `opens` (a group's or a tab's page opened, all of them together),
 `showcase_opens` (the groups `STATS_SHOWCASE` names, together) and `showcase_new` (those, on a device that had no copy
 of the group yet: this browser's list of groups had none). Stored in `stat_days(day, kind, n, PRIMARY KEY(day, kind))`
-and nothing else: no IP, user agent, group id, member, key or time of day. Which request is a page open: the page says
-so in its first read of the record, `x-chit-open: new | seen` on the first `GET /api/g/:g/events` of
-`GroupData.loadAll` when `app.ts` mounts a group's page (`opening`; a page opened offline says it with the first read
-that gets through). That read is the one the server sees once per page open: the HTML comes from the service worker's
-copy on a weak signal, and is always `/` to the server (the worker asks for the one shell); a page reads the record from
-seq 0 on every load, and so does the start page for every group it lists, and the page pulls again on focus and on
-every return, so neither "a read" nor "a read from 0" is a page open. Later pulls, the start page, the create and join
-pages and a wrong view key send nothing or count nothing. The header holds one bit about the device and nothing that
-names it; with the key unset the server never reads it.
+and nothing else: no IP, user agent, group id, member, key or time of day.
 
-**Never slows a page.** A count goes into memory (`Usage.opened`, which never throws) and is written at most once a
-minute and at a stop, in one transaction (`Store.addStatDays`: an upsert that only adds). A write that fails is logged
-once (`route: "stats"`, the error's name only) and kept for the next; meanwhile the answer adds what waits. A crash can
-lose up to a minute of opens.
+A reload counts as another open. A private window may count as “seen” within the same session. On the first visit
+without a service worker the browser asks for the group's own path. The worker asks for `/` once it takes over.
+The start page also reads each record from the beginning. Neither the HTML request nor a read from 0 alone tells
+the server a group was opened.
 
-**Worked out when read** (`Store.usageByDay`, read only, no new tracking): records started per day by
-`groups.created_at` and how, from the record's first entry and the existing tables: a genesis with `tab` is a tab
-(however it was started: a member with `MEMBER_TABS`, or the create key or a code; that split is merged), else a
-`create_codes.used_group` is a code, else a `group_starts` row is a member's own start (`MEMBER_GROUPS`), else it was the
-create key; joins (`join` events) and entries (every event, the genesis too) per day by their `ts`, which is when they
-were signed. Totals: groups, tabs, members (each record's starter plus every join: someone in three groups counts three
-times, a removed member stays counted) and entries. The answer is the last 30 days, zeros filled in, the totals and how
-many showcase groups there are; never a group id, a name, a member, an amount or a label.
+When `app.ts` mounts the group's page, `GroupData.loadAll` sends `x-chit-open: new | seen` on its first
+`GET /api/g/:g/events?after=0`. The server counts it only after `pageAfter` succeeds. A page opened offline tries
+again when it can reach the server. Once the first page arrives, a retry after a later failure sends no header.
+Later pulls, the start page, create and join pages and a wrong view key count nothing. With the key unset the
+server ignores the header.
+
+**Writing opens.** `Usage.opened` adds to a count in memory. The report includes waiting opens. The server writes
+once a minute and at shutdown in one transaction (`Store.addStatDays`). It logs a failure once (`route: "stats"`,
+the error's name only) and retries the write. Counts can then wait longer than a minute. A crash can lose any
+opens still waiting.
+
+**Worked out when read.** `Store.usageByDay` scans the whole history, so `Usage` keeps the result in memory for
+five minutes or until the UTC day changes. These counts can be up to five minutes old. Opens stay live.
+
+Groups and tabs count on the day of `groups.created_at`. A genesis with `tab` counts as a tab however it started.
+For a group, `create_codes.used_group` means a code was used. A `group_starts` row means a member started it
+(`MEMBER_GROUPS`). Otherwise it was the create key.
+
+Joins and entries count on the day they were signed (`ts`). Every event counts as an entry, including the genesis.
+Totals cover groups, tabs, members and entries. Members include each starter and every join. Someone in three
+groups counts three times. Removed members stay counted. The report gives the last 30 days with zeros filled in,
+the totals and the number of showcase groups. It includes no group id, name, member id, amount or label.
 
 **Page** (`web/usage.ts`): the app's own shell and styles, no outside request, not registered with the service worker
 and never kept by it (its `PAGE` does not match `/stats`). Four tiles (groups, tabs, members, entries), then a card a
 series for the last 30 days, a column a day (the start page's columns; a finger or the arrow keys read a day out): the
 showcase groups opened (with how many were new), pages opened, groups and tabs started (the split by how under it),
-joins, entries; then one line on what is counted and what never is. A wrong key, or a server without one: "This key
-doesn't open the counts".
+joins, entries; then one line on what is counted and what never is. A wrong key shows "This key doesn't
+open the counts".
 
 **Tests:** `test/usage.test.ts` (off: 404 like any unknown path, no table; the key: refused like the create-code routes,
 opens nothing else; opens on the right UTC day, the showcase line, reads that count nothing, written once, kept across a

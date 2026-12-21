@@ -441,15 +441,17 @@ export function createApp(options: AppOptions): Handler {
 
   function listEvents(request: Request, group: string): Response {
     viewAuth(request, group);
-    // STATS_KEY: a page that is opening says so in its first read; one more in today's count, in memory (never throws)
-    const open = options.stats ? request.headers.get("x-chit-open") : null;
-    if (open === "new" || open === "seen") options.stats!.usage.opened(group, open === "new");
     const param = new URL(request.url).searchParams.get("after");
     const after = param === null || param === "" ? 0 : Number(param);
     if (!Number.isSafeInteger(after) || after < 0) throw new HttpError(400, "after must be a whole number >= 0");
     // One page at a time: {events (at most EVENTS_PAGE, and EVENTS_PAGE_BYTES), more, head}. The client asks again from
     // the last seq. The stored text goes out an event at a time, as fast as the client reads it.
     const { to, head, more } = store.pageAfter(group, after, EVENTS_PAGE, EVENTS_PAGE_BYTES);
+    // Only a successful first GET can be a page open. Later pages and HEAD never count.
+    if (options.stats && request.method === "GET" && after === 0) {
+      const open = request.headers.get("x-chit-open");
+      if (open === "new" || open === "seen") options.stats.usage.opened(group, open === "new");
+    }
     const text = (function* () {
       let sep = '{"events":[';
       for (const event of store.storedJson(group, after, to)) {
@@ -665,7 +667,7 @@ export function createApp(options: AppOptions): Handler {
     }
   }
 
-  /** GET /api/stats (STATS_KEY): the counts, never anything about one group but the showcase lines. A wrong or missing
+  /** GET /api/stats (STATS_KEY): daily counts and totals, without group ids. A wrong or missing
    * key gets the create-code routes' answer. */
   function statsRoute(request: Request): Response {
     const stats = options.stats!;

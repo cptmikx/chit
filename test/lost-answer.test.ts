@@ -79,6 +79,21 @@ beforeEach(async () => {
   record = g.events.slice();
 });
 
+test("a lost second page does not count the same opening again on retry", async (t) => {
+  const data = new GroupData(g.group, g.viewKey);
+  data.opening = true;
+  const opens: Array<string | null> = [];
+  t.mock.method(globalThis, "fetch", async (_url: unknown, init: RequestInit) => {
+    opens.push(new Headers(init.headers).get("x-chit-open"));
+    if (opens.length === 1 || opens.length === 3) throw new TypeError("offline");
+    return json({ events: record, head: null, more: opens.length === 2 });
+  });
+  await assert.rejects(data.loadAll(), ApiError); // offline before the first page
+  await assert.rejects(data.loadAll(), ApiError); // offline after the first page
+  await data.loadAll();
+  assert.deepEqual(opens, ["new", "new", null, null]);
+});
+
 test("the answer is lost, the entry was saved: the record is asked, and it counts as saved", async () => {
   for (const how of ["lost", "502"] as const) {
     const data = await open();

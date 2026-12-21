@@ -11,7 +11,7 @@
  * - Counted in memory and written at most once a minute and at a stop, so a page open never waits on the disk. A write
  *   that fails is logged once and tried again with the next; what waits is in every answer meanwhile.
  * - Everything else is worked out when read, from what the server stores anyway (Store.usageByDay): records started per
- *   day and how, joins and entries per day, and the totals. Nothing new is kept for those.
+ *   day and how, joins and entries per day, and the totals. Kept in memory for five minutes.
  */
 import type { LogLine } from "./http.ts";
 import type { Store } from "./store.ts";
@@ -21,8 +21,9 @@ const KINDS = new Set<string>(["opens", "showcase_opens", "showcase_new"]);
 
 /** Days in the answer, today (UTC) included. */
 export const STATS_DAYS = 30;
-/** Counts wait in memory at most this long before they are written. */
+/** Try to write waiting counts this often. */
 const FLUSH_MS = 60_000;
+const CACHE_MS = 5 * 60_000;
 const DAY_MS = 86_400_000;
 const GROUP_ID = /^[A-Za-z0-9_-]{16,32}$/;
 
@@ -81,6 +82,7 @@ export class Usage {
   private readonly waiting = new Map<string, number>();
   private readonly timer: ReturnType<typeof setInterval>;
   private warned = false;
+  private cached?: { at: number; today: string; report: UsageReport };
 
   constructor(o: { store: Store; showcase?: Iterable<string>; now?: () => number; log?: (line: LogLine) => void; flushMs?: number }) {
     this.store = o.store;
@@ -136,13 +138,15 @@ export class Usage {
 
   /** The last STATS_DAYS days and the totals. Never a group id, a name, a member, an amount or a label. */
   report(): UsageReport {
-    const today = dayOf(this.now());
-    const start = Date.parse(`${today}T00:00:00.000Z`);
-    const days: UsageDay[] = [];
-    for (let i = STATS_DAYS - 1; i >= 0; i--) {
-      const day = dayOf(start - i * DAY_MS);
-      days.push({ day, opens: 0, showcase_opens: 0, showcase_new: 0, by_key: 0, by_code: 0, by_member: 0, tabs: 0, joins: 0, entries: 0 });
+    const now = this.now();
+    const today = dayOf(now);
+    // usageByDay scans every event. Reuse the counts for five minutes, or until the UTC day changes.
+    // Add live opens to a fresh copy so they never accumulate in the cache.
+    if (!this.cached || this.cached.today !== today || now - this.cached.at >= CACHE_MS) {
+      this.cached = { at: now, today, report: this.fromRecords(today) };
     }
+    const report = structuredClone(this.cached.report);
+    const { days } = report;
     const byDay = new Map(days.map((d) => [d.day, d]));
     const opened = (day: string, kind: string, n: number) => {
       const d = byDay.get(day);
@@ -153,6 +157,17 @@ export class Usage {
       const [day, kind] = k.split(" ") as [string, string];
       opened(day, kind, n);
     }
+    return report;
+  }
+
+  private fromRecords(today: string): UsageReport {
+    const start = Date.parse(`${today}T00:00:00.000Z`);
+    const days: UsageDay[] = [];
+    for (let i = STATS_DAYS - 1; i >= 0; i--) {
+      const day = dayOf(start - i * DAY_MS);
+      days.push({ day, opens: 0, showcase_opens: 0, showcase_new: 0, by_key: 0, by_code: 0, by_member: 0, tabs: 0, joins: 0, entries: 0 });
+    }
+    const byDay = new Map(days.map((d) => [d.day, d]));
     const { started, written } = this.store.usageByDay();
     const totals = { groups: 0, tabs: 0, members: 0, entries: 0 };
     const field = { key: "by_key", code: "by_code", member: "by_member", tab: "tabs" } as const;

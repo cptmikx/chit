@@ -35,7 +35,7 @@ export async function renderUsage(root: HTMLElement, key: string): Promise<void>
     root,
     brandBar(),
     h("h1", null, "Usage"),
-    h("p", "lede", "How much this server is used. Counts only, never who."),
+    h("p", "lede", "Page opens are live. Other counts can be up to five minutes old."),
     h(
       "div",
       "usage-tiles",
@@ -47,7 +47,7 @@ export async function renderUsage(root: HTMLElement, key: string): Promise<void>
     h("p", "muted small", "Members: people who joined, once in each group or tab they are in."),
     h("h2", "sec", "The last 30 days"),
     u.showcase > 0 ? series(`${sample}, opened`, u.days, (d) => d.showcase_opens, `${num(sum((d) => d.showcase_new))} on a device new to it`) : null,
-    series("Pages opened", u.days, (d) => d.opens, "every group's and tab's page, added together"),
+    series("Pages opened", u.days, (d) => d.opens, "all groups and tabs, including reloads"),
     series("Groups and tabs started", u.days, started, [
       `${num(sum((d) => d.by_key))} with the create key`,
       `${num(sum((d) => d.by_code))} with a code`,
@@ -61,9 +61,8 @@ export async function renderUsage(root: HTMLElement, key: string): Promise<void>
       "muted small usage-foot",
       "Counted on purpose: page opens, one number a day for all groups and tabs together",
       u.showcase > 0 ? `, and one for ${sample.toLowerCase()}` : "",
-      ". The rest is worked out from what the server keeps anyway. Never an IP address, a device, a person, a group",
-      u.showcase > 0 ? ` (but ${u.showcase === 1 ? "the sample one" : "the sample ones"})` : "",
-      " or a time of day. Days are UTC; page opens count from the day the stats key was set.",
+      ". Days are UTC. Opens count from the day the stats key was set. The counts include no names, group ids, device ids, IP addresses or times of day.",
+      " On a small server, a day's exact count can point to one group's activity.",
     ),
   );
 }
