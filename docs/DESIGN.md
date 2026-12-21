@@ -497,7 +497,8 @@ seed), export JWK to get the public key `x`.
 ## Server (`src/server/*`, Node 24.2+, `node:sqlite`, `node:http`, MCP SDK streamable HTTP, stateless)
 
 Env: `PORT` (8080), `HOST`, `DB_PATH` (`./data/chit.sqlite`), `PUBLIC_ORIGIN` (e.g. `https://<app>.fly.dev`),
-`CREATE_KEY` (needed to create a group; at least 32 characters), `MARKET_RATES` (`off`: the server fetches and serves no market
+`CREATE_KEY` (the key, and the create codes it mints, create groups; at least 32 characters; unset, neither works, while
+a member may still start a group with `MEMBER_GROUPS` or a tab with `MEMBER_TABS`), `MARKET_RATES` (`off`: the server fetches and serves no market
 rates at all: no automatic rate, and no view at a market rate beyond days a phone kept from before), `AUTO_RATE` (`off`: a new entry in another currency is
 saved with no rate, as before; default on; a preference, not a rollout gate: an automatic rate is an ordinary fx item),
 `VAPID_PRIVATE_KEY` (phone notifications, see "Notifications" below: the base64url P-256 private key from
@@ -713,7 +714,7 @@ double send is not an error: it answers `status: "already_saved"` with the entry
 | tool | input | result |
 |---|---|---|
 | `chit_group` | – | group name, me, members (id, name, joined?), assumptions (text, who, when) and the parties in force, currencies in use, the main currency ("Main currency: CLP (set by Ana, 10 Dec, note #12)", "Main currency: USD (chosen by Ana when the group was created)", or "Main currency: not set (totals use USD, the currency your imported history is in)" / "(totals use ARS, the currency most entries are in)"; `main_currency` in the data), head seq, dashboard link |
-| `chit_add_expense` | `desc, date?, time?, end_date?, tz?, place?, kind?, currency?` (default: the replaced entry's on a correction, else the newest live expense logged here that is not imported, else the main currency chosen for the group; none of these: an error asking for it), `total?, paid_by` (a person, or `[{who, amount}]`; default: me), one of `split_equally: [who]` · `split_by_weight: [{who, weight}]` (any positive numbers, e.g. 2:1; the server apportions `total` and stores plain `owed`) · `items: [{label, amount, for: [who]}]` (+ optional `tip`; `total` = items + tip if not given; if both given they must agree) · `owed: [{who, amount}]`; `fx?: [{to, rate, source, as_of?}]`, `note?`, `replaces?` (send only what changes: the rest is kept from the replaced entry, its total too; a rate from cash or a charge only while the same people paid the same amounts), `allow_duplicate?`, `confirmed?` | preview or the recorded entry (seq, shares per person, formatted) |
+| `chit_add_expense` | `desc, date?, time?, end_date?, tz?, place?, kind?, currency?` (default: the replaced entry's on a correction, else the newest live expense logged here that is not imported, else the main currency chosen for the group; none of these: an error asking for it), `total?, paid_by` (a person, or `[{who, amount}]`; default: me), one of `split_equally: [who]` · `split_by_weight: [{who, weight}]` (any positive numbers, e.g. 2:1; the server apportions `total` and stores plain `owed`) · `items: [{label, amount, for: [who]}]` (+ optional `tip`; `total` = items + tip if not given; if both given they must agree) · `owed: [{who, amount}]`; `fx?: [{to, rate, source, as_of?}]`, `note?`, `replaces?` (send only what changes: the rest is kept from the replaced entry, its total and `imported` too; a rate from cash or a charge only while the same people paid the same amounts), `imported?` (only for history from another app: where it came from), `allow_duplicate?`, `confirmed?` | preview or the recorded entry (seq, shares per person, formatted) |
 | `chit_record_payment` | `from?` (default me), `to`, `currency?`, `amount`, `date?`, `fx?`, `note?`, `replaces?`, `confirmed?` | same |
 | `chit_void` | `seq` (or "last": the caller's newest live entry; sent again within 10 minutes it answers "Already voided #N"), `reason?`, `confirmed?` | the voided entry, one line |
 | `chit_balances` | `in_currency?` (default: the group's main currency, `mainCurrencyOf`), `each_currency?`, `rates?: [{from, rate, source}]` (view-only), `simplify?` (default true), `together?: [[who]]` (default: the group's parties in force; `[]` = strictly per person) | ONE currency by default: with several currencies in the balances, or one that is not the main currency (a note chose another, or a settled imported history is in another), everything in the main currency (each entry's own rate first, the market rate of its own day only where an entry has none, a view); nothing converts into it at all: each currency as paid. `each_currency: true`: per currency: net per person + suggested transfers; with `in_currency`: the converted view (`viewIn` in `src/core/convert.ts`, in the order under "Views in one currency": the entry's own rate, a rate the person gave, one recorded hop then a view rate, a market rate last) + what could not be converted and why; "That is everything" only when every entry converted (`allConverted`) |
@@ -994,7 +995,8 @@ Under the card, "Prefer Claude to tell you?": a prompt to copy for a daily sched
 each run opens its own chat and may notify even when empty.
 
 **iPhone.** Web Push works only in a Home Screen web app (iOS 16.4+; WebKit blog, "Web Push for Web Apps on iOS and
-iPadOS"), which has its own storage (WebKit blog 10218), so the view key in Safari's localStorage is not there. The
+iPadOS"; Chit itself needs iOS 17+ for Ed25519), which has its own storage (WebKit blog 10218), so the view key in
+Safari's localStorage is not there. The
 manifest names no `start_url` on purpose: WebKit's `ApplicationManifestParser::parseStartURL` then takes the document
 URL unchanged, fragment included, and `ApplicationManifestLoader` reads it from the document loader when the manifest
 is loaded on demand, after `replaceState` has updated it. So the card, in Safari, sets the address to
@@ -1348,9 +1350,11 @@ sums) and drawn with the page. Each visit checks every record of the person's ag
 final rates is not worked out again, and the page is redrawn only when a number changed. What was kept is drawn only for
 the same passkey and member, and goes with "Not you? Unlink this phone". Rates that cannot be reached never replace a
 complete number with a poorer one, nor an older record a newer one. A phone two people share shows one of them (the one
-with more in their records) and names the other: their money is never added up. Each group makes its own passkey, so two
-passkeys of one name count as one person, unless some record has both as different members; two names of one person are
-joined by a tap ("Both are me").
+with more in their records) and names the other, and their money is not added up, as far as the page can tell them
+apart. That is a guess: each group makes its own passkey, so two passkeys of one name (any letter case) count as one
+person, unless some record has both as different members. Two different people of the same name who share a phone but
+no record are added up as one, and nothing on the page splits them. Two names of one person are joined by a tap ("Both
+are me").
 
 ## Archiving (`ARCHIVE_WRITES`; added Dec 2026)
 

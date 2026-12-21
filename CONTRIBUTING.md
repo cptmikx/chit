@@ -13,7 +13,7 @@ Fast loops while you work:
 
 ```sh
 node --test test/ledger.test.ts                                    # one file
-node --test --test-name-pattern="mergeNet" test/ledger.test.ts      # one test, by a part of its name
+node --test --test-name-pattern="^mergeNet:" test/ledger.test.ts    # one test, by its name (a pattern)
 E2E_ONLY=tabs node scripts/e2e.ts                                  # the browser test, the two-person tabs only
 ```
 
@@ -30,6 +30,7 @@ Out of scope: moving money, ads or paid plans, made-up exchange rates, deleting 
 ```sh
 npm run typecheck   # 0 errors
 npm test            # 0 failures; nothing leaves your computer (servers on localhost, files in the temp folder)
+npm run check:docs  # 0 problems: the docs still name every setting, tool and script, and their links work (CI runs it too)
 npm run e2e         # "all steps passed" (needs macOS or Linux, Google Chrome, CHROME=/path if it is elsewhere, and 2 GB of free disk); run it for anything the dashboard or server touches
 ```
 

@@ -6,7 +6,8 @@
  *   HOST            listen address (127.0.0.1; containers set 0.0.0.0)
  *   DB_PATH         SQLite file (./data/chit.sqlite; on Fly /data/chit.sqlite on the volume)
  *   PUBLIC_ORIGIN   the public https origin, e.g. https://<app>.fly.dev (default http://localhost:<PORT>)
- *   CREATE_KEY      secret needed to create a group (x-create-key); unset = group creation refused. The key's holder
+ *   CREATE_KEY      secret needed to create a group (x-create-key); unset = no group by key or create code (a member
+ *                   may still start a group with MEMBER_GROUPS, or a tab with MEMBER_TABS). The key's holder
  *                   can also mint one-time create codes (POST /api/create-codes, scripts/create-code.ts) and send a
  *                   friend the link /new#code=<code> to start one group of their own without the key.
  *   SAID_BY_WRITES  "on": the MCP tools take said_by (who is typing on a shared assistant account). Off (default): the
@@ -14,7 +15,8 @@
  *                   only once every phone runs an app that reads said_by, and don't roll back past this version after.
  *   LINK_REUSE      "on": a person may add the connector link they already use to another of their groups (the
  *                   dashboard's "Use my existing link here too"). Off (default): no link is added to another group;
- *                   links added already keep working, and a tab may still take its own person's link (TAB_WRITES).
+ *                   links added already keep working, and a tab may still take its own person's link (TAB_WRITES),
+ *                   as may a group the person starts or joins through Claude (MEMBER_GROUPS).
  *   MAIN_CURRENCY_WRITES "on": a note may set the group's main currency (chit_note main_currency, the dashboard's
  *                   Group tab). Off (default): no route writes one; notes that already carry it are read and followed
  *                   either way. Turn it on only once every phone runs an app that reads it, and don't roll back past

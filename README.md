@@ -47,12 +47,15 @@ Four rules shape everything:
 Messy trips are the point: cash from an ATM priced at what it really cost (fees included), a card charge taken at
 the bank's own rate, two people who share their money counted as one, someone who joined late added to the right
 nights. Amounts are exact, in whole cents (or the currency's own smallest unit). An exchange rate is what the bank
-charged, what the cash cost, or that day's public market rate, marked automatic. **It is never made up.**
+charged, what the cash cost, or that day's public market rate, marked automatic (until today's table is out, the newest
+one stands in). **It is never made up.**
 
 Also in the box:
 
 - **With one friend, no group.** A private tab for two: who paid, split evenly or one owes it all. On a new phone, open
-  one of your groups there; then "Find my tabs" on the start page brings them over.
+  one of your groups there and tap "This is me" if it asks; then "Find my tabs" on the start page brings them over (or
+  they come by themselves once that phone has signed something with your passkey). The server needs `MEMBER_TABS` and
+  `TICK_SYNC` for that.
 - **A new group from the chat.** "Make a group for the ski trip with Ben and Cy": your assistant gives you a link, one
   Face ID makes the group and invites them, and it can log there at once, before anyone has joined. Friends you already
   share a group with can skip the link, if you say so for each: it waits on their Chit start page.
@@ -66,7 +69,8 @@ Also in the box:
   or from the start page in all of them at once (one passkey check for each). "Ask to pay"
   tells the person who owes you, with your details ready to copy. Chit never moves money itself, and "paid" means someone
   said so.
-- **Where you stand, across everything.** The start page adds up all your groups and tabs, worked out on your phone.
+- **Where you stand, across everything.** The start page adds up all your groups and tabs this phone knows, worked out
+  on your phone.
 - **Archive a trip that is over.** It moves out of the way; the next expense brings it back.
 
 ## How it works, in 60 seconds
@@ -77,8 +81,9 @@ Also in the box:
  phone     ◀── all events ── re-checks every signature and the chain, computes balances itself
 ```
 
-- **Your identity is a passkey** on your phone. Who is in the group changes only by passkey, so nobody holding a
-  connector link (not even the server) can add or swap a member.
+- **Your identity is a passkey** on your phone. Who is in the group changes only by passkey, so a connector link alone
+  can't add or swap a member. The one exception: a join link you paste to your assistant to join passes through the
+  server, invite seed included, so whoever runs it could join with it first. Open the link yourself to avoid that.
 - **Your assistant gets a connector link** that your passkey grants (90 days, revocable). Each write is an event
   signed with that link's key and chained to the one before by its hash.
 - **Balances are a pure function of the events**, in whole minor units per currency. The record
@@ -86,6 +91,8 @@ Also in the box:
 - **Two check codes** are a short form of it all (`#47 · K7Q2-M9XA` for the record, `G·A1B2-C3D4` for the membership).
   Same code on two phones: a quick sign of the same history (8 characters of the hash; `scripts/verify.ts` checks the
   whole chain). Your assistant gets them with its answers and is told to warn you if one it saw earlier changes.
+- **Each phone checks every signature** and warns when a history it has seen before changes. On a first visit it has
+  nothing to compare against: compare the record check code with a friend's phone, or run `scripts/verify.ts`.
 - **Verify without trusting the server:** `node scripts/verify.ts record.json` rebuilds the chain with this repo's
   code from a record downloaded on the dashboard.
 
@@ -93,8 +100,9 @@ The full tour, with a worked event, byte for byte: [docs/HOW_IT_WORKS.md](docs/H
 
 ## Run it locally
 
-Needs Node 24.2 or newer (it runs the TypeScript directly) and a recent browser for the passkey: Chrome 137+,
-Safari 17+ or Firefox 129+, with Touch ID, Windows Hello, a phone or a password manager to keep it in.
+Needs Node 24.2 or newer (it runs the TypeScript directly) and a recent browser, which checks every signature and keeps
+the passkey: Chrome 137+, Safari 17+ (iOS 17+ on an iPhone) or Firefox 129+, with Touch ID, Windows Hello, a phone or a
+password manager to keep the passkey in.
 
 ```sh
 git clone https://github.com/cptmikx/chit.git && cd chit
@@ -154,10 +162,10 @@ Things to say:
 | "Ben and Cy share their money, treat them as one" | a signed note; balances show "Ben + Cy" as one line |
 | "add Dana to all the stays except the first night" | one preview of every corrected entry, one yes |
 | "that dinner was 150k, not 140k" | a new entry replaces the old one; nothing is deleted |
-| "ask Cy to pay me back" | a request on Cy's page, with your ways to be paid: a message if Cy has notifications on, and Cy's assistant says it next time it looks. Withdraw it any time |
+| "ask Cy to pay me back" | a request on Cy's page, with your ways to be paid: a message if Cy has notifications on, and Cy's assistant says it the next time it checks the group or the balances. Withdraw it any time |
 | "who owes what?" · "simplify debts" | balances in the group's main currency (each currency on request) and suggested payments that settle everyone |
 | "what did we spend on food last week?" | history by kind, place and dates; your assistant can chart it |
-| "here's our Splitwise CSV, bring it over" | the whole history, up to 500 entries at once: a preview with the balances to compare with the file's last row, then one yes. Get the file on splitwise.com: the group › settings › Export as spreadsheet |
+| "here's our Splitwise CSV, bring it over" | its history, up to 500 entries at once. The file keeps each person's balance, not who paid what, so the entries are rebuilt to give the same balances: several payers on one expense may show as one, a row's rounding can move a cent, and rows that net to zero are left out. Your assistant says that payers are rebuilt, and how many rows it left out. Then a preview with the balances to compare with the file's last row, and one yes. Get the file on splitwise.com: the group › settings › Export as spreadsheet |
 | "show everything in EUR" | a converted view: each entry at its own rate, the market rate of its own day where it has none; an entry with neither is listed apart |
 
 ## Self-host
@@ -171,6 +179,7 @@ terminal can follow it for you; `fly.example.toml` and the `Dockerfile` are read
 ```sh
 npm run typecheck   # tsc, no emit
 npm test            # unit and server tests (Node's test runner; nothing leaves your computer)
+npm run check:docs  # the docs still name every setting, tool and script, and every link in them works
 npm run e2e         # the real server + headless Chrome with a virtual passkey per person, and the MCP client
 ```
 

@@ -395,19 +395,25 @@ table for today until the day's file is out; each request carries only a day; `M
 and serves them at `/api/rates?day=YYYY-MM-DD`. A past day's table never changes, so once it is corroborated (below)
 the server keeps it for good in its database (`rate_days`) and the phone keeps it too. An entry with no
 rate of its own is shown at the table of ITS day: a dinner on 7 Dec at 7 Dec's CLP rate, a taxi today at today's,
-never all at today's. In `chit_balances` such entries are one line: "CLP→USD at each entry's own day's market rate
+never all at today's. Two stand-ins, both served under the day asked for: until today's file is out, the latest table
+(yesterday's at the oldest) stands for today; and a day that has already begun east of UTC gets today's (UTC) table.
+In `chit_balances` such entries are one line: "CLP→USD at each entry's own day's market rate
 (4 entries, 7–10 Dec), view only". A day whose table is not known yet (no file, the source down, more than 20 new
 days in one call, the phone offline) leaves its entries out of the total, listed with "no market rate known for <day>
-yet", never at another day's rate; the next call fills in more. **An entry's own rate always wins**: an ARS entry with
-its own ARS→EUR rate goes to CZK through EUR (its rate, then EUR→CZK), never at the market's ARS→CZK. A rate the
-person gives for one answer beats both. A view writes nothing. A table value that is zero, negative or not a finite
+yet", never at another day's rate; the next call fills in more. **A market rate never beats the entry's own rate**: an
+ARS entry with its own ARS→EUR rate goes to CZK through EUR (its rate, then EUR→CZK), never at the market's ARS→CZK.
+The full order: a rate the entry records straight into the view currency; a rate the person gives for that answer; the
+entry's own rate into another currency, then that currency's rate (given, else the market's of the entry's day); the
+market rate of the entry's day. A view writes nothing. A table value that is zero, negative or not a finite
 number gives no rate.
 
 **The automatic rate** (`AUTO_RATE`, on unless set to `off`). The server never invents a rate; with nothing better, it
 records the public market rate of the entry's day, labelled automatic, replaceable by a real one. A new expense or
 payment in another currency than the group's main currency, sent with no rate at all, gets one ordinary `fx` item into
 the main currency: `{to: "USD", rate: "0.000972999270251", source: "market rate (fawazahmed0 currency-api), 2026-12-10,
-automatic"}`, from the table of the entry's own date (backdated entries too). The answer says so: "33,000 CLP =
+automatic"}`, from the table of the entry's own date (backdated entries too; today, or a day already begun east of
+UTC, may get a stand-in, above). The source names the table's provider and the entry's day, not the day the table was
+made. The answer says so: "33,000 CLP =
 32.11 USD at today's market rate (automatic; say what the bank charged to replace it)", and the dashboard's card shows
 "market rate, 10 Dec, automatic". What the bank charged, cash or a rate the person gives always win; a later fix with
 one of those replaces it, a fix that says nothing about rates keeps it exactly (never re-priced) while the date and
@@ -453,7 +459,8 @@ checks the view key against `view_hash`, and compares the new record with what i
 copy: "The server's history differs from this phone's copy", and the page shows the phone's copy. Against only the
 head it saw: "History was rewritten" (a different event where the phone saw one) or "History was cut" (fewer
 entries). The copy lives in IndexedDB (database `chit`, store `chains`), where the browser allows it, and downloads
-as `chit-<name>-<day>.json`.
+as `chit-<name>-<day>.json`. On a phone's first visit there is nothing to compare against, and the check code comes from
+the same server: compare the record check code with a friend's phone, or run `scripts/verify.ts`.
 
 **Found on chain** (`CHAIN_LOOKUP`, off unless set to `on`). When a payment says it was made in USDC, the
 server looks for the transfer on a public node of that network (`src/server/onchain.ts`): by the transaction hash if
@@ -547,7 +554,8 @@ English, Slovak and Spanish ("ayer", "včera"), counted in the given time zone, 
 date with no year takes this year, or last year if it would land more than 60 days ahead. Text the server cannot read
 as a date goes into the note rather than being lost.
 
-**Corrections send only what changes.** `replaces: 6` with just a new date keeps everything else. The total is kept
+**Corrections send only what changes.** `replaces: 6` with just a new date keeps everything else, also where imported
+history came from (`imported`), as a fix on the dashboard does. The total is kept
 too, also under new items or a new split. A split that Chit's equal split wrote is split equally again for a new
 total; any other split needs to be said. A looked-up rate is kept while the currency stays the same (an automatic one
 also while the date does). A charged or cash rate is kept only while the
