@@ -226,7 +226,7 @@ test("ranges: a shorter one is offered only when it says something else than all
   assert.deepEqual(rangesFor([row("2026-11-07"), row("2026-12-18"), row("2026-12-20")], today), ["30d", "all"]);
   assert.deepEqual(rangesFor([row("2026-12-18"), row("2026-12-20")], today), ["all"]);
   const tomorrow = spendOf([{ id: "g", rows: [row("2026-11-07"), row("2026-12-20")] }], "30d", today)!;
-  assert.equal(tomorrow.to, "2026-12-20");
+  assert.deepEqual([tomorrow.from, tomorrow.to, tomorrow.days, tomorrow.buckets.length], ["2026-11-21", "2026-12-20", 30, 30], "still 30 days, one later");
   assert.equal(tomorrow.share, 100, "tomorrow's entry is in the 30 days, the one from November is not");
   // a typo far ahead stays out of the short ranges: they never stretch past tomorrow
   assert.deepEqual(rangesFor([row("2026-12-18"), row("2027-06-01")], today), ["30d", "12m", "all"]);

@@ -370,8 +370,9 @@ const utc = (y: number, m: number): number => new Date(0).setUTCFullYear(y, m, 1
 export const addDays = (d: Day, n: number): Day => dayOf(at(d) + n * DAY);
 const span = (from: Day, to: Day): number => Math.round((at(to) - at(from)) / DAY) + 1;
 
-/** How far "the last 30 days" reach: tomorrow when something is dated tomorrow (a friend in a later time zone, while it
- * is still today here), else today. A booking further ahead is not in them. */
+/** Where "the last 30 days" and "12 months" end: tomorrow when something is dated tomorrow (a friend in a later time
+ * zone, while it is still today here), else today. They stay 30 days and 12 months long. A booking further ahead is not
+ * in them. */
 const reach = (days: Day[], today: Day): Day => {
   const soon = addDays(today, 1);
   return days.reduce((a, b) => (b > a && b <= soon ? b : a), today);
@@ -380,7 +381,7 @@ const reach = (days: Day[], today: Day): Day => {
 function rangeOf(range: RangeId, oldest: Day, newest: Day, today: Day, end: Day = today): { from: Day; to: Day } {
   if (range === "all") return { from: oldest, to: newest };
   const [y, m] = today.split("-").map(Number) as [number, number];
-  const from = range === "30d" ? addDays(today, -29) : dayOf(utc(y, m - 12));
+  const from = range === "30d" ? addDays(end, -29) : end > today ? addDays(dayOf(utc(y, m - 12)), 1) : dayOf(utc(y, m - 12));
   return { from: oldest > from ? oldest : from, to: end };
 }
 
