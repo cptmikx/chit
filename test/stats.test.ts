@@ -222,6 +222,15 @@ test("ranges: a shorter one is offered only when it says something else than all
   assert.deepEqual(rangesFor([row("2026-03-01"), row("2026-04-18")], today), ["all"], "nothing in the last 30 days");
   assert.deepEqual(rangesFor([row("2025-03-01"), row("2026-11-30"), row("2026-12-18")], today), ["30d", "12m", "all"]);
   assert.deepEqual(rangesFor([], today), ["all"]);
+  // a friend in a later time zone already dates it tomorrow: still in the last 30 days and 12 months, no extra range
+  assert.deepEqual(rangesFor([row("2026-11-07"), row("2026-12-18"), row("2026-12-20")], today), ["30d", "all"]);
+  assert.deepEqual(rangesFor([row("2026-12-18"), row("2026-12-20")], today), ["all"]);
+  const tomorrow = spendOf([{ id: "g", rows: [row("2026-11-07"), row("2026-12-20")] }], "30d", today)!;
+  assert.equal(tomorrow.to, "2026-12-20");
+  assert.equal(tomorrow.share, 100, "tomorrow's entry is in the 30 days, the one from November is not");
+  // a typo far ahead stays out of the short ranges: they never stretch past tomorrow
+  assert.deepEqual(rangesFor([row("2026-12-18"), row("2027-06-01")], today), ["30d", "12m", "all"]);
+  assert.equal(spendOf([{ id: "g", rows: [row("2026-12-18"), row("2027-06-01")] }], "30d", today)!.to, today);
 });
 
 test("columns: days, weeks from Monday, months, years; every day in exactly one, and they add up", () => {

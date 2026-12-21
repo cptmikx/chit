@@ -370,11 +370,18 @@ const utc = (y: number, m: number): number => new Date(0).setUTCFullYear(y, m, 1
 export const addDays = (d: Day, n: number): Day => dayOf(at(d) + n * DAY);
 const span = (from: Day, to: Day): number => Math.round((at(to) - at(from)) / DAY) + 1;
 
-function rangeOf(range: RangeId, oldest: Day, newest: Day, today: Day): { from: Day; to: Day } {
+/** How far "the last 30 days" reach: tomorrow when something is dated tomorrow (a friend in a later time zone, while it
+ * is still today here), else today. A booking further ahead is not in them. */
+const reach = (days: Day[], today: Day): Day => {
+  const soon = addDays(today, 1);
+  return days.reduce((a, b) => (b > a && b <= soon ? b : a), today);
+};
+
+function rangeOf(range: RangeId, oldest: Day, newest: Day, today: Day, end: Day = today): { from: Day; to: Day } {
   if (range === "all") return { from: oldest, to: newest };
   const [y, m] = today.split("-").map(Number) as [number, number];
   const from = range === "30d" ? addDays(today, -29) : dayOf(utc(y, m - 12));
-  return { from: oldest > from ? oldest : from, to: today };
+  return { from: oldest > from ? oldest : from, to: end };
 }
 
 /** The ranges worth offering: all of it, and each shorter one that has something in it and leaves something out. */
@@ -382,7 +389,7 @@ export function rangesFor(rows: Row[], today: Day): RangeId[] {
   const spent = rows.filter((r) => r[2] > 0).map((r) => r[0]);
   const out: RangeId[] = [];
   for (const id of ["30d", "12m"] as const) {
-    const { from, to } = rangeOf(id, "0001-01-01", today, today);
+    const { from, to } = rangeOf(id, "0001-01-01", today, today, reach(spent, today));
     const inside = spent.filter((d) => d >= from && d <= to).length;
     if (inside && inside < spent.length) out.push(id);
   }
@@ -413,7 +420,7 @@ export function spendOf(ledgers: Array<{ id: string; rows: Row[] }>, range: Rang
   const all = ledgers.flatMap((l) => l.rows.map((r) => ({ id: l.id, r })));
   const days_ = all.map((x) => x.r[0]); // a day they only paid for others too: "you paid" has it
   if (!days_.length) return null;
-  const { from, to } = rangeOf(range, days_.reduce((a, b) => (b < a ? b : a)), days_.reduce((a, b) => (b > a ? b : a)), today);
+  const { from, to } = rangeOf(range, days_.reduce((a, b) => (b < a ? b : a)), days_.reduce((a, b) => (b > a ? b : a)), today, reach(days_, today));
   const inside = all.filter((x) => x.r[0] >= from && x.r[0] <= to);
   if (!inside.some((x) => x.r[2] > 0)) return null;
   const days = span(from, to);
