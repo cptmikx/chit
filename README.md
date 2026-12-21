@@ -54,8 +54,8 @@ Also in the box:
 
 - **With one friend, no group.** A private tab for two: who paid, split evenly or one owes it all. On a new phone, open
   one of your groups there and tap "This is me" if it asks; then "Find my tabs" on the start page brings them over (or
-  they come by themselves once that phone has signed something with your passkey). The server needs `MEMBER_TABS` and
-  `TICK_SYNC` for that.
+  they come by themselves once that phone has linked itself with the passkey those tabs were started with). The server
+  needs `TAB_WRITES`, `MEMBER_TABS` and `TICK_SYNC` for that.
 - **A new group from the chat.** "Make a group for the ski trip with Ben and Cy": your assistant gives you a link, one
   Face ID makes the group and invites them, and it can log there at once, before anyone has joined. Friends you already
   share a group with can skip the link, if you say so for each: it waits on their Chit start page.
@@ -92,7 +92,8 @@ Also in the box:
   Same code on two phones: a quick sign of the same history (8 characters of the hash; `scripts/verify.ts` checks the
   whole chain). Your assistant gets them with its answers and is told to warn you if one it saw earlier changes.
 - **Each phone checks every signature** and warns when a history it has seen before changes. On a first visit it has
-  nothing to compare against: compare the record check code with a friend's phone, or run `scripts/verify.ts`.
+  nothing to compare against: compare the record check code with a friend's phone, or run `scripts/verify.ts` with
+  `--expect` and a code you got from someone else (a valid but shortened history passes a check without one).
 - **Verify without trusting the server:** `node scripts/verify.ts record.json` rebuilds the chain with this repo's
   code from a record downloaded on the dashboard.
 
@@ -162,7 +163,7 @@ Things to say:
 | "Ben and Cy share their money, treat them as one" | a signed note; balances show "Ben + Cy" as one line |
 | "add Dana to all the stays except the first night" | one preview of every corrected entry, one yes |
 | "that dinner was 150k, not 140k" | a new entry replaces the old one; nothing is deleted |
-| "ask Cy to pay me back" | a request on Cy's page, with your ways to be paid: a message if Cy has notifications on, and Cy's assistant says it the next time it checks the group or the balances. Withdraw it any time |
+| "ask Cy to pay me back" | a request on Cy's page, with your ways to be paid: a message if Cy has notifications on and still owes you, and Cy's assistant says it the next time it checks the group or the balances. Withdraw it any time |
 | "who owes what?" · "simplify debts" | balances in the group's main currency (each currency on request) and suggested payments that settle everyone |
 | "what did we spend on food last week?" | history by kind, place and dates; your assistant can chart it |
 | "here's our Splitwise CSV, bring it over" | its history, up to 500 entries at once. The file keeps each person's balance, not who paid what, so the entries are rebuilt to give the same balances: several payers on one expense may show as one, a row's rounding can move a cent, and rows that net to zero are left out. Your assistant says that payers are rebuilt, and how many rows it left out. Then a preview with the balances to compare with the file's last row, and one yes. Get the file on splitwise.com: the group › settings › Export as spreadsheet |
@@ -179,7 +180,7 @@ terminal can follow it for you; `fly.example.toml` and the `Dockerfile` are read
 ```sh
 npm run typecheck   # tsc, no emit
 npm test            # unit and server tests (Node's test runner; nothing leaves your computer)
-npm run check:docs  # the docs still name every setting, tool and script, and every link in them works
+npm run check:docs  # the docs still name every setting and tool, and their local links, paths and npm scripts exist
 npm run e2e         # the real server + headless Chrome with a virtual passkey per person, and the MCP client
 ```
 

@@ -30,7 +30,7 @@ Out of scope: moving money, ads or paid plans, made-up exchange rates, deleting 
 ```sh
 npm run typecheck   # 0 errors
 npm test            # 0 failures; nothing leaves your computer (servers on localhost, files in the temp folder)
-npm run check:docs  # 0 problems: the docs still name every setting, tool and script, and their links work (CI runs it too)
+npm run check:docs  # 0 problems: the docs still name every setting and tool; local links, paths and npm scripts exist (CI runs it too)
 npm run e2e         # "all steps passed" (needs macOS or Linux, Google Chrome, CHROME=/path if it is elsewhere, and 2 GB of free disk); run it for anything the dashboard or server touches
 ```
 

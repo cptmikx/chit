@@ -401,7 +401,7 @@ In `chit_balances` such entries are one line: "CLP→USD at each entry's own day
 (4 entries, 7–10 Dec), view only". A day whose table is not known yet (no file, the source down, more than 20 new
 days in one call, the phone offline) leaves its entries out of the total, listed with "no market rate known for <day>
 yet", never at another day's rate; the next call fills in more. **A market rate never beats the entry's own rate**: an
-ARS entry with its own ARS→EUR rate goes to CZK through EUR (its rate, then EUR→CZK), never at the market's ARS→CZK.
+ARS entry with its own ARS→EUR rate goes to CZK through EUR (its rate, then EUR→CZK), not at the market's ARS→CZK while that route is there; only when there is no EUR→CZK does it fall back to ARS→CZK.
 The full order: a rate the entry records straight into the view currency; a rate the person gives for that answer; the
 entry's own rate into another currency, then that currency's rate (given, else the market's of the entry's day); the
 market rate of the entry's day. A view writes nothing. A table value that is zero, negative or not a finite
@@ -460,7 +460,8 @@ copy: "The server's history differs from this phone's copy", and the page shows 
 head it saw: "History was rewritten" (a different event where the phone saw one) or "History was cut" (fewer
 entries). The copy lives in IndexedDB (database `chit`, store `chains`), where the browser allows it, and downloads
 as `chit-<name>-<day>.json`. On a phone's first visit there is nothing to compare against, and the check code comes from
-the same server: compare the record check code with a friend's phone, or run `scripts/verify.ts`.
+the same server: compare the record check code with a friend's phone, or run `scripts/verify.ts --expect` with a code
+from someone else (without one, a valid but shortened history passes).
 
 **Found on chain** (`CHAIN_LOOKUP`, off unless set to `on`). When a payment says it was made in USDC, the
 server looks for the transfer on a public node of that network (`src/server/onchain.ts`): by the transaction hash if

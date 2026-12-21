@@ -323,7 +323,7 @@ export class KeyedMutex {
  * user: the record holds every group's read key. A folder made here is the owner's alone (0700); a folder that is there
  * already (a mounted volume, the working folder) keeps its mode. The file is made 0600 before anything is written, so
  * the -wal and -shm files SQLite makes beside it take the same mode; ones left by an older start are narrowed too.
- * Best effort: a disk that can't change modes still opens.
+ * Best effort: a disk that can't change modes still opens, with a warning in the log naming the file.
  */
 export function openPrivateDb(path: string, timeout: number): DatabaseSync {
   if (path === ":memory:") return new DatabaseSync(path, { timeout });
@@ -332,8 +332,9 @@ export function openPrivateDb(path: string, timeout: number): DatabaseSync {
   for (const file of [path, `${path}-wal`, `${path}-shm`]) {
     try {
       if (existsSync(file)) chmodSync(file, 0o600);
-    } catch {
-      // a file system without modes (or a file of another user's): opened as it is
+    } catch (e) {
+      // a file system without modes (or a file of another user's): opened as it is, and said
+      console.warn(`warning: could not make ${file} owner-only (${(e as Error).message}); it holds every group's read key`);
     }
   }
   return db;
