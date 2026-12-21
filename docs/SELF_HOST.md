@@ -121,6 +121,36 @@ server publishes it itself at `/api/config` as `push_key`.)
   checks every signature (Ed25519) in the browser. On top of that, iPhones get notifications only from Chit added to the
   Home Screen; the card shows how. (Apple's own minimum for Web Push, iOS 16.4, is below what Chit needs anyway.)
 
+## Usage counts (optional)
+
+| name | what |
+|---|---|
+| `STATS_KEY` | A secret of 32+ characters, different from `CREATE_KEY`. It reads only usage counts at `https://<your host>/stats#<STATS_KEY>` and `GET /api/stats` (header `x-stats-key`). Without it nothing is counted. Both paths return 404 before the page loads. |
+| `STATS_SHOWCASE` | Comma-separated group ids (the part after `/g/` in a dashboard link) for groups you show in public. Their opens appear together on a separate line. It also shows how many times the browser had no copy of that group yet. A plain setting, not a secret. Only with `STATS_KEY`. |
+
+Make the key and hand it over on stdin, so it is never an argument:
+
+```sh
+STATS_KEY=$(openssl rand -hex 32)
+[ -n "$STATS_KEY" ] && printf 'STATS_KEY=%s\n' "$STATS_KEY" | fly secrets import -a <name> --stage
+```
+
+(With a `.env`: `echo "STATS_KEY=$(openssl rand -hex 32)" >> .env`, then restart.) Save it in the password manager. The
+key in `/stats#<STATS_KEY>` stays after the `#`, which the browser never sends: the page sends it only as a header. From
+a terminal, with the key on stdin too: `printf 'x-stats-key: %s\n' "$STATS_KEY" | curl -s -H @- https://<your host>/api/stats`.
+
+- Opening a group or tab counts once. A reload counts as another open. Later checks for entries, the start page
+  and a wrong link count nothing. A private window may count as “seen” within the same session.
+- On the first visit without a service worker, the browser asks the server for the group's own path. Once the
+  worker takes over it asks for `/` instead. The first successful read of the record is what counts.
+- Opens are live. The server keeps one number per UTC day and kind in `stat_days` in the record's file. It stores
+  no IP address, device, group id or time of day there. A crash can lose whatever still waits in memory.
+  The server tries to write once a minute. It retries failed writes, so counts can wait longer than a minute.
+- Opens count from the day the key was set. The other counts go back to the first group and can be up to five
+  minutes old. They cover groups and tabs started, how groups started, joins, entries and totals.
+- On a small server a day's exact count can point to one group's activity. Anyone with `STATS_KEY` can see that
+  much. The operator can already read the whole database.
+
 ## Fly.io (the tested path)
 
 1. Install the Fly command line (<https://fly.io/docs/flyctl/install/>), then `fly auth login`. The person signs up and
@@ -139,6 +169,7 @@ server publishes it itself at `/api/config` as `push_key`.)
    Save it in the person's password manager now (macOS: `printf %s "$CREATE_KEY" | pbcopy`): Fly never shows it again, and
    the commands below read it from `$CREATE_KEY`.
    Optional, phone notifications: `node scripts/vapid-keys.ts new | fly secrets import -a <name> --stage`.
+   Optional, usage counts: `STATS_KEY` the same way ("Usage counts" above).
 6. `fly deploy -a <name> --ha=false --yes`. One machine only: the database is a single file on one volume.
    Keep `auto_stop_machines = "stop"` (not `"suspend"`).
 7. Check: `curl https://<name>.fly.dev/health` answers `{"ok":true}`.

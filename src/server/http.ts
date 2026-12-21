@@ -26,7 +26,8 @@
  *                                     switch off) and may carry the person's own connector link (their passkey granted it)
  *   POST /api/create-codes            x-create-key; {label?} -> {code, link, label, created} (the code is shown only here)
  *   GET  /api/create-codes            x-create-key -> {codes: [{label, created, used, group}]} (never a code)
- *   GET  /api/g/:g/events?after=N     x-view-key -> {events (at most EVENTS_PAGE), head, more}
+ *   GET  /api/g/:g/events?after=N     x-view-key -> {events (at most EVENTS_PAGE), head, more}; x-chit-open: new | seen
+ *                                     from a page that is opening (STATS_KEY: one more page open today, usage.ts)
  *   GET  /api/g/:g/continued          x-view-key -> {by: member id | null}: a closed tab started fresh, by whom (never
  *                                     the fresh tab's id or link); always null without MEMBER_TABS
  *   POST /api/g/:g/events             x-view-key; {event, link_proof?, link?} (passkey-signed by the dashboard; never a
@@ -50,9 +51,13 @@
  *                                     ticks, rev} (Undo, `on` and the answer's fields: src/server/ticks.ts)
  *   GET  /api/g/:g/my-tabs            x-view-key, x-tick-token -> {member, tabs} (TICK_SYNC and MEMBER_TABS, else 404):
  *                                     every tab of the person the device was proved for, with its link
+ *   GET  /api/stats                   x-stats-key -> {days, totals, showcase} (STATS_KEY only, else 404; src/server/usage.ts):
+ *                                     counts per UTC day for the last 30 days, and totals; never a group, a person or
+ *                                     a time of day
  *   POST /mcp/:seed, /mcp + Bearer     MCP streamable HTTP, stateless, as the session's member, in every group the link works in
  *   GET  /, /new, /tab, /g/:g, /join/:g   web/index.html;  /app.js -> web/dist/app.js;  /app.css -> web/app.css;  /sw.js -> web/sw.js
  *                                     /notify.css -> web/notify.css (the Notify me card)
+ *   GET  /stats                       web/index.html too, STATS_KEY only (else 404): the counts, the key in the fragment
  *   GET  /icon.svg, /apple-touch-icon.png, /icon-512.png, /manifest.webmanifest (a day's cache); /favicon.ico -> 302 /icon.svg
  *
  * Logs: one line per request with method, a route NAME, status and ms. Never a path, header, key or body.
@@ -93,6 +98,7 @@ import { ProofError, Proofs } from "./proof.ts";
 import { PushError, type Pusher } from "./push.ts";
 import { TickError, type TickSync } from "./ticks.ts";
 import type { ChainLookups } from "./onchain.ts";
+import type { Usage } from "./usage.ts";
 import type { Handler } from "./node.ts";
 import {
   BrokenError,
@@ -169,6 +175,9 @@ export interface AppOptions {
   memberGroups?: boolean;
   /** the caps on groups people start themselves (default GROUP_CAPS) */
   groupCaps?: TabCaps;
+  /** STATS_KEY: usage counts (src/server/usage.ts), read with this key alone; unset = off: /stats and /api/stats are
+   * 404 and nothing is counted */
+  stats?: { key: string; usage: Usage };
 }
 
 const GROUP_ID = /^[A-Za-z0-9_-]{16,32}$/;
@@ -438,6 +447,11 @@ export function createApp(options: AppOptions): Handler {
     // One page at a time: {events (at most EVENTS_PAGE, and EVENTS_PAGE_BYTES), more, head}. The client asks again from
     // the last seq. The stored text goes out an event at a time, as fast as the client reads it.
     const { to, head, more } = store.pageAfter(group, after, EVENTS_PAGE, EVENTS_PAGE_BYTES);
+    // Only a successful first GET can be a page open. Later pages and HEAD never count.
+    if (options.stats && request.method === "GET" && after === 0) {
+      const open = request.headers.get("x-chit-open");
+      if (open === "new" || open === "seen") options.stats.usage.opened(group, open === "new");
+    }
     const text = (function* () {
       let sep = '{"events":[';
       for (const event of store.storedJson(group, after, to)) {
@@ -651,6 +665,14 @@ export function createApp(options: AppOptions): Handler {
       if (error instanceof TickError) return json({ error: error.message }, error.status);
       throw error;
     }
+  }
+
+  /** GET /api/stats (STATS_KEY): daily counts and totals, without group ids. A wrong or missing
+   * key gets the create-code routes' answer. */
+  function statsRoute(request: Request): Response {
+    const stats = options.stats!;
+    if (!secretEquals(request.headers.get("x-stats-key"), stats.key)) throw new HttpError(401, "unauthorized");
+    return json(stats.usage.report());
   }
 
   // ------------------------------------------------------------ MCP
@@ -934,6 +956,14 @@ export function createApp(options: AppOptions): Handler {
     }
     if (path === "/api/groups") {
       return method === "POST" ? { name: "api.groups.post", run: () => createGroup(request) } : notAllowed("api.groups", "POST");
+    }
+    // usage counts (STATS_KEY): off, these are what any unknown path is
+    if (path === "/api/stats" && options.stats) {
+      return read ? { name: "api.stats", run: () => statsRoute(request) } : notAllowed("api.stats", "GET, HEAD");
+    }
+    // the counts' page: the app's own shell, never kept by the service worker (sw.js serves only the app's pages)
+    if (path === "/stats" && options.stats) {
+      return read ? { name: "static.stats", run: () => serveShell() } : notAllowed("static", "GET, HEAD");
     }
     if (path === "/api/create-codes") {
       if (method === "POST") return { name: "api.create-codes.post", run: () => mintCreateCode(request) };

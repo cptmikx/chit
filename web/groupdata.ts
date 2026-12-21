@@ -5,7 +5,7 @@ import type { ExpenseBody, SignedEvent, State } from "../src/core/types.ts";
 import { applyEvent } from "../src/core/chain.ts";
 import { b64, canonical, nameKey, sha256, utf8 } from "../src/core/codec.ts";
 import { formatMinor } from "../src/core/money.ts";
-import { ApiError, StaleError, getEvents, maybeSaved } from "./api.ts";
+import { ApiError, StaleError, getEvents, maybeSaved, type Opening } from "./api.ts";
 import { loadCopy, saveCopy, within } from "./localcopy.ts";
 import { loadGroup, saveGroup, type GroupStore } from "./store.ts";
 
@@ -58,7 +58,7 @@ const EMPTY: Folded = { state: null, events: [], hashes: [], failure: null };
  * The server's events after `after`, page by page (the server sends a few hundred at a time and says whether more
  * follow), each page checked onto `base` as it arrives. After the first event that does not check out, the rest is
  * only fetched when `keepFetching` (so `fetched` is the server's whole chain from `after`, for the comparison with
- * this phone's copy); otherwise it stops there.
+ * this phone's copy); otherwise it stops there. `open`: said with the first page (a page that is opening).
  */
 export async function fetchFolded(
   group: string,
@@ -67,12 +67,15 @@ export async function fetchFolded(
   after: number,
   keepFetching: boolean,
   onProgress?: (done: number, total: number) => void,
+  open?: { kind: Opening; answered: () => void },
 ): Promise<{ folded: Folded; fetched: SignedEvent[] }> {
   let folded: Folded = { ...base, failure: null };
   const fetched: SignedEvent[] = [];
   let from = after;
   for (;;) {
-    const page = await getEvents(group, viewKey, from);
+    const page = await getEvents(group, viewKey, from, open?.kind);
+    open?.answered();
+    open = undefined;
     if (!page.events.length) break;
     const before = fetched.length;
     for (const e of page.events) fetched.push(e);
@@ -189,6 +192,9 @@ export class GroupData {
   known = false;
   /** the server answered, and opens nothing with this link: the record isn't there any more (its key never changes) */
   refused = false;
+  /** the group's own page was just opened on this record: its first read the server answers says so (the server may
+   * count it, STATS_KEY), with whether this browser had the group already. Not the start page, nor create or join. */
+  opening = false;
 
   constructor(group: string, viewKey: string) {
     this.group = group;
@@ -202,20 +208,26 @@ export class GroupData {
   /** Fetch everything and check it; compare with this phone's copy. Throws only when there is nothing to show. */
   async loadAll(onProgress?: (done: number, total: number) => void): Promise<void> {
     // read before asking the server: another tab of this browser may see a newer entry while this one is still checking
-    const seen = loadGroup(this.group)?.head;
+    const known = loadGroup(this.group);
+    const seen = known?.head;
     const localP = loadCopy(this.group);
     let server: SignedEvent[] | null = null;
     // the server's chain, checked page by page as it arrived
     let serverFold: Folded = EMPTY;
     let netErr: unknown = null;
     try {
-      const got = await fetchFolded(this.group, this.viewKey, EMPTY, 0, true, onProgress);
+      // A page opened offline says it with the first read that gets through, even if a later page fails.
+      const got = await fetchFolded(this.group, this.viewKey, EMPTY, 0, true, onProgress, this.opening ? {
+        kind: known ? "seen" : "new",
+        answered: () => { this.opening = false; },
+      } : undefined);
       server = got.fetched;
       serverFold = got.folded;
       this.lastPull = Date.now();
       this.pullError = null;
     } catch (err) {
       netErr = err;
+      if (!(err instanceof ApiError && err.status === 0)) this.opening = false; // the server answered it
     }
     // online: compare with the copy if it's quick (never hold up the page for long); offline: the copy is all there is
     const local = await within(localP, server ? 1500 : 15000, null);
