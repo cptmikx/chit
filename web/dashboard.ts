@@ -86,7 +86,7 @@ import {
   type MoneyCard,
   type RowCtx,
 } from "./render.ts";
-import { dropOthersTicks, dropTicks, forgetLink, forgetMe, forgetTickLink, groupKey, keepDay, keptDay, knownElsewhere, listAll, loadGroup, loadLinks, myCurrency, rememberMyCurrency, saveGroup } from "./store.ts";
+import { dropOthersTicks, dropTicks, dropUndos, forgetLink, forgetMe, forgetTickLink, groupKey, keepDay, keptDay, knownElsewhere, listAll, loadGroup, loadLinks, loadUndos, myCurrency, rememberMyCurrency, saveGroup, saveUndo } from "./store.ts";
 import { WELCOME_GONE, reuseSlot } from "./welcome.ts";
 import { notifyCard } from "./notify.ts";
 import { TabPanel, type TabHost } from "./tab.ts";
@@ -202,6 +202,8 @@ const TICKED_ONCE_KEY = "chit:ticked-once";
 const TICK_PUSH_MS = 0;
 const TICK_PULL_MS = 15_000;
 const TICK_WATCH_MS = 10 * 60_000;
+/** how long a row's highlight takes to fade (app.css `flash`) */
+const FLASH_MS = 1600;
 /** what this device and the server last agreed on (web/dashboard.ts `synced`) */
 interface TickBase {
   rev: number;
@@ -2934,14 +2936,40 @@ class Dashboard {
     return b;
   }
 
+  /** The row or card highlighted last, and since when. */
+  private flashed: { find: string; at: number } | null = null;
+
+  /** Highlight a row or card once (app.css `flash`). `find`: its selector, to find it again after a redraw. */
+  private flash(el: HTMLElement, find: string): void {
+    el.classList.remove("flash");
+    el.style.animationDelay = "";
+    void el.offsetWidth;
+    el.classList.add("flash");
+    this.flashed = { find, at: Date.now() };
+  }
+
+  /** Drawn again while the highlight still fades (the settings or the record's news came in right after a tapped
+   * notification opened it): the new element goes on from where the old one was. */
+  private flashAgain(): void {
+    const f = this.flashed;
+    if (!f) return;
+    const gone = Date.now() - f.at;
+    if (gone >= FLASH_MS) {
+      this.flashed = null;
+      return;
+    }
+    const el = this.root.querySelector<HTMLElement>(f.find);
+    if (!el || el.classList.contains("flash")) return;
+    el.style.animationDelay = `-${gone}ms`;
+    el.classList.add("flash");
+  }
+
   /** Bring a History row into view (only as far as needed) and flash it once. */
   private showRow(seq: number): void {
     const el = document.getElementById(`e${seq}`);
     if (!el) return;
     el.scrollIntoView({ behavior: motion(), block: "nearest" });
-    el.classList.remove("flash");
-    void el.offsetWidth;
-    el.classList.add("flash");
+    this.flash(el, `#e${seq}`);
   }
 
   private jumpLink(seq: number): HTMLElement {
@@ -2956,9 +2984,7 @@ class Dashboard {
     if (rq) {
       if (this.tab === "group") this.setTab("money");
       rq.scrollIntoView({ behavior: motion(), block: "center" });
-      rq.classList.remove("flash");
-      void rq.offsetWidth;
-      rq.classList.add("flash");
+      this.flash(rq, `[data-rq="${seq}"]`);
       return;
     }
     this.setTab("history");
@@ -2981,9 +3007,7 @@ class Dashboard {
     }
     if (!el) return;
     el.scrollIntoView({ behavior: motion(), block: "center" });
-    el.classList.remove("flash");
-    void el.offsetWidth;
-    el.classList.add("flash");
+    this.flash(el, `#e${seq}`);
   }
 
   /** "N imported entries": one tap opens the run (each row in it with its own tick). Open state is kept by the run's
@@ -3070,7 +3094,8 @@ class Dashboard {
   private tickSyncOn = false;
   /** the ticks as last agreed with the server and their revision: what this device changed since is its own to send.
    * `off`: the person's Undos here that the server hasn't confirmed yet, the only thing that ever un-ticks a row. Read from
-   * the browser's storage each time (loadSynced): its other tabs of this page share it. */
+   * the browser's storage each time (loadSynced): its other tabs of this page share it. The Undos are kept one by one
+   * beside it (web/store.ts), so that a tab storing a save's answer never writes over the Undo another tab just noted. */
   private synced: TickBase | null = null;
   private syncedUnkept = false;
   private tickPushTimer: ReturnType<typeof setTimeout> | null = null;
@@ -3138,9 +3163,15 @@ class Dashboard {
     try {
       const raw = localStorage.getItem(this.syncKey());
       const v = raw ? (JSON.parse(raw) as { rev?: unknown; base?: unknown; off?: unknown }) : null;
+      // an older build kept the Undos in here: each to its own key, once
+      const old = asUndone(v?.off);
+      if (old.length) {
+        for (const u of old) saveUndo(this.data.group, u);
+        localStorage.setItem(this.syncKey(), JSON.stringify({ rev: v!.rev, base: v!.base }));
+      }
       this.synced =
         v && typeof v.rev === "number"
-          ? { rev: v.rev, base: typeof v.base === "string" ? parseTicks(v.base) : null, off: asUndone(v.off) }
+          ? { rev: v.rev, base: typeof v.base === "string" ? parseTicks(v.base) : null, off: loadUndos(this.data.group) }
           : null;
     } catch {
       /* storage refused: what this visit remembers */
@@ -3148,11 +3179,27 @@ class Dashboard {
     return this.synced;
   }
 
-  private storeSynced(s: TickBase): void {
-    this.synced = s;
+  /** What was agreed with the server now. `counted`: the Undos (their ids) that are done with; every other one stays,
+   * also one another tab noted meanwhile. */
+  private storeSynced(s: Omit<TickBase, "off">, counted: string[]): void {
+    const off = (this.loadSynced()?.off ?? []).filter((u) => !counted.includes(u.id));
+    this.synced = { ...s, off };
     try {
-      localStorage.setItem(this.syncKey(), JSON.stringify({ rev: s.rev, base: s.base ? ticksText(s.base) : null, off: s.off }));
+      if (this.syncedUnkept) for (const u of off) saveUndo(this.data.group, u);
+      localStorage.setItem(this.syncKey(), JSON.stringify({ rev: s.rev, base: s.base ? ticksText(s.base) : null }));
+      dropUndos(this.data.group, counted); // after it: another tab may look in between, and must not miss them
       this.syncedUnkept = false;
+    } catch {
+      this.syncedUnkept = true; // this visit remembers it
+    }
+  }
+
+  /** An Undo to wait for the server, or what is left of one that waits (same id). */
+  private keepUndo(s: TickBase, u: Undone): void {
+    this.synced = { ...s, off: [...s.off.filter((x) => x.id !== u.id), u] };
+    if (this.syncedUnkept) return;
+    try {
+      saveUndo(this.data.group, u);
     } catch {
       this.syncedUnkept = true; // this visit remembers it
     }
@@ -3161,7 +3208,7 @@ class Dashboard {
   /** One Undo of the person's: noted down, under its own id, until the server has counted it. */
   private noteUndo(rows: number[]): void {
     const s = this.loadSynced();
-    if (s) this.storeSynced({ ...s, off: [...s.off, { id: b64(crypto.getRandomValues(new Uint8Array(12))), rows }] });
+    if (s) this.keepUndo(s, { id: b64(crypto.getRandomValues(new Uint8Array(12))), rows });
   }
 
   /** The person ticked `rows`: an Undo of one of them that still waits is off. It may have reached the server with its
@@ -3173,8 +3220,8 @@ class Dashboard {
     const now = new Set(rows);
     const again = s.off.flatMap((u) => u.rows).filter((x) => now.has(x));
     if (!again.length) return;
-    const off = s.off.map((u) => ({ id: u.id, rows: u.rows.filter((x) => !now.has(x)) }));
-    this.storeSynced({ ...s, base: s.base ? withTicks(s.base, [], again) : null, off });
+    for (const u of s.off) if (u.rows.some((x) => now.has(x))) this.keepUndo(this.synced ?? s, { id: u.id, rows: u.rows.filter((x) => !now.has(x)) });
+    this.storeSynced({ rev: s.rev, base: s.base ? withTicks(s.base, [], again) : null }, []);
   }
 
   /** The Undos the server hasn't confirmed yet: what may un-tick a row elsewhere. Also of a row the server was never
@@ -3287,7 +3334,7 @@ class Dashboard {
           // another tab of this browser agreed on a later one meanwhile: that one stands
           if (now && now.rev >= (kept?.rev ?? rev) && now.rev > s.rev) continue;
           const sent = off.map((u) => u.id);
-          this.storeSynced({ rev, base: cur, off: (now?.off ?? []).filter((u) => !sent.includes(u.id)) });
+          this.storeSynced({ rev, base: cur }, sent);
           // the server had ticks this device didn't: they are here now too
           if (kept && this.takeServer(kept.ticks, kept.rev, sent)) this.redrawTicks();
         } catch (err) {
@@ -3349,7 +3396,7 @@ class Dashboard {
       this.tickedOnce();
       if (me) this.ticksOf(me);
     }
-    this.storeSynced({ rev, base: server, off });
+    this.storeSynced({ rev, base: server }, undone);
     if (ticksText(next) === ticksText(before)) return !touched && this.touchedHere();
     this.ticks = next;
     this.writeTicks(next);
@@ -3419,6 +3466,7 @@ class Dashboard {
     this.tokenWorks = false;
     try {
       localStorage.removeItem(this.syncKey());
+      dropUndos(this.data.group);
     } catch {
       /* nothing kept */
     }
@@ -3570,7 +3618,7 @@ class Dashboard {
     const next = server ? (mine ? unionTicks(up(server), mine, rows, cur.head.seq) : up(server)) : (here ?? startTicks({ seen: this.seenAtStart, sealed: m.confirmed_seq ?? null, head: cur.head.seq }));
     this.ticks = next;
     this.writeTicks(next);
-    this.storeSynced({ rev: got.rev, base: server, off: [] });
+    this.storeSynced({ rev: got.rev, base: server }, this.loadSynced()?.off.map((u) => u.id) ?? []);
     if (server) {
       this.tickedOnce();
       this.ticksOf(m.id);
@@ -4092,6 +4140,7 @@ class Dashboard {
   /** Right after History is drawn: the rows just ticked fade to grey together (on screen only, SETTLE_MS,
    * none under reduced motion); the focus goes where the tap left it. */
   private afterHistory(): void {
+    this.flashAgain();
     const settle = this.settling;
     this.settling = null;
     if (settle?.size && !window.matchMedia?.("(prefers-reduced-motion: reduce)").matches) {
@@ -5080,6 +5129,7 @@ class Dashboard {
         return card;
       }),
     );
+    this.flashAgain();
   }
 
   /** Pay on a request's card when Settle up has no single row for its figure: the ways shown on the card itself. */

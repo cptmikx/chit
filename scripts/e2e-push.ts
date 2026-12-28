@@ -601,12 +601,31 @@ async function main(): Promise<void> {
     // ------------------------------------------------------------ 6. the tap path: ?entry= opens the entry
     await step("6. Opening /g/<group>?entry=<seq> (what a tap opens) shows History at that entry, and cleans the address", async () => {
       await ana.goto(`${origin}/g/${g.id}?entry=${ben.seq}`);
+      // the row is drawn first; the highlight comes once the page has asked for the latest entries
       const r = await ana.waitFor<Json>(
-        `(() => { const e = document.getElementById('e${ben.seq}'); return e && document.getElementById('app')?.dataset.tab === 'history' ? { flash: e.classList.contains('flash'), search: location.search, hash: location.hash } : null; })()`,
-        "the entry in History",
+        `(() => { const e = document.getElementById('e${ben.seq}'); return e?.classList.contains('flash') && document.getElementById('app')?.dataset.tab === 'history' ? { search: location.search, hash: location.hash } : null; })()`,
+        "the entry highlighted in History",
         20_000,
       );
-      check(r.flash, "the entry is highlighted", r);
+      check(true, "the entry is highlighted", r);
+      // the same tap with the page open, and History drawn again (as when another tab ticks) the moment the row lights
+      // up: the new row has the highlight too. The page does it by itself, so a slow machine can't come too late
+      const again = await ana.eval<Json>(`new Promise((done) => {
+        const row = () => document.getElementById('e${ben.seq}');
+        row().classList.remove('flash');
+        const look = new MutationObserver(() => {
+          const was = row();
+          if (!was?.classList.contains('flash')) return;
+          look.disconnect();
+          const key = 'chit:tick:${g.id}';
+          window.dispatchEvent(new StorageEvent('storage', { key, newValue: localStorage.getItem(key) }));
+          done({ redrawn: row() !== was, flash: row().classList.contains('flash') });
+        });
+        look.observe(document.getElementById('app'), { subtree: true, childList: true, attributes: true, attributeFilter: ['class'] });
+        setTimeout(() => (look.disconnect(), done({ timedOut: true })), 15000);
+        navigator.serviceWorker.dispatchEvent(new MessageEvent('message', { data: { type: 'chit:open', url: '/g/${g.id}?entry=${ben.seq}' } }));
+      })`);
+      check(again.redrawn && again.flash, "and stays highlighted when History is drawn again right then", again);
       check(r.search === "" && r.hash === `#${g.viewKey}`, "the address is the group's again (key from this phone, in the fragment)", r);
     });
 

@@ -235,7 +235,8 @@ browser normalises before posting), so one signature has one encoding and one ev
   0.3 s after a tap). **The server un-ticks a row only when a save names it in `off`**, and the page puts a row there
   only for the person's own Undo: a device that lost a tick, or an older page that still un-ticked by itself, can't
   take it from the others (what it left out is kept, and the answer brings it back, one revision short of the stored one, so an older
-  page fetches it at its next look). An Undo waits on the device, under its own id, until the server has counted it; the server
+  page fetches it at its next look). An Undo waits on the device, under its own id and in a `localStorage` entry of its own (`chit:tick-undo:<group>:<id>`, so
+  two open tabs never write over each other's), until the server has counted it; the server
   counts each once and names the ones it has with every answer, so one sent again (its answer was lost) never takes back
   a tick made since. When the page is closed or hidden, what the server lacks goes out at once (`keepalive`), whatever other
   request is out, with `on`, the rows ticked since `rev`: that is added to whatever is stored by then, never a 409.
