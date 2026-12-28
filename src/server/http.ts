@@ -54,13 +54,16 @@
  *   GET  /api/stats                   x-stats-key -> {days, totals, showcase} (STATS_KEY only, else 404; src/server/usage.ts):
  *                                     counts per UTC day for the last 30 days, and totals; never a group, a person or
  *                                     a time of day
+ *   POST /api/landing                 no key, no body; only from the landing page's own Origin (STATS_LANDING, else 404):
+ *                                     one more landing page visit today, a number and nothing else -> 204
  *   POST /mcp/:seed, /mcp + Bearer     MCP streamable HTTP, stateless, as the session's member, in every group the link works in
  *   GET  /, /new, /tab, /g/:g, /join/:g   web/index.html;  /app.js -> web/dist/app.js;  /app.css -> web/app.css;  /sw.js -> web/sw.js
  *                                     /notify.css -> web/notify.css (the Notify me card)
  *   GET  /stats                       web/index.html too, STATS_KEY only (else 404): the counts, the key in the fragment
  *   GET  /icon.svg, /apple-touch-icon.png, /icon-512.png, /manifest.webmanifest (a day's cache); /favicon.ico -> 302 /icon.svg
  *
- * Logs: one line per request with method, a route NAME, status and ms. Never a path, header, key or body.
+ * Logs: one line per request with method, a route NAME, status and ms. Never a path, header, key or body. A landing page
+ * visit (POST /api/landing, 204) logs nothing: a line would keep when it came, and only the day's number is kept.
  */
 import { readFile, stat } from "node:fs/promises";
 import { join } from "node:path";
@@ -176,8 +179,9 @@ export interface AppOptions {
   /** the caps on groups people start themselves (default GROUP_CAPS) */
   groupCaps?: TabCaps;
   /** STATS_KEY: usage counts (src/server/usage.ts), read with this key alone; unset = off: /stats and /api/stats are
-   * 404 and nothing is counted */
-  stats?: { key: string; usage: Usage };
+   * 404 and nothing is counted. `landing` (STATS_LANDING): the origin whose page visits are counted; unset =
+   * /api/landing is 404 */
+  stats?: { key: string; usage: Usage; landing?: string };
 }
 
 const GROUP_ID = /^[A-Za-z0-9_-]{16,32}$/;
@@ -675,6 +679,15 @@ export function createApp(options: AppOptions): Handler {
     return json(stats.usage.report());
   }
 
+  /** POST /api/landing (STATS_LANDING): the landing page opened. Open to anyone, so it does one thing: add one to today's
+   * number, in memory (capped, usage.ts). The body is never read. A browser says which site its page is on (Origin), so a
+   * copy of the page elsewhere is not counted; the header back only keeps that browser's console quiet. */
+  function landingRoute(request: Request, landing: string): Response {
+    if (request.headers.get("origin") !== landing) throw new HttpError(403, "only the landing page is counted here");
+    options.stats!.usage.landed();
+    return new Response(null, { status: 204, headers: { "cache-control": "no-store", "access-control-allow-origin": landing } });
+  }
+
   // ------------------------------------------------------------ MCP
 
   async function mcp(request: Request, seedText: string | undefined): Promise<Response> {
@@ -961,6 +974,10 @@ export function createApp(options: AppOptions): Handler {
     if (path === "/api/stats" && options.stats) {
       return read ? { name: "api.stats", run: () => statsRoute(request) } : notAllowed("api.stats", "GET, HEAD");
     }
+    const landing = options.stats?.landing;
+    if (path === "/api/landing" && landing) {
+      return method === "POST" ? { name: "api.landing", run: () => landingRoute(request, landing) } : notAllowed("api.landing", "POST");
+    }
     // the counts' page: the app's own shell, never kept by the service worker (sw.js serves only the app's pages)
     if (path === "/stats" && options.stats) {
       return read ? { name: "static.stats", run: () => serveShell() } : notAllowed("static", "GET, HEAD");
@@ -1083,7 +1100,8 @@ export function createApp(options: AppOptions): Handler {
         response = json({ error: "internal error" }, 500);
       }
     }
-    log({ method: request.method, route: name, status: response.status, ms: Math.round(now() - started) });
+    // a landing page visit is only a number: no line that says when it came (and a flood of them fills no log)
+    if (name !== "api.landing" || response.status !== 204) log({ method: request.method, route: name, status: response.status, ms: Math.round(now() - started) });
     return withSecurityHeaders(response);
   };
 }

@@ -485,5 +485,10 @@ D.querySelectorAll("[data-copy]").forEach(function(b){b.addEventListener("click"
   try{navigator.clipboard.writeText(el.textContent).then(function(){b.textContent="Copied";setTimeout(function(){b.textContent=was},1600)},sel)}catch(x){sel()}})});
 })();
 </script>
+<script>
+// one more visit today: a number on our own Chit server, nothing about you, no cookie (POST /api/landing, src/server/usage.ts).
+// Only on this address: a copy of this page anywhere else sends nothing. If the server is down, nothing happens.
+if(location.origin==="https://cptmikx.github.io"&&window.fetch)fetch("https://chit-001ea4.fly.dev/api/landing",{method:"POST",credentials:"omit",referrerPolicy:"no-referrer",keepalive:true}).catch(function(){});
+</script>
 </body>
 </html>

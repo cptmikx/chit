@@ -77,6 +77,9 @@
  *   STATS_SHOWCASE  comma-separated group ids (a public sample group) whose page opens are counted on their own line
  *                   too, all of them together, with those on a device that had no copy of the group yet. Only with
  *                   STATS_KEY.
+ *   STATS_LANDING   the web address of your own landing page (https://you.github.io): its visits are counted too, one
+ *                   number a day (POST /api/landing, only from a page on that origin). Unset (default): that route is
+ *                   404. Only with STATS_KEY.
  */
 import { existsSync, realpathSync } from "node:fs";
 import type { Server } from "node:http";
@@ -161,6 +164,8 @@ export interface StartOptions {
   statsKey?: string;
   /** STATS_SHOWCASE: the groups whose page opens are counted on their own line too */
   statsShowcase?: string[];
+  /** STATS_LANDING: the origin of the landing page whose visits are counted (unset: none are) */
+  statsLanding?: string;
 }
 
 /** An on/off switch from the environment: "on", "1", "true" or "yes" (any case) is on; anything else is off. */
@@ -289,7 +294,7 @@ export async function startServer(options: StartOptions): Promise<Running> {
     }
     // STATS_KEY: page opens counted per day, in memory and written once a minute (and at the stop below)
     const usage = options.statsKey
-      ? new Usage({ store, showcase: options.statsShowcase ?? [], now, log })
+      ? new Usage({ store, showcase: options.statsShowcase ?? [], landing: !!options.statsLanding, now, log })
       : undefined;
     handler = createApp({
       store,
@@ -319,7 +324,7 @@ export async function startServer(options: StartOptions): Promise<Running> {
       ...(options.tabCaps ? { tabCaps: options.tabCaps } : {}),
       memberGroups: options.memberGroups === true,
       ...(options.groupCaps ? { groupCaps: options.groupCaps } : {}),
-      ...(usage ? { stats: { key: options.statsKey!, usage } } : {}),
+      ...(usage ? { stats: { key: options.statsKey!, usage, ...(options.statsLanding ? { landing: options.statsLanding } : {}) } } : {}),
     });
     // what a stopped machine left: handed over from each group's cursor and sent now (older than a day: dropped)
     pusher?.start();
@@ -362,7 +367,7 @@ async function main(): Promise<void> {
   const autoRate = env.AUTO_RATE?.trim().toLowerCase() !== "off";
   if (createKey && createKey.length < 32) throw new Error("CREATE_KEY must be at least 32 characters (openssl rand -hex 32)");
   // STATS_KEY: a key that only reads counts (a short one, or the create key, stops the start here)
-  const stats = statsSettings(env.STATS_KEY, env.STATS_SHOWCASE, createKey);
+  const stats = statsSettings(env.STATS_KEY, env.STATS_SHOWCASE, createKey, env.STATS_LANDING);
   // CHAIN_LOOKUP: another node per network, read (and a typo refused) only with the switch on
   const chainLookup = envSwitch(env.CHAIN_LOOKUP);
   const endpoints = chainLookup ? endpointsFromEnv(env) : {};
@@ -388,7 +393,7 @@ async function main(): Promise<void> {
     memberGroups: envSwitch(env.MEMBER_GROUPS),
     chainLookup,
     ...(chainLookup ? { chain: { endpoints } } : {}),
-    ...(stats ? { statsKey: stats.key, statsShowcase: stats.showcase } : {}),
+    ...(stats ? { statsKey: stats.key, statsShowcase: stats.showcase, ...(stats.landing ? { statsLanding: stats.landing } : {}) } : {}),
   });
   process.stdout.write(
     `${JSON.stringify({
@@ -411,7 +416,7 @@ async function main(): Promise<void> {
       auto_rate: autoRate && marketOn ? "on" : "off",
       notifications: running.pusher ? "on" : "off (no VAPID_PRIVATE_KEY)",
       chain_lookup: chainLookup ? `on${Object.keys(endpoints).length ? ` (own node: ${Object.keys(endpoints).join(", ")})` : ""}` : "off",
-      stats: stats ? `on${stats.showcase.length ? ` (showcase: ${stats.showcase.length})` : ""}` : "off (no STATS_KEY)",
+      stats: stats ? `on${stats.showcase.length ? ` (showcase: ${stats.showcase.length})` : ""}${stats.landing ? " (landing page)" : ""}` : "off (no STATS_KEY)",
     })}\n`,
   );
   // a fresh checkout started without the build: the pages would stay on "Loading…" with nothing said anywhere

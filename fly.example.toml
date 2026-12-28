@@ -35,6 +35,8 @@ primary_region = "iad"
   # AUTO_RATE = "off"
   # With STATS_KEY set: groups you show in public (a sample group), their page opens on a line of their own:
   # STATS_SHOWCASE = "<group id>"
+  # With STATS_KEY set: your own landing page, its visits counted too (docs/SELF_HOST.md, "Usage counts"):
+  # STATS_LANDING = "https://you.github.io"
 
 [http_service]
   internal_port = 8080

@@ -10,7 +10,7 @@ import { fileURLToPath } from "node:url";
 import { DatabaseSync } from "node:sqlite";
 import type { SignedEvent } from "../src/core/types.ts";
 import { startServer, type Running } from "../src/server/main.ts";
-import { STATS_DAYS, statsSettings } from "../src/server/usage.ts";
+import { LANDING_PER_MINUTE, STATS_DAYS, statsSettings } from "../src/server/usage.ts";
 import { parseRoute } from "../web/links.ts";
 import { makeGroup, makePasskey, type GroupBuilder, type TestPasskey } from "./helpers.ts";
 
@@ -32,7 +32,7 @@ interface Env {
   db: string;
 }
 
-async function boot(o: { stats?: boolean; showcase?: string[]; at?: string; db?: string } = {}): Promise<Env> {
+async function boot(o: { stats?: boolean; showcase?: string[]; landing?: string; at?: string; db?: string } = {}): Promise<Env> {
   const clock = { t: Date.parse(o.at ?? "2026-12-20T12:00:00.000Z") };
   const logs: Array<Record<string, unknown>> = [];
   const db = o.db ?? dbPath();
@@ -50,6 +50,7 @@ async function boot(o: { stats?: boolean; showcase?: string[]; at?: string; db?:
     memberGroups: true,
     ...(o.stats === false ? {} : { statsKey: STATS_KEY }),
     ...(o.showcase ? { statsShowcase: o.showcase } : {}),
+    ...(o.landing ? { statsLanding: o.landing } : {}),
   });
   return { running, url: running.url, clock, logs, db };
 }
@@ -269,8 +270,8 @@ test("the counts read from stored data: groups by how they started, tabs, joins,
     "Patagonia", "Dana's flat", "Dana", "Rio Carnival", "Cy", "Ana", "Ben", "Taxi", "9876543", "4938272", "EUR", "for Dana", "Claude connector", "m1", "m2",
   ];
   for (const w of words) assert.equal(r.text.includes(w), false, `the answer holds ${w}`);
-  assert.deepEqual(Object.keys(r.body).sort(), ["days", "showcase", "totals"]);
-  assert.deepEqual(Object.keys(r.body.days[0]).sort(), ["by_code", "by_key", "by_member", "day", "entries", "joins", "opens", "showcase_new", "showcase_opens", "tabs"]);
+  assert.deepEqual(Object.keys(r.body).sort(), ["days", "landing", "showcase", "totals"]);
+  assert.deepEqual(Object.keys(r.body.days[0]).sort(), ["by_code", "by_key", "by_member", "day", "entries", "joins", "landing", "opens", "showcase_new", "showcase_opens", "tabs"]);
 });
 
 test("a counter write that fails never fails a request: logged once, kept, written later, never twice", async (t) => {
@@ -303,6 +304,78 @@ test("a counter write that fails never fails a request: logged once, kept, writt
   assert.equal(env.logs.filter((l) => l.route === "stats").length, 1);
 });
 
+const LANDING = "https://ana.example";
+/** The landing page opening, as pitch/index.html says it. */
+const land = (env: Env, origin: string | null = LANDING, init: { method?: string; json?: unknown } = {}) =>
+  api(env, "/api/landing", { method: "POST", ...init, headers: origin === null ? {} : { origin } });
+
+test("landing page visits: 404 like any unknown path without STATS_LANDING, or without STATS_KEY", async (t) => {
+  const env = await boot();
+  const off = await boot({ stats: false, landing: LANDING });
+  t.after(() => Promise.all([env.running.close(), off.running.close()]));
+  for (const e of [env, off]) {
+    const unknown = await api(e, "/api/nothing-here", { method: "POST" });
+    const r = await land(e);
+    assert.equal(r.status, 404);
+    assert.deepEqual(r.body, unknown.body);
+  }
+  const r = (await stats(env)).body;
+  assert.equal(r.landing, false);
+  assert.equal(r.days.at(-1).landing, 0);
+});
+
+test("a landing page visit adds one to that UTC day's number and changes nothing else; only from the page's origin", async (t) => {
+  const env = await boot({ landing: LANDING, at: "2026-12-20T23:59:00.000Z" });
+  let closed = false;
+  t.after(() => (closed ? undefined : env.running.close()));
+  const before = (await stats(env)).body;
+  assert.equal(before.landing, true);
+  const ok = await land(env);
+  assert.equal(ok.status, 204);
+  assert.equal(ok.text, "");
+  assert.equal(ok.headers.get("access-control-allow-origin"), LANDING);
+  assert.equal(ok.headers.get("cache-control"), "no-store");
+  assert.equal(ok.headers.get("set-cookie"), null);
+  assert.equal(env.logs.some((l) => l.route === "api.landing"), false); // no line that says when a visit came
+  assert.equal((await land(env, LANDING, { json: { day: "2026-12-01", kind: "opens", n: 1000 } })).status, 204); // what it carries is not read
+  // another site, none, a lookalike, another method: nothing
+  for (const origin of [null, "null", "https://ben.example", `${LANDING}.evil.example`, "http://ana.example", `${LANDING}/`]) {
+    const r = await land(env, origin);
+    assert.equal(r.status, 403, String(origin));
+    assert.equal(r.headers.get("access-control-allow-origin"), null);
+  }
+  assert.equal((await api(env, "/api/landing", { headers: { origin: LANDING } })).status, 405);
+  assert.equal((await land(env, LANDING, { method: "OPTIONS" })).status, 405);
+  env.clock.t = Date.parse("2026-12-21T00:00:10.000Z");
+  assert.equal((await land(env)).status, 204);
+
+  const after = (await stats(env)).body;
+  assert.equal(dayIn(after, "2026-12-20").landing, 2);
+  assert.equal(dayIn(after, "2026-12-21").landing, 1);
+  assert.deepEqual(after.totals, before.totals);
+  for (const d of after.days) assert.equal(d.opens + d.showcase_opens + d.showcase_new + d.entries + d.joins, 0, d.day);
+  await env.running.close();
+  closed = true;
+  const file = new DatabaseSync(env.db);
+  t.after(() => file.close());
+  assert.deepEqual(
+    file.prepare("SELECT day, kind, n FROM stat_days ORDER BY day, kind").all().map((x: any) => `${x.day} ${x.kind} ${x.n}`),
+    ["2026-12-20 landing 2", "2026-12-21 landing 1"],
+  );
+});
+
+test("landing page visits past the minute's cap are answered and not counted; the next minute counts again", async (t) => {
+  const env = await boot({ landing: LANDING });
+  t.after(() => env.running.close());
+  const usage = env.running.usage!;
+  for (let i = 0; i < LANDING_PER_MINUTE - 1; i++) usage.landed();
+  for (let i = 0; i < 3; i++) assert.equal((await land(env)).status, 204);
+  assert.equal((await stats(env)).body.days.at(-1).landing, LANDING_PER_MINUTE);
+  env.clock.t += 60_000;
+  assert.equal((await land(env)).status, 204);
+  assert.equal((await stats(env)).body.days.at(-1).landing, LANDING_PER_MINUTE + 1);
+});
+
 test("statsSettings: a key of 32+ characters that isn't the create key; showcase entries are group ids", () => {
   assert.equal(statsSettings(undefined, "abcdefghijklmnop"), undefined);
   assert.equal(statsSettings("  ", undefined), undefined);
@@ -313,4 +386,8 @@ test("statsSettings: a key of 32+ characters that isn't the create key; showcase
     key: STATS_KEY,
     showcase: ["abcdefghijklmnop", "ABCDEFGHIJKLMNOP_-"],
   });
+  // the landing page: its origin only, which is what a browser sends
+  assert.deepEqual(statsSettings(STATS_KEY, undefined, CREATE_KEY, " https://Ana.example/chit/ "), { key: STATS_KEY, showcase: [], landing: LANDING });
+  assert.equal(statsSettings(undefined, undefined, CREATE_KEY, LANDING), undefined);
+  for (const bad of ["ana.example", "on", "file:///home", "null"]) assert.throws(() => statsSettings(STATS_KEY, undefined, CREATE_KEY, bad), /STATS_LANDING/);
 });

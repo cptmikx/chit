@@ -143,6 +143,7 @@ export interface UsageDay {
   opens: number;
   showcase_opens: number;
   showcase_new: number;
+  landing: number;
   by_key: number;
   by_code: number;
   by_member: number;
@@ -155,6 +156,7 @@ export interface Usage {
   days: UsageDay[];
   totals: { groups: number; tabs: number; members: number; entries: number };
   showcase: number;
+  landing: boolean;
 }
 
 /** The usage counts, with the key from /stats#<key>. "refused": the key doesn't open them (or the server counts

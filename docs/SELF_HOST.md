@@ -127,6 +127,7 @@ server publishes it itself at `/api/config` as `push_key`.)
 |---|---|
 | `STATS_KEY` | A secret of 32+ characters, different from `CREATE_KEY`. It reads only usage counts at `https://<your host>/stats#<STATS_KEY>` and `GET /api/stats` (header `x-stats-key`). Without it nothing is counted. Both paths return 404 before the page loads. |
 | `STATS_SHOWCASE` | Comma-separated group ids (the part after `/g/` in a dashboard link) for groups you show in public. Their opens appear together on a separate line. It also shows how many times the browser had no copy of that group yet. A plain setting, not a secret. Only with `STATS_KEY`. |
+| `STATS_LANDING` | The web address of your own landing page, such as `https://you.github.io`. Its visits are counted, one number per UTC day. Without it `POST /api/landing` returns 404. A plain setting, not a secret. Only with `STATS_KEY`. |
 
 Make the key and hand it over on stdin, so it is never an argument:
 
@@ -148,6 +149,12 @@ a terminal, with the key on stdin too: `printf 'x-stats-key: %s\n' "$STATS_KEY" 
   The server tries to write once a minute. It retries failed writes, so counts can wait longer than a minute.
 - Opens count from the day the key was set. The other counts go back to the first group and can be up to five
   minutes old. They cover groups and tabs started, how groups started, joins, entries and totals.
+- Landing page visits need `STATS_LANDING` and a page that says when it opens. `pitch/index.html` does, in the short
+  script at its end. It names our page and our server, and on any other address it sends nothing. For your own copy,
+  put your page's origin and your server's address there. The page looks and works the same when the server is down.
+- A visit is one empty request. The server keeps only the day's number: no cookie, no IP address, no device, no
+  referrer. A reload counts again. Anyone can send such a request, so read it as a rough number. At most 120 a minute
+  count.
 - On a small server a day's exact count can point to one group's activity. Anyone with `STATS_KEY` can see that
   much. The operator can already read the whole database.
 

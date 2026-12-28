@@ -46,6 +46,7 @@ export async function renderUsage(root: HTMLElement, key: string): Promise<void>
     ),
     h("p", "muted small", "Members: people who joined, once in each group or tab they are in."),
     h("h2", "sec", "The last 30 days"),
+    u.landing ? series("Landing page visits", u.days, (d) => d.landing, "the public page, including reloads") : null,
     u.showcase > 0 ? series(`${sample}, opened`, u.days, (d) => d.showcase_opens, `${num(sum((d) => d.showcase_new))} on a device new to it`) : null,
     series("Pages opened", u.days, (d) => d.opens, "all groups and tabs, including reloads"),
     series("Groups and tabs started", u.days, started, [
@@ -61,6 +62,7 @@ export async function renderUsage(root: HTMLElement, key: string): Promise<void>
       "muted small usage-foot",
       "Counted on purpose: page opens, one number a day for all groups and tabs together",
       u.showcase > 0 ? `, and one for ${sample.toLowerCase()}` : "",
+      u.landing ? "; and landing page visits, one number a day" : "",
       ". Days are UTC. Opens count from the day the stats key was set. The counts include no names, group ids, device ids, IP addresses or times of day.",
       " On a small server, a day's exact count can point to one group's activity.",
     ),
