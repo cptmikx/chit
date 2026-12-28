@@ -20,6 +20,8 @@ export { MAX_EXCEPTIONS, compact, spans, ticker, withTicks, type Ticks } from ".
 export const TICK_KEY = "chit:tick:";
 /** and what the ticks were last agreed as with the server (TICK_SYNC) */
 export const TICK_SYNC_KEY = "chit:tick-sync:";
+/** and each Undo the server hasn't counted yet, under a key of its own (+ group + ":" + its id; web/store.ts) */
+export const TICK_UNDO_KEY = "chit:tick-undo:";
 
 /** A History row (an expense, payment, cash source or note) as the tick logic sees it. */
 export interface TickRow {

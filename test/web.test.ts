@@ -518,7 +518,7 @@ test("ticks: compaction never loses a tick, however scattered they are; what it 
 
 test("ticks: they belong to the person who made or brought them; the next one signed in on this browser starts clean", async () => {
   const { dropOthersTicks, forgetGroup, loadGroup, saveGroup } = await import("../web/store.ts");
-  const { TICK_KEY, TICK_SYNC_KEY } = await import("../web/ticks.ts");
+  const { TICK_KEY, TICK_SYNC_KEY, TICK_UNDO_KEY } = await import("../web/ticks.ts");
   const mem = new Map<string, string>();
   const stub = {
     getItem: (k: string) => mem.get(k) ?? null,
@@ -535,15 +535,16 @@ test("ticks: they belong to the person who made or brought them; the next one si
     saveGroup(g, { view_key: "v", ...patch });
     mem.set(TICK_KEY + g, "ticks");
     mem.set(TICK_SYNC_KEY + g, "agreed");
+    mem.set(`${TICK_UNDO_KEY}${g}:undo-one`, "[4]");
   };
-  const ticksHere = (g: string) => [TICK_KEY, TICK_SYNC_KEY].filter((k) => mem.has(k + g)).length;
+  const ticksHere = (g: string) => [TICK_KEY + g, TICK_SYNC_KEY + g, `${TICK_UNDO_KEY}${g}:undo-one`].filter((k) => mem.has(k)).length;
   const link = { token: "t", member: "m1", cred: "ana" };
   try {
     // made by hand; only brought from the server; linked by a build that noted neither down
     for (const anas of [{ ticked_by: "m1" }, { ticks_of: "m1" }, { tick_link: link }]) {
       fill("g", { me: { member: "m1", cred: "ana" }, tick_link: link, ...anas });
       assert.equal(dropOthersTicks("g", "m1"), false, "hers stay hers");
-      assert.equal(ticksHere("g"), 2);
+      assert.equal(ticksHere("g"), 3);
       assert.equal(dropOthersTicks("g", "m2"), true, "Ben never sees them");
       assert.equal(ticksHere("g"), 0);
       const left = loadGroup("g")!;
@@ -552,10 +553,46 @@ test("ticks: they belong to the person who made or brought them; the next one si
     // a visitor's, before anyone said who they are: their browser, theirs
     fill("g", { ticked_by: "" });
     assert.equal(dropOthersTicks("g", "m2"), false);
-    assert.equal(ticksHere("g"), 2);
+    assert.equal(ticksHere("g"), 3);
     // a record taken off this browser takes its ticks along
     forgetGroup("g");
     assert.equal(ticksHere("g"), 0);
+  } finally {
+    Reflect.deleteProperty(globalThis, "localStorage");
+  }
+});
+
+test("ticks: an Undo waits under a key of its own, so what another tab stores never takes it along", async () => {
+  const { dropTicks, dropUndos, loadUndos, saveUndo } = await import("../web/store.ts");
+  const { TICK_SYNC_KEY } = await import("../web/ticks.ts");
+  const mem = new Map<string, string>();
+  const stub = {
+    getItem: (k: string) => mem.get(k) ?? null,
+    setItem: (k: string, v: string) => void mem.set(k, String(v)),
+    removeItem: (k: string) => void mem.delete(k),
+    key: (i: number) => [...mem.keys()][i] ?? null,
+    get length() {
+      return mem.size;
+    },
+  };
+  Object.defineProperty(globalThis, "localStorage", { value: stub, configurable: true });
+  const byId = (g: string) => Object.fromEntries(loadUndos(g).map((u) => [u.id, u.rows]));
+  try {
+    // tab 2 has a save out; tab 1 undoes; tab 2 then stores the answer, which counted only its own earlier Undo
+    saveUndo("g", { id: "tab-2", rows: [7] });
+    saveUndo("g", { id: "tab-1", rows: [4, 5] });
+    mem.set(TICK_SYNC_KEY + "g", JSON.stringify({ rev: 2, base: null }));
+    dropUndos("g", ["tab-2"]);
+    assert.deepEqual(byId("g"), { "tab-1": [4, 5] });
+    // a row ticked again leaves its Undo, which keeps its id, even with no row left
+    saveUndo("g", { id: "tab-1", rows: [] });
+    assert.deepEqual(byId("g"), { "tab-1": [] });
+    // another group's stay out of it, and an unreadable one is none
+    saveUndo("g2", { id: "other", rows: [1] });
+    mem.set("chit:tick-undo:g:odd", "{");
+    assert.deepEqual(byId("g"), { "tab-1": [] });
+    dropTicks("g");
+    assert.deepEqual([...mem.keys()], ["chit:tick-undo:g2:other"]);
   } finally {
     Reflect.deleteProperty(globalThis, "localStorage");
   }

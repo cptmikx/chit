@@ -1,6 +1,7 @@
 // What this phone remembers per group (localStorage). Never a session seed or an invite seed.
 import type { RangeId, Slice } from "./stats.ts";
-import { TICK_KEY, TICK_SYNC_KEY } from "./ticks.ts";
+import type { Undone } from "./api.ts";
+import { TICK_KEY, TICK_SYNC_KEY, TICK_UNDO_KEY } from "./ticks.ts";
 
 export interface GroupStore {
   view_key: string;
@@ -114,9 +115,48 @@ export function dropTicks(group: string): void {
   try {
     localStorage.removeItem(TICK_KEY + group);
     localStorage.removeItem(TICK_SYNC_KEY + group);
+    dropUndos(group);
   } catch {
     // nothing kept
   }
+}
+
+/** The person's Undos the server hasn't counted yet. Each has a key of its own: two tabs of this browser run side by
+ * side, so a list both read, change and write back would lose the Undo one tab notes while the other stores a save's
+ * answer (the row was ticked again, on every device). Throws when the browser refuses its storage. */
+export function loadUndos(group: string): Undone[] {
+  const out: Undone[] = [];
+  for (const id of undoIds(group)) {
+    try {
+      const rows = JSON.parse(localStorage.getItem(undoKey(group, id)) ?? "null") as unknown;
+      if (Array.isArray(rows) && rows.every((s) => Number.isSafeInteger(s))) out.push({ id, rows: rows as number[] });
+    } catch {
+      // unreadable: not an Undo
+    }
+  }
+  return out;
+}
+
+/** Note an Undo down, or what is left of one noted before (same id). Throws when the browser refuses. */
+export function saveUndo(group: string, u: Undone): void {
+  localStorage.setItem(undoKey(group, u.id), JSON.stringify(u.rows));
+}
+
+/** These Undos are done with (no list: all of this group's). */
+export function dropUndos(group: string, ids: string[] = undoIds(group)): void {
+  for (const id of ids) localStorage.removeItem(undoKey(group, id));
+}
+
+const undoKey = (group: string, id: string): string => `${TICK_UNDO_KEY}${group}:${id}`;
+
+function undoIds(group: string): string[] {
+  const prefix = undoKey(group, "");
+  const ids: string[] = [];
+  for (let i = 0; i < localStorage.length; i++) {
+    const k = localStorage.key(i);
+    if (k?.startsWith(prefix)) ids.push(k.slice(prefix.length));
+  }
+  return ids;
 }
 
 /** `member` is the person here now: ticks another member made or brought here go (they are private), and their link.
