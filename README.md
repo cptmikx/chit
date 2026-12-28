@@ -15,8 +15,7 @@
 </p>
 
 **Say what you paid, by voice or text, or send a photo.** Claude asks only what the receipt can't tell it, you tap an
-answer, and the entry is saved and signed. You can add things by hand too, on the group's page. Then ask anything:
-*who owes what?* · *simplify debts* · *I paid Ben 50 USD*.
+answer, and the entry is saved and signed. Then ask anything: *who owes what?* · *simplify debts* · *I paid Ben 50 USD*.
 
 <p align="center">
   <img src="docs/screens/dashboard-light.png" width="240" alt="A group's page: who owes whom, checked on this phone, and the history">
