@@ -1750,10 +1750,10 @@ server ignores the header.
 
 **Landing page visits** (`STATS_LANDING`, kind `landing`). The public page (`pitch/index.html`) sends one empty
 `POST /api/landing` when it opens, without cookies or a referrer, and ignores the answer. It does so only on our own
-address, so a copy of the page sends nothing. The server adds one to the day's number and keeps nothing else. It counts
+site (`https://cptmikx.github.io`), so a copy of the page on another site sends nothing. The server adds one to the day's number and keeps nothing else. It counts
 only a request whose `Origin` is the one set: a browser says so for any page, which leaves out copies elsewhere. A script
 can claim any origin, so the number is a rough one. The route reads no body and touches no disk. It counts at most 120
-visits a minute (`LANDING_PER_MINUTE`), all visitors together; past that it still answers 204. A visit writes no log line, so nothing keeps when it came. The copy of the landing
+visits a minute (`LANDING_PER_MINUTE`), all visitors together; past that it still answers 204. A visit writes no log line, so no file says when it came. The copy of the landing
 on claude.ai can't reach another server, so it is not counted.
 
 **Writing opens.** `Usage.opened` adds to a count in memory. The report includes waiting opens. The server writes

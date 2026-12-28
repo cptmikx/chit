@@ -150,7 +150,7 @@ a terminal, with the key on stdin too: `printf 'x-stats-key: %s\n' "$STATS_KEY" 
 - Opens count from the day the key was set. The other counts go back to the first group and can be up to five
   minutes old. They cover groups and tabs started, how groups started, joins, entries and totals.
 - Landing page visits need `STATS_LANDING` and a page that says when it opens. `pitch/index.html` does, in the short
-  script at its end. It names our page and our server, and on any other address it sends nothing. For your own copy,
+  script at its end. It names our site and our server, and on any other site it sends nothing. For your own copy,
   put your page's origin and your server's address there. The page looks and works the same when the server is down.
 - A visit is one empty request. The server keeps only the day's number: no cookie, no IP address, no device, no
   referrer. A reload counts again. Anyone can send such a request, so read it as a rough number. At most 120 a minute

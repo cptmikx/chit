@@ -487,7 +487,7 @@ D.querySelectorAll("[data-copy]").forEach(function(b){b.addEventListener("click"
 </script>
 <script>
 // one more visit today: a number on our own Chit server, nothing about you, no cookie (POST /api/landing, src/server/usage.ts).
-// Only on this address: a copy of this page anywhere else sends nothing. If the server is down, nothing happens.
+// Only on this site: a copy of this page on any other sends nothing. If the server is down, nothing happens.
 if(location.origin==="https://cptmikx.github.io"&&window.fetch)fetch("https://chit-001ea4.fly.dev/api/landing",{method:"POST",credentials:"omit",referrerPolicy:"no-referrer",keepalive:true}).catch(function(){});
 </script>
 </body>
