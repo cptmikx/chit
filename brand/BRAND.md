@@ -7,7 +7,8 @@ A chit is a small signed note of money owed. The brand is that slip of paper.
   The web app serves it as `/icon.svg`, `/apple-touch-icon.png` (180 px), `/icon-512.png` and in
   `/manifest.webmanifest`.
 - **Wordmark:** "Chit", Bricolage Grotesque 800, tight tracking (-0.05em). Never all caps.
-- **Voice:** short, plain, a bit cheeky. "Split bills by talking." Say what happens; no finance words.
+- **Tagline:** "The bill splitter for AI agents. Split with the context yours already has."
+- **Voice:** short, plain, a bit cheeky. Say what happens; no finance words.
 
 | token | value | use |
 |---|---|---|

@@ -2,7 +2,7 @@
   "name": "chit",
   "version": "0.1.0",
   "private": true,
-  "description": "Split shared expenses by talking to your AI assistant: a signed, append-only group ledger with an MCP connector and a passkey dashboard.",
+  "description": "The bill splitter for AI agents: a signed, append-only group ledger with an MCP connector and a passkey dashboard.",
   "license": "AGPL-3.0-or-later",
   "homepage": "https://github.com/cptmikx/chit#readme",
   "repository": {

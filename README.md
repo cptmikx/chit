@@ -5,7 +5,7 @@
 <h1 align="center">Chit</h1>
 
 <p align="center">
-  <b>Split shared expenses by talking to your AI assistant.</b><br>
+  <b>The bill splitter for AI agents. Split with the context yours already has.</b><br>
   Every entry is signed, nothing is ever deleted, and every phone checks the math itself.<br>
   <a href="https://cptmikx.github.io/chit/">See it in a minute →</a>
 </p>
@@ -14,8 +14,9 @@
   <img src="docs/screens/chat.png" width="320" alt="Talking to Claude, drawn: a receipt and a voice note, two questions answered with a tap each, then the dinner saved as entry 12 and signed">
 </p>
 
-**Say what you paid, by voice or with a photo.** Claude asks only what the receipt can't tell it, you tap an answer,
-and the entry is saved and signed. Then ask anything: *who owes what?* · *simplify debts* · *I paid Ben 50 USD*.
+**Say what you paid, by voice or text, or send a photo.** Claude asks only what the receipt can't tell it, you tap an
+answer, and the entry is saved and signed. You can add things by hand too, on the group's page. Then ask anything:
+*who owes what?* · *simplify debts* · *I paid Ben 50 USD*.
 
 <p align="center">
   <img src="docs/screens/dashboard-light.png" width="240" alt="A group's page: who owes whom, checked on this phone, and the history">
