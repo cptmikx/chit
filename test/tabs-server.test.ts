@@ -930,7 +930,9 @@ test("chit_start_tab: only with both switches; a link for this person; 'already'
   await startTab(env, ana, "Cy");
   const hidden = await call(client, "chit_start_tab", { with: "Cy" });
   assert.equal(hidden.data.status, "link");
-  assert.equal(hidden.text.replaceAll("Cy", "Dana").replace(/\s+/g, " "), res.text.replace(/\s+/g, " "), "the same words whether one exists or not");
+  // (the link's random key taken out first: about one in a hundred has "Cy" in it)
+  const words = (text: string) => text.replaceAll(key, "KEY").replaceAll("Cy", "Dana").replace(/\s+/g, " ");
+  assert.equal(words(hidden.text), words(res.text), "the same words whether one exists or not");
 
   // after the tab exists and the link covers it: "already", about this link's own tab only
   const { ledger: tab } = await startTab(env, ana, "Dana");
