@@ -24,9 +24,13 @@ jobs:
       - uses: actions/checkout@v5
       - name: nothing outside pitch/ (no symlinks)
         run: test -z "$(find pitch -type l)"
-      - uses: actions/configure-pages@v5
-      - uses: actions/upload-pages-artifact@v3
+      - uses: actions/configure-pages@v6
+      # named per attempt: a re-run finds its own upload, not two of the same name (which fails the deploy)
+      - uses: actions/upload-pages-artifact@v5
         with:
+          name: github-pages-${{ github.run_attempt }}
           path: pitch
       - id: deployment
-        uses: actions/deploy-pages@v4
+        uses: actions/deploy-pages@v5
+        with:
+          artifact_name: github-pages-${{ github.run_attempt }}
